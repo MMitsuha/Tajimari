@@ -203,14 +203,15 @@ ret
 - 壳启动回退：Unix `fork` + `execv`；Windows `CreateProcessW` 并转义命令行参数。
 - 反调试：Windows `IsDebuggerPresent` / `CheckRemoteDebuggerPresent`；Linux `/proc/self/status`
   `TracerPid`；macOS 当前层返回未检测。
-- CI：`.github/workflows/xmake.yml` 在 Ubuntu / macOS / Windows 构建并运行测试。
+- CI：`.github/workflows/xmake.yml` 在 Ubuntu / macOS / Windows 上以 debug 与 release 模式构建全部目标并运行测试，另在 Ubuntu 上以 ASan/UBSan 运行测试。
 
 ## 构建与测试
 
 要求：xmake 与 C++20 编译器。
 
 ```bash
-xmake build -m release
+xmake f -m release -y
+xmake build -a
 xmake run tajimari_tests
 ```
 
@@ -222,7 +223,8 @@ ARM64/x86-64 机器码翻译与执行语义、`execute_from`、多函数 bundle 
 端到端示例：
 
 ```bash
-xmake build -m release
+xmake f -m release -y
+xmake build -a
 ./build/macosx/arm64/release/tajimari pack \
     ./build/macosx/arm64/release/tajimari_sample \
     -o ./sample_protected

@@ -1,34 +1,77 @@
-name: xmake
+name: CI
 
 on:
   push:
     branches: ["master"]
   pull_request:
     branches: ["master"]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build-and-test:
+    name: ${{ matrix.os }} (${{ matrix.mode }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-
-    runs-on: ${{ matrix.os }}
+        mode: [release, debug]
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Install xmake
-        shell: bash
-        run: |
-          curl -fsSL https://xmake.io/shget.text | bash
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Setup xmake
+        uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: "3.1.3"
+          actions-cache-folder: ".xmake-cache"
+          actions-cache-key: ${{ runner.os }}-${{ matrix.mode }}
 
-      - name: Build release targets
-        run: xmake build -m release
+      - name: Configure
+        run: xmake f -m ${{ matrix.mode }} -y
+
+      - name: Build all targets
+        run: xmake build -a -v
 
       - name: Run tests
         run: xmake run tajimari_tests
+
+  sanitizers:
+    name: sanitizers (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup xmake
+        uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: "3.1.3"
+          actions-cache-folder: ".xmake-cache"
+          actions-cache-key: ${{ runner.os }}-sanitizers
+
+      - name: Configure with ASan and UBSan
+        run: >
+          xmake f -m debug --toolchain=gcc -y
+          --cxflags="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all"
+          --ldflags="-fsanitize=address,undefined"
+
+      - name: Build all targets
+        run: xmake build -a -v
+
+      - name: Run tests
+        run: xmake run tajimari_tests
+        env:
+          ASAN_OPTIONS: halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1

@@ -324,7 +324,7 @@ void test_crypto() {
 
     std::vector<uint8_t> original(257);
     for (size_t i = 0; i < original.size(); ++i) {
-        original[i] = static_cast<uint8_t>("ChaCha20 stream"[(i % 17)]);
+        original[i] = static_cast<uint8_t>("ChaCha20 stream"[(i % 15)]);
     }
 
     std::vector<uint8_t> encrypted = original;
@@ -552,7 +552,7 @@ void test_archive() {
 
     std::vector<uint8_t> target;
     for (int i = 0; i < 500; ++i) {
-        target.push_back(static_cast<uint8_t>("Tajimari executable payload "[(i % 31)]));
+        target.push_back(static_cast<uint8_t>("Tajimari executable payload "[(i % 28)]));
     }
     target.push_back(0);
 
