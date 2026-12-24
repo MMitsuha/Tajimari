@@ -1,5 +1,6 @@
 #include <array>
 #include <cstdint>
+#include <initializer_list>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -223,6 +224,55 @@ std::vector<uint8_t> make_fat_macho_fixture() {
     return fat;
 }
 
+std::vector<uint8_t> make_macho_zerofill_fixture() {
+    std::vector<uint8_t> data(288, 0);
+
+    set_u32(data, 0, 0xFEEDFACF);        // MH_MAGIC_64
+    set_u32(data, 4, 0x0100000C);        // CPU_TYPE_ARM64
+    set_u32(data, 8, 0);
+    set_u32(data, 12, 2);                // MH_EXECUTE
+    set_u32(data, 16, 2);                // two load commands
+    set_u32(data, 20, 256);              // sizeofcmds = 232 + 24
+    set_u32(data, 24, 0);
+    set_u32(data, 28, 0);
+
+    const size_t segment = 32;
+    set_u32(data, segment, 0x19);        // LC_SEGMENT_64
+    set_u32(data, segment + 4, 232);     // 72 + 2 * 80
+    write_bytes(data, segment + 8, "__TEXT");
+    set_u64(data, segment + 24, 0x100000000);  // vmaddr
+    set_u64(data, segment + 32, 0x2000);       // vmsize
+    set_u64(data, segment + 40, 0);            // fileoff
+    set_u64(data, segment + 48, 288);          // filesize
+    set_u32(data, segment + 56, 7);            // maxprot
+    set_u32(data, segment + 60, 5);            // initprot: R | X
+    set_u32(data, segment + 64, 2);            // nsects
+    set_u32(data, segment + 68, 0);
+
+    const size_t text_section = segment + 72;
+    write_bytes(data, text_section, ".text");
+    write_bytes(data, text_section + 16, "__TEXT");
+    set_u64(data, text_section + 32, 0x100000100);
+    set_u64(data, text_section + 40, 64);
+    set_u32(data, text_section + 48, 0);
+    set_u32(data, text_section + 64, 0x80000000U);  // S_ATTR_PURE_INSTRUCTIONS
+
+    const size_t bss_section = text_section + 80;
+    write_bytes(data, bss_section, "__bss");
+    write_bytes(data, bss_section + 16, "__DATA");
+    set_u64(data, bss_section + 32, 0x100001000);
+    set_u64(data, bss_section + 40, 0x1000);
+    set_u32(data, bss_section + 48, 0x4000);  // offset past EOF for zerofill
+    set_u32(data, bss_section + 64, 0x1);     // S_ZEROFILL
+
+    const size_t main_command = 32 + 232;
+    set_u32(data, main_command, 0x80000028U);  // LC_MAIN
+    set_u32(data, main_command + 4, 24);
+    set_u64(data, main_command + 8, 0x100);
+    set_u64(data, main_command + 16, 0);
+    return data;
+}
+
 void test_binary_parsers() {
     auto pe = make_pe_fixture();
     auto pe_info = tajimari::binary::parse_binary(pe);
@@ -264,6 +314,13 @@ void test_binary_parsers() {
     check(fat_info.format == tajimari::binary::Format::MachO, "fat Mach-O detected");
     check(fat_info.architecture == tajimari::binary::Architecture::ARM_64, "fat Mach-O architecture");
     check(fat_info.entry_point == 0x100000100ULL, "fat Mach-O entry point");
+
+    auto zerofill = make_macho_zerofill_fixture();
+    auto zerofill_info = tajimari::binary::parse_binary(zerofill);
+    check(zerofill_info.sections.size() == 2, "Mach-O zerofill section count");
+    check(zerofill_info.sections[1].name == "__bss", "Mach-O zerofill section name");
+    check(zerofill_info.sections[1].file_size == 0,
+          "Mach-O zerofill section has no file bytes");
 
     bool threw = false;
     try {
@@ -744,6 +801,27 @@ tajimari::binary::BinaryInfo make_synthetic_info(tajimari::binary::Architecture 
     return info;
 }
 
+std::vector<uint8_t> arm64_words(std::initializer_list<uint32_t> words) {
+    std::vector<uint8_t> code;
+    for (uint32_t word : words) {
+        for (int i = 0; i < 4; ++i) {
+            code.push_back(static_cast<uint8_t>(word >> (i * 8)));
+        }
+    }
+    return code;
+}
+
+uint64_t run_translated_code(tajimari::binary::Architecture architecture,
+                             const std::vector<uint8_t>& code,
+                             std::vector<uint64_t> registers = {}) {
+    auto info = make_synthetic_info(architecture, code, 0x1000);
+    auto translation = tajimari::targetvm::translate_entry(code, info, 61);
+    if (registers.size() < translation.program.register_count) {
+        registers.resize(translation.program.register_count, 0);
+    }
+    return tajimari::vm::execute(translation.program, registers, nullptr, 500000);
+}
+
 struct TestCase {
     const char* name;
     void (*function)();
@@ -866,6 +944,241 @@ void test_target_machine_translation() {
           "virtualized main calls virtualized helper through native bridge");
 }
 
+void test_translator_extended_instructions() {
+    using Arch = tajimari::binary::Architecture;
+    constexpr uint32_t RET = 0xD65F03C0;
+
+    // ARM64 CBZ/CBNZ W.
+    std::vector<uint8_t> cbz_w = arm64_words({0x34000040, 0xD2800C60, RET});
+    check(run_translated_code(Arch::ARM_64, cbz_w, {0}) == 0,
+          "ARM64 CBZ W taken");
+    check(run_translated_code(Arch::ARM_64, cbz_w, {5}) == 99,
+          "ARM64 CBZ W not taken");
+    std::vector<uint8_t> cbnz_w = arm64_words({0x35000040, 0xD2800C60, RET});
+    check(run_translated_code(Arch::ARM_64, cbnz_w, {5}) == 5,
+          "ARM64 CBNZ W taken");
+    check(run_translated_code(Arch::ARM_64, cbnz_w, {0}) == 99,
+          "ARM64 CBNZ W not taken");
+
+    // ARM64 CSEL/CSINC W and CSET alias.
+    check(run_translated_code(Arch::ARM_64, arm64_words({
+        0xD28000E8,  // movz x8, #7
+        0xD28000C9,  // movz x9, #6
+        0x6B08013F,  // cmp w9, w8 (less, not equal)
+        0x1A880120,  // csel w0, w9, w8, eq
+        RET})) == 7, "ARM64 CSEL W picks fallback operand");
+    check(run_translated_code(Arch::ARM_64, arm64_words({
+        0xD28000E8,  // movz x8, #7
+        0xD28000C9,  // movz x9, #6
+        0x6B08011F,  // cmp w8, w8 (equal)
+        0x1A880520,  // csinc w0, w9, w8, eq
+        RET})) == 6, "ARM64 CSINC W picks incremented operand");
+    check(run_translated_code(Arch::ARM_64, arm64_words({
+        0xD28000E8,
+        0x6B08011F,
+        0x1A9F07E0,  // cset w0, ne
+        RET})) == 0, "ARM64 CSET alias");
+
+    // ARM64 MUL/MADD/MSUB.
+    check(run_translated_code(Arch::ARM_64, arm64_words({
+        0xD28000C0,  // movz x0, #6
+        0xD28000E1,  // movz x1, #7
+        0x1B017C02,  // mul w2, w0, w1
+        0xAA0203E0,  // mov x0, x2
+        RET})) == 42, "ARM64 MUL W");
+    std::vector<uint8_t> madd_x = arm64_words({
+        0xD28000C7,  // movz x7, #6
+        0xD28000ED,  // movz x13, #7
+        0xD2800021,  // movz x1, #1
+        0x9B0D04E2,  // madd x2, x7, x13, x1
+        0xAA0203E0,  // mov x0, x2
+        RET});
+    check(run_translated_code(Arch::ARM_64, madd_x) == 43, "ARM64 MADD X");
+    std::vector<uint8_t> msub_x = arm64_words({
+        0xD28000C7,
+        0xD28000ED,
+        0xD2800021,
+        0x9B0D84E2,  // msub x2, x7, x13, x1
+        0xAA0203E0,
+        RET});
+    check(run_translated_code(Arch::ARM_64, msub_x) ==
+              static_cast<uint64_t>(-41LL), "ARM64 MSUB X");
+
+    // ARM64 bitfield instructions: UBFX, LSR, SBFIZ, SXTB.
+    std::vector<uint64_t> ubfx_regs(21, 0);
+    ubfx_regs[20] = 0xAB;
+    check(run_translated_code(Arch::ARM_64, arm64_words({
+        0xD3441E88,  // ubfx x8, x20, #4, #4
+        0xAA0803E0,  // mov x0, x8
+        RET}), ubfx_regs) == 0xA, "ARM64 UBFX");
+    std::vector<uint64_t> lsr_regs(21, 0);
+    lsr_regs[20] = 0x12345678;
+    check(run_translated_code(Arch::ARM_64, arm64_words({
+        0x531C7E88,  // lsr w8, w20, #28
+        0xAA0803E0,
+        RET}), lsr_regs) == 1, "ARM64 LSR W");
+    lsr_regs[20] = 0xF123456789ABCDEFULL;
+    check(run_translated_code(Arch::ARM_64, arm64_words({
+        0xD37CFE88,  // lsr x8, x20, #60
+        0xAA0803E0,
+        RET}), lsr_regs) == 0xF, "ARM64 LSR X");
+    std::vector<uint64_t> sbfiz_regs(14, 0);
+    sbfiz_regs[13] = 0x40000000;
+    check(run_translated_code(Arch::ARM_64, arm64_words({
+        0x937E7DAD,  // sbfiz x13, x13, #2, #32
+        0xAA0D03E0,  // mov x0, x13
+        RET}), sbfiz_regs) == 0x100000000ULL, "ARM64 SBFIZ positive");
+    sbfiz_regs[13] = 0x80000000;
+    check(run_translated_code(Arch::ARM_64, arm64_words({
+        0x937E7DAD,
+        0xAA0D03E0,
+        RET}), sbfiz_regs) == 0xFFFFFFFE00000000ULL, "ARM64 SBFIZ negative");
+    std::vector<uint64_t> sxtb_regs(24, 0);
+    sxtb_regs[23] = 0x80;
+    check(run_translated_code(Arch::ARM_64, arm64_words({
+        0x13001EE5,  // sxtb w5, w23
+        0xAA0503E0,  // mov x0, x5
+        RET}), sxtb_regs) == 0xFFFFFF80ULL, "ARM64 SXTB W");
+
+    // ARM64 ADD extended register operand (UXTB).
+    std::vector<uint64_t> add_regs(11, 0);
+    add_regs[10] = 100;
+    add_regs[9] = 0x1234;
+    check(run_translated_code(Arch::ARM_64, arm64_words({
+        0x0B29014A,  // add w10, w10, w9, uxtb
+        0xAA0A03E0,  // mov x0, x10
+        RET}), add_regs) == 152, "ARM64 ADD UXTB");
+
+    // ARM64 UDIV including divide-by-zero semantics.
+    std::vector<uint8_t> udiv_x = arm64_words({
+        0x9ACD0862,  // udiv x2, x3, x13
+        0xAA0203E0,  // mov x0, x2
+        RET});
+    std::vector<uint64_t> udiv_regs(14, 0);
+    udiv_regs[3] = 100;
+    udiv_regs[13] = 7;
+    check(run_translated_code(Arch::ARM_64, udiv_x, udiv_regs) == 14,
+          "ARM64 UDIV X");
+    udiv_regs[13] = 0;
+    check(run_translated_code(Arch::ARM_64, udiv_x, udiv_regs) == 0,
+          "ARM64 UDIV by zero yields zero");
+
+    // ARM64 STP/LDP W pair and 32-bit element scale.
+    std::vector<uint8_t> stack_memory(64, 0);
+    std::vector<uint64_t> pair_regs(32, 0);
+    pair_regs[8] = 0x11223344;
+    pair_regs[10] = 0x55667788;
+    pair_regs[31] = reinterpret_cast<uint64_t>(stack_memory.data());
+    check(run_translated_code(Arch::ARM_64, arm64_words({
+        0x2902ABE8,  // stp w8, w10, [sp, #0x14]
+        0x2942ABE0,  // ldp w0, w10, [sp, #0x14]
+        0x0B0A0000,  // add w0, w0, w10
+        RET}), pair_regs) == 0x6688AACCULL, "ARM64 STP/LDP W");
+
+    // ARM64 post-index LDRB updates the base register.
+    std::vector<uint8_t> bytes = {'A', 'B', 0};
+    std::vector<uint64_t> ldrb_regs(13, 0);
+    ldrb_regs[12] = reinterpret_cast<uint64_t>(bytes.data());
+    check(run_translated_code(Arch::ARM_64, arm64_words({
+        0x38401588,  // ldrb w8, [x12], #1
+        0x38401589,  // ldrb w9, [x12], #1
+        0x0B090100,  // add w0, w8, w9
+        RET}), ldrb_regs) == 131, "ARM64 post-index LDRB");
+
+    // ARM64 logical immediate EOR/ORR W and extended signed word load.
+    check(run_translated_code(Arch::ARM_64, arm64_words({
+        0x52000000,  // eor w0, w0, #1
+        RET}), {0x10}) == 0x11, "ARM64 EOR W immediate");
+    std::vector<uint64_t> orr_imm_regs(3, 0);
+    orr_imm_regs[2] = 0x100;
+    check(run_translated_code(Arch::ARM_64, arm64_words({
+        0x32001C41,  // orr w1, w2, #0xff
+        0xAA0103E0,  // mov x0, x1
+        RET}), orr_imm_regs) == 0x1FF, "ARM64 ORR W immediate");
+    std::vector<uint8_t> word_memory(64, 0);
+    word_memory[0x10] = 0xFE;
+    word_memory[0x11] = 0xFF;
+    word_memory[0x12] = 0xFF;
+    word_memory[0x13] = 0xFF;
+    std::vector<uint64_t> ldrsw_regs(32, 0);
+    ldrsw_regs[31] = reinterpret_cast<uint64_t>(word_memory.data());
+    check(run_translated_code(Arch::ARM_64, arm64_words({
+        0xB98013E9,  // ldrsw x9, [sp, #0x10]
+        0xAA0903E0,  // mov x0, x9
+        RET}), ldrsw_regs) == 0xFFFFFFFFFFFFFFFEULL,
+        "ARM64 LDRSW sign-extends");
+
+    // x86-64 IMUL (two-operand and immediate forms).
+    auto append_u64 = [](std::vector<uint8_t>& code, uint64_t value) {
+        for (int i = 0; i < 8; ++i) {
+            code.push_back(static_cast<uint8_t>(value >> (i * 8)));
+        }
+    };
+    std::vector<uint8_t> imul = {0x48, 0xB8};
+    append_u64(imul, 6);
+    imul.insert(imul.end(), {0x48, 0xB9});
+    append_u64(imul, 7);
+    imul.insert(imul.end(), {0x48, 0x0F, 0xAF, 0xC1, 0xC3});
+    check(run_translated_code(Arch::X86_64, imul) == 42, "x86-64 IMUL r64, r/m64");
+
+    std::vector<uint8_t> imul_imm = {0x48, 0xB8};
+    append_u64(imul_imm, 7);
+    imul_imm.insert(imul_imm.end(),
+                    {0x48, 0x69, 0xC0, 0x06, 0x00, 0x00, 0x00, 0xC3});
+    check(run_translated_code(Arch::X86_64, imul_imm) == 42,
+          "x86-64 IMUL imm32");
+
+    // x86-64 CMOVcc.
+    std::vector<uint8_t> cmov = {0x48, 0xB8};
+    append_u64(cmov, 6);
+    cmov.insert(cmov.end(), {0x48, 0xB9});
+    append_u64(cmov, 7);
+    cmov.insert(cmov.end(), {0x48, 0x39, 0xC8,    // cmp rax, rcx
+                             0x48, 0x0F, 0x4C, 0xC1,  // cmovl rax, rcx
+                             0xC3});
+    check(run_translated_code(Arch::X86_64, cmov) == 7, "x86-64 CMOVL");
+
+    // x86-64 SETcc.
+    check(run_translated_code(Arch::X86_64,
+        {0x31, 0xC0, 0x85, 0xC0, 0x0F, 0x94, 0xC0, 0xC3}) == 1,
+        "x86-64 SETE on equal test");
+    check(run_translated_code(Arch::X86_64,
+        {0xB8, 0x05, 0x00, 0x00, 0x00, 0x85, 0xC0,
+         0x0F, 0x94, 0xC0, 0x0F, 0xB6, 0xC0, 0xC3}) == 0,
+        "x86-64 SETE on nonzero test");
+
+    // x86-64 byte CMP/TEST only observe the low byte of registers.
+    check(run_translated_code(Arch::X86_64,
+        {0xB8, 0x30, 0x01, 0x00, 0x00,  // mov eax, 0x130
+         0xB9, 0x30, 0x00, 0x00, 0x00,  // mov ecx, 0x30
+         0x38, 0xC8,                    // cmp al, cl -> equal
+         0x0F, 0x95, 0xC0,              // setne al
+         0x0F, 0xB6, 0xC0,              // movzx eax, al
+         0xC3}) == 0, "x86-64 CMP byte ignores upper bits");
+    check(run_translated_code(Arch::X86_64,
+        {0xB8, 0x31, 0x01, 0x00, 0x00,  // mov eax, 0x131
+         0xB9, 0x30, 0x00, 0x00, 0x00,
+         0x38, 0xC8,
+         0x0F, 0x95, 0xC0,
+         0x0F, 0xB6, 0xC0,
+         0xC3}) == 1, "x86-64 CMP byte detects low-byte difference");
+    check(run_translated_code(Arch::X86_64,
+        {0xB8, 0x00, 0x01, 0x00, 0x00,  // mov eax, 0x100
+         0xB9, 0x00, 0x01, 0x00, 0x00,  // mov ecx, 0x100
+         0x84, 0xC8,                    // test al, cl -> low bytes zero
+         0x0F, 0x94, 0xC0,              // sete al
+         0x0F, 0xB6, 0xC0,
+         0xC3}) == 1, "x86-64 TEST byte ignores upper bits");
+
+    // x86-64 F6 /0 TEST r/m8, imm8.
+    check(run_translated_code(Arch::X86_64,
+        {0xB8, 0x10, 0x00, 0x00, 0x00,  // mov eax, 0x10
+         0xF6, 0xC0, 0x01,              // test al, 1 -> zero
+         0x0F, 0x94, 0xC0,              // sete al
+         0x0F, 0xB6, 0xC0,
+         0xC3}) == 1, "x86-64 TEST byte immediate (F6)");
+}
+
 int main() {
     const TestCase cases[] = {
         {"binary parsers", test_binary_parsers},
@@ -874,6 +1187,7 @@ int main() {
         {"vm", test_vm},
         {"archive", test_archive},
         {"target machine translation", test_target_machine_translation},
+        {"translator extended instructions", test_translator_extended_instructions},
         {"target VM archive", test_target_vm_archive},
         {"footer corruption offsets", test_footer_corruption_offsets},
     };

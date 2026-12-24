@@ -112,18 +112,20 @@ VM 是一个 64 位栈式虚拟寄存器机。指令集合沿用 VMProtect `Inte
 
 解码并翻译：
 
-- `MOVZ / MOVK / MOVN`、逻辑寄存器 `AND/ORR/EOR`（含 `MOV` 寄存器别名）
-- 逻辑立即数 `ORR/AND`（`immN/imms/immr` 位掩码解码与旋转）
-- `ADD / SUB` 立即数与寄存器族（含 `ADDS/SUBS`；`SUBS Rd=31` 为 `CMP`，`ADDS Rd=31` 为 `CMN`）
+- `MOVZ / MOVK / MOVN`、逻辑寄存器 `AND/ORR/EOR/BIC`（含 `MOV` 寄存器别名与 LSL/LSR/ASR/ROR 立即数移位）、`ANDS/BICS`（`TST` 别名）
+- 逻辑立即数 `AND/ORR/EOR/ANDS`（完整 `DecodeBitMasks`：`N/immr/imms` 元素尺寸、旋转与位模式复制）
+- `ADD / SUB` 立即数、寄存器与扩展寄存器族（含 `ADDS/SUBS`；`SUBS Rd=31` 为 `CMP`，`ADDS Rd=31` 为 `CMN`；UXTB/UXTH/UXTW/UXTX/SXTB/SXTH/SXTW/SXTX 与 LSL #0..4）
+- `MADD / MSUB`（`MUL` 别名）
+- 通用位域 `UBFM / SBFM`（`UBFX/SBFX/UBFIZ/SBFIZ`、LSL/LSR/ASR 立即数、`SXTB/SXTH/SXTW`）
+- `UDIV`（除零返回 0）
 - `ADRP`（立即数页偏移，运行时使用 VM `r32` 宿主映像基址）
-- `LDR/STR` 无符号立即数偏移：X 缩放 8、W 缩放 4、byte 缩放 1；`LDRSB` 符号扩展字节
-- `LDUR/STUR` 有符号 imm9 偏移，以及 `LDR/STR` 寄存器偏移（`LSL #0/#3`、W `#2`、byte）
+- `LDR/STR` 无符号立即数偏移：X 缩放 8、W 缩放 4、byte 缩放 1；`LDRSB` W/X 与 `LDRSW` 符号扩展加载
+- `LDUR/STUR`、`LDURSB/LDURSW` 有符号 imm9 偏移、pre/post-index 写回，以及 `LDR/STR` 寄存器偏移（UXTB/UXTH/UXTW/UXTX/SXTB/SXTH/SXTW/SXTX 扩展与 S 位缩放）
 - `LDRB/STRB` 与 byte 寄存器偏移（含 `wzr`/`xzr` 源与 `xzr` 目的寄存器语义）
-- `LDP / STP` 立即数 offset / post-index / pre-index，含 pre-index SP 更新与 post-index SP 更新
+- `LDP / STP` X/W 立即数 offset / post-index / pre-index，含 pre-index SP 更新与 post-index SP 更新
 - `B`、`BL`、`B.cond`（EQ/NE、无符号 HS/LO/HI/LS、有符号 GE/LT/GT/LE、AL）、`BLR`、`BR`
-- `CBZ / CBNZ`、`TBZ / TBNZ`（位测试分支）
-- `CSEL`（利用 VM 条件分支实现条件选择）
-- `SBFM/SXTB`（源位宽符号扩展）
+- `CBZ / CBNZ`（X/W）、`TBZ / TBNZ`（位测试分支）
+- `CSEL / CSINC`（X/W，含 `CINC/CSET` 别名；利用 VM 条件分支实现条件选择）
 - `RET`
 
 VM 寄存器布局：`r0..r30 = x0..x30`，`r31 = SP`，`r32 = 宿主映像基址`，
@@ -144,12 +146,14 @@ ARM64 入口函数（Mach-O `LC_MAIN` 的 `_main`）初始寄存器：
 解码并翻译：
 
 - REX 前缀（W/R/X/B）与 32/64 位宽度语义、`66` 16 位宽度
-- `MOV` 立即数到寄存器（B8+）、`MOV r/m ↔ reg`、`C7` 立即数写寄存器/内存
+- `MOV` 立即数到寄存器（B8+）、`MOV r/m ↔ reg`、`C6/C7` 立即数写寄存器/内存
 - `LEA`、MOVZX/MOVSX/MOVSXD，RIP-relative 寻址与 SIB base+index*scale+disp
-- ADD/SUB/XOR/OR/AND/CMP/TEST，寄存器/内存双向形式和 80/81/83 立即数族
+- ADD/SUB/XOR/OR/AND/CMP/TEST，寄存器/内存双向形式（含 8 位字节形式）、80/81/83 立即数族与累加器立即数形式（04/05、0C/0D、24/25、2C/2D、34/35、3C/3D）
+- `IMUL` 双操作数与立即数形式（`0F AF`、`69`、`6B`）
+- `CMOVcc`、`SETcc` 条件传送/置位（使用 VM 条件分支，不破坏标志）
 - 移位 C0/C1（立即数）、D0-D3（1 位 / CL）
-- PUSH/POP 寄存器/立即数，`FF` INC/DEC/间接 CALL/PUSH/JMP、`F7` NOT/NEG
-- 短/近条件跳转（JB/JAE/JE/JNE/JBE/JA/JL/JGE/JLE/JG）、短/近 JMP、CALL rel32
+- PUSH/POP 寄存器/立即数，`FF` INC/DEC/间接 CALL/PUSH/JMP、`F6/F7` TEST 立即数/NOT/NEG
+- 短/近条件跳转（JB/JAE/JE/JNE/JBE/JA/JL/JGE/JLE/JG/JS/JNS）、短/近 JMP、CALL rel32
 - `RET`、`ENDBR64`、`NOP`
 - RIP-relative 地址按 `host_base + (目标虚拟地址 - 映像基址)` 计算
 
@@ -203,7 +207,8 @@ ret
 - 壳启动回退：Unix `fork` + `execv`；Windows `CreateProcessW` 并转义命令行参数。
 - 反调试：Windows `IsDebuggerPresent` / `CheckRemoteDebuggerPresent`；Linux `/proc/self/status`
   `TracerPid`；macOS 当前层返回未检测。
-- CI：`.github/workflows/xmake.yml` 在 Ubuntu / macOS / Windows 上以 debug 与 release 模式构建全部目标并运行测试，另在 Ubuntu 上以 ASan/UBSan 运行测试。
+- CI：`.github/workflows/xmake.yml` 在 Ubuntu / macOS / Windows 上以 debug 与 release 模式构建全部目标，
+  运行单元测试与端到端测试，另在 Ubuntu 上以 ASan/UBSan 运行单元测试。
 
 ## 构建与测试
 
@@ -213,12 +218,42 @@ ret
 xmake f -m release -y
 xmake build -a
 xmake run tajimari_tests
+xmake run tajimari_e2e
 ```
 
-测试覆盖容器解析、LZSS 往返、ChaCha20 RFC 8439 向量、VM 算术/分支/调用/内存读写、
-handler 随机化、字节码序列化往返、完整性守卫、归档加解密压缩、篡改检测、footer 边界、
-ARM64/x86-64 机器码翻译与执行语义、`execute_from`、多函数 bundle 入口映射及递归调用桥、
-目标 VM bundle 归档加密往返。
+单元测试覆盖容器解析（含 Mach-O zerofill 节）、LZSS 往返、ChaCha20 RFC 8439 向量、
+VM 算术/分支/调用/内存读写、handler 随机化、字节码序列化往返、完整性守卫、归档加解密压缩、
+篡改检测、footer 边界、ARM64/x86-64 机器码翻译与执行语义（含新增的 32 位分支/选择、乘加、
+位域、扩展寄存器加法、UDIV、x86 IMUL/CMOVcc/SETcc/字节比较）、`execute_from`、
+多函数 bundle 入口映射及递归调用桥、目标 VM bundle 归档加密往返。
+
+端到端测试（`tajimari_e2e`）通过真实进程启动驱动 CLI 与受保护样例，覆盖：
+
+- 样例打包后在受保护可执行文件中运行，逐项比对 stdout / stderr / 退出码，包括参数、
+  标准输入、递归/循环、负数排序、筛法、错误参数路径
+- `--no-vm`、`--no-target-vm`、`--no-compress`、`--anti-debug`、`--shell`、`--seed`
+  模式组合以及默认输出命名
+- `inspect` 输出、带种子打包的确定性、篡改加密负载与 footer 哈希后的启动拒绝
+- `vm assemble` / `vm disassemble` / `vm run`，含寄存器覆盖、步数上限、数据内存窗口
+  与虚拟化 FNV-1a 守卫校验
+- CLI 帮助、未知命令与缺失/非法输入的错误处理
+
+在 macOS（arm64 与 x86-64）上，e2e 断言样例确实走 `target-virtualization` 虚拟化路径；
+ELF/PE 的入口点是 CRT 启动代码而非 Mach-O 风格的 `main(argc, argv)`，因此非 Mach-O
+平台的 e2e 使用 `--no-target-vm` 覆盖壳的原生回退路径。
+
+### 样例程序
+
+`examples/` 中提供多个可直接打包运行的小程序：
+
+| 样例 | 目标名 | 演示内容 |
+|------|--------|----------|
+| `examples/sample.cpp` | `tajimari_sample` | 经典 Hello World 与命令行参数 |
+| `examples/fibonacci.cpp` | `tajimari_fibonacci` | 递归函数调用桥与循环计算 |
+| `examples/checksum.cpp` | `tajimari_checksum` | 命令行参数/标准输入的 FNV-1a 64 校验和 |
+| `examples/sort.cpp` | `tajimari_sort` | 有符号整数解析与插入排序 |
+| `examples/primes.cpp` | `tajimari_primes` | 埃氏筛、静态 BSS 数组与字节读写 |
+| `examples/exit_status.cpp` | `tajimari_exit_status` | 返回值/进程退出码透传 |
 
 端到端示例：
 
@@ -234,11 +269,11 @@ xmake build -a
 打包摘要（样例）：
 
 ```
-target VM     : 13498 encrypted bytes (1419 VM instructions, 7 virtualized user functions)
+target VM     : 14566 encrypted bytes (1589 VM instructions, 7 virtualized user functions)
 mode          : compressed, virtualized-guard, target-virtualization
 ```
 
-运行输出保持不变，但用户代码节的所有 316 条 ARM64 指令被翻译为 1419 条 VM 指令，`main` 和
+运行输出保持不变，但用户代码节的所有 ARM64 指令被翻译为 1589 条 VM 指令，`main` 和
 辅助函数调用均命中 VM 入口映射并逐指令执行，只有 stub/库函数走原生桥：
 
 ```
@@ -246,6 +281,17 @@ Tajimari sample payload: hello from the protected executable!
 argv[0] = ./sample_protected
 arg[1] = hello
 arg[2] = vm-world
+```
+
+其他样例示例：
+
+```bash
+./build/macosx/arm64/release/tajimari pack \
+    ./build/macosx/arm64/release/tajimari_fibonacci -o ./fib_protected
+./fib_protected 20        # fib(20) = 6765
+./build/macosx/arm64/release/tajimari pack \
+    ./build/macosx/arm64/release/tajimari_primes -o ./primes_protected
+./primes_protected 10000  # primes<=10000: 1229
 ```
 
 ## 命令
@@ -278,9 +324,12 @@ tajimari vm run guard.tvm --data payload.bin --reg r5=0x<fnv-hash> --limit 10000
   仅由间接函数指针/外部回调引用且未出现在直接调用或导出表中的本地函数，可能不会被单独映射；
   其代码仍在共享 VM 程序中翻译，但原生调用桥只有在命中入口映射时才转入 VM。
 - 原生库回调进入目标用户函数时仍走原映像原生代码，除非调用经过 VM 或宿主调用桥。
-- ARM64 解码不包含浮点/SIMD/异常展开相关指令（样例异常清理函数的普通整数指令已覆盖）；
-  x86-64 浮点/SIMD、复杂变长指令及超过寄存器参数数量的栈参数调用属于后续扩展。
+- ARM64 解码不包含浮点/SIMD/异常展开、`SDIV`、`BFM` 与部分条件选择变体；
+  x86-64 浮点/SIMD、复杂变长指令、`DIV/IDIV` 及超过寄存器参数数量的栈参数调用属于后续扩展。
   用户代码节出现不支持指令时自动回退原生启动。
+- 目标 VM 入口初始化遵循 Mach-O `LC_MAIN` 的 `main(argc, argv)` 约定；ELF/PE 的入口点为
+  CRT 启动代码时目标虚拟化通常不可用，`pack` 会退回原生负载启动路径（可用 `--no-target-vm`
+  显式选择）。
 - 壳采用“追加负载的自解压原生壳”模型，容器解析当前只读取元数据，不重写节表/重定位/导入表。
 - 加密密钥存于 footer 用于壳解密，属于壳混淆/完整性模型而非隐藏密钥的强密码学模型。
 

@@ -304,10 +304,29 @@ int spawn_process(const std::string& executable_path,
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION process{};
 
+    // Preserve the caller's standard streams (to files, pipes, or console)
+    // for the child payload process.
+    HANDLE std_input = GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE std_output = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE std_error = GetStdHandle(STD_ERROR_HANDLE);
+    BOOL inherit_handles = FALSE;
+    if (std_input != nullptr && std_input != INVALID_HANDLE_VALUE &&
+        std_output != nullptr && std_output != INVALID_HANDLE_VALUE &&
+        std_error != nullptr && std_error != INVALID_HANDLE_VALUE) {
+        SetHandleInformation(std_input, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        SetHandleInformation(std_output, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        SetHandleInformation(std_error, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        startup.dwFlags = STARTF_USESTDHANDLES;
+        startup.hStdInput = std_input;
+        startup.hStdOutput = std_output;
+        startup.hStdError = std_error;
+        inherit_handles = TRUE;
+    }
+
     BOOL created = CreateProcessW(
         application.c_str(),
         command_line.data(),
-        nullptr, nullptr, FALSE, 0, nullptr, nullptr,
+        nullptr, nullptr, inherit_handles, 0, nullptr, nullptr,
         &startup, &process);
     if (!created) {
         throw Error("failed to start payload executable (Windows error " +

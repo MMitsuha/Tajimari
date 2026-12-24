@@ -697,15 +697,19 @@ void parse_macho(std::span<const uint8_t> data, BinaryInfo& info) {
                 section.size = read_u64(data, sec + 40, "Mach-O section size");
                 uint32_t offset = read_u32(data, sec + 48, "Mach-O section offset");
                 uint32_t flags = read_u32(data, sec + 64, "Mach-O section flags");
+                uint32_t section_type = flags & 0xFFU;
+                bool zerofill = section_type == 0x1U ||   // S_ZEROFILL
+                                section_type == 0xCU ||   // S_GB_ZEROFILL
+                                section_type == 0x12U;    // S_THREAD_LOCAL_ZEROFILL
                 section.file_offset = offset;
-                section.file_size = section.size;
+                section.file_size = zerofill ? 0 : section.size;
                 section.flags = flags;
                 section.executable = (initprot & 4U) != 0 ||
                                      (flags & 0x80000000U) != 0 ||
                                      (flags & 0x00000400U) != 0;
                 section.readable = (initprot & 1U) != 0;
                 section.writable = (initprot & 2U) != 0;
-                if (offset + section.file_size > data.size()) {
+                if (!zerofill && offset + section.file_size > data.size()) {
                     throw Error("Mach-O section data extends past end of file");
                 }
                 info.sections.push_back(std::move(section));
@@ -732,15 +736,19 @@ void parse_macho(std::span<const uint8_t> data, BinaryInfo& info) {
                 section.size = read_u32(data, sec + 36, "Mach-O section size");
                 uint32_t offset = read_u32(data, sec + 40, "Mach-O section offset");
                 uint32_t flags = read_u32(data, sec + 56, "Mach-O section flags");
+                uint32_t section_type = flags & 0xFFU;
+                bool zerofill = section_type == 0x1U ||   // S_ZEROFILL
+                                section_type == 0xCU ||   // S_GB_ZEROFILL
+                                section_type == 0x12U;    // S_THREAD_LOCAL_ZEROFILL
                 section.file_offset = offset;
-                section.file_size = section.size;
+                section.file_size = zerofill ? 0 : section.size;
                 section.flags = flags;
                 section.executable = (initprot & 4U) != 0 ||
                                      (flags & 0x80000000U) != 0 ||
                                      (flags & 0x00000400U) != 0;
                 section.readable = (initprot & 1U) != 0;
                 section.writable = (initprot & 2U) != 0;
-                if (offset + section.file_size > data.size()) {
+                if (!zerofill && offset + section.file_size > data.size()) {
                     throw Error("Mach-O section data extends past end of file");
                 }
                 info.sections.push_back(std::move(section));

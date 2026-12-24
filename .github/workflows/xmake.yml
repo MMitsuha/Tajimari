@@ -45,6 +45,9 @@ jobs:
       - name: Run tests
         run: xmake run tajimari_tests
 
+      - name: Run end-to-end tests
+        run: xmake run tajimari_e2e
+
   sanitizers:
     name: sanitizers (ubuntu-latest)
     runs-on: ubuntu-latest
