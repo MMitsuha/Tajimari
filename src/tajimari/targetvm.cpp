@@ -24,7 +24,9 @@ constexpr uint8_t ARM_TEMP2_REG = 37;
 constexpr uint8_t ARM_VREG_BASE = 40;  // low qword of vN = base + 2*N
 
 inline std::string vm_reg(uint8_t index) {
-    return "r" + std::to_string(index);
+    std::string name = "r";
+    name += std::to_string(index);
+    return name;
 }
 
 inline std::string arm_vec_low(uint8_t index) {
