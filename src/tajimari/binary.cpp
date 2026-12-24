@@ -93,7 +93,7 @@ public:
             uint64_t section_limit = std::max(section.size, section.file_size);
             if (rva >= section_rva && rva < section_rva + section_limit) {
                 uint64_t delta = rva - section_rva;
-                if (delta > section.file_size) {
+                if (delta >= section.file_size) {
                     throw Error("RVA outside raw section data while reading " + context);
                 }
                 uint64_t offset = section.file_offset + delta;
@@ -141,6 +141,10 @@ void parse_pe(std::span<const uint8_t> data, BinaryInfo& info) {
         throw Error("unsupported PE optional header magic");
     }
 
+    if (optional_size < 32) {
+        throw Error("PE optional header is too small");
+    }
+
     info.format = Format::PE;
     info.is_64 = pe64;
     info.architecture = architecture_from_machine(machine);
@@ -161,6 +165,10 @@ void parse_pe(std::span<const uint8_t> data, BinaryInfo& info) {
     uint32_t directory_count = read_u32(data, optional_offset + directory_count_offset,
                                         "PE directory count");
     directory_count = std::min<uint32_t>(directory_count, 16);
+    const uint32_t directories_bytes = directory_count * 8U;
+    if (optional_size < directory_count_offset + 4U + directories_bytes) {
+        throw Error("PE optional header is too small for data directories");
+    }
 
     uint32_t export_rva = 0;
     uint32_t export_size = 0;
@@ -253,23 +261,38 @@ void parse_pe(std::span<const uint8_t> data, BinaryInfo& info) {
             uint32_t thunk_rva = original_thunk != 0 ? original_thunk : first_thunk;
             if (thunk_rva != 0) {
                 size_t thunk_offset = context.rva_to_offset(thunk_rva, "PE import thunk table");
+                const size_t thunk_size = pe64 ? 8U : 4U;
                 size_t max_entries = 100000;
                 for (size_t entry = 0; entry < max_entries; ++entry) {
-                    if (thunk_offset + entry * 4 + 4 > data.size()) {
+                    size_t entry_offset = thunk_offset + entry * thunk_size;
+                    if (entry_offset + thunk_size > data.size()) {
                         throw Error("PE import thunk table out of bounds");
                     }
-                    uint32_t thunk = read_u32(data, thunk_offset + entry * 4, "PE import thunk");
+                    uint64_t thunk = pe64
+                        ? read_u64(data, entry_offset, "PE import thunk")
+                        : read_u32(data, entry_offset, "PE import thunk");
                     if (thunk == 0) {
                         break;
                     }
 
                     Import imported;
                     imported.library = library;
-                    if ((thunk & 0x80000000U) != 0) {
+                    bool by_ordinal = pe64
+                        ? ((thunk >> 63) & 1ULL) != 0
+                        : (thunk & 0x80000000U) != 0;
+                    if (by_ordinal) {
                         imported.by_ordinal = true;
-                        imported.ordinal = thunk & 0xFFFFU;
+                        imported.ordinal = static_cast<uint32_t>(thunk & 0xFFFFU);
                     } else {
-                        size_t name_offset = context.rva_to_offset(thunk, "PE imported name RVA");
+                        uint64_t name_rva64 = pe64
+                            ? (thunk & 0x7FFFFFFFFFFFFFFFULL)
+                            : thunk;
+                        if (name_rva64 > 0xFFFFFFFFULL) {
+                            throw Error("PE imported name RVA is out of range");
+                        }
+                        size_t name_offset = context.rva_to_offset(
+                            static_cast<uint32_t>(name_rva64),
+                            "PE imported name RVA");
                         if (name_offset + 2 > data.size()) {
                             throw Error("PE imported name structure out of bounds");
                         }
@@ -332,6 +355,13 @@ void parse_pe(std::span<const uint8_t> data, BinaryInfo& info) {
             }
         }
     }
+    for (const Export& exported : info.exports) {
+        if (exported.name == "main" || exported.name == "_main" ||
+            exported.name == "wmain" || exported.name == "WinMain") {
+            info.main_entry_point = exported.address;
+            break;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -378,6 +408,10 @@ void parse_elf(std::span<const uint8_t> data, BinaryInfo& info) {
 
     uint64_t base = std::numeric_limits<uint64_t>::max();
     if (phoff != 0 && phnum > 0) {
+        const uint16_t expected_phentsize = elf64 ? 56 : 32;
+        if (phentsize < expected_phentsize) {
+            throw Error("ELF program header entry size is too small");
+        }
         require_range(data, phoff, static_cast<size_t>(phnum) * phentsize,
                       "ELF program headers");
         for (uint16_t i = 0; i < phnum; ++i) {
@@ -402,6 +436,9 @@ void parse_elf(std::span<const uint8_t> data, BinaryInfo& info) {
     std::vector<uint64_t> section_ent_sizes;
 
     if (shoff != 0 && shnum > 0) {
+        if (shentsize < section_size) {
+            throw Error("ELF section header entry size is too small");
+        }
         require_range(data, shoff, static_cast<size_t>(shnum) * shentsize,
                       "ELF section headers");
 
@@ -411,10 +448,11 @@ void parse_elf(std::span<const uint8_t> data, BinaryInfo& info) {
             return offset;
         };
 
-        // Resolve the string table first.
+        // Resolve the string table first (SHN_UNDEF means no section names).
         size_t string_table_offset = 0;
         size_t string_table_size = 0;
-        if (shstrndx < shnum) {
+        bool has_section_names = false;
+        if (shstrndx != 0 && shstrndx < shnum) {
             size_t header_offset = read_sh(shstrndx, "ELF string table section");
             string_table_offset = elf64
                 ? read_u64(data, header_offset + 24, "ELF string table offset")
@@ -424,6 +462,7 @@ void parse_elf(std::span<const uint8_t> data, BinaryInfo& info) {
                 : read_u32(data, header_offset + 20, "ELF string table size");
             require_range(data, string_table_offset, string_table_size,
                           "ELF section name table");
+            has_section_names = string_table_size > 0;
         }
 
         for (uint16_t i = 0; i < shnum; ++i) {
@@ -451,7 +490,7 @@ void parse_elf(std::span<const uint8_t> data, BinaryInfo& info) {
                 : read_u32(data, header_offset + 36, "ELF section entry size");
 
             std::string name;
-            if (string_table_offset != 0 || shstrndx < shnum) {
+            if (has_section_names) {
                 name = read_cstring_in_window(data, string_table_offset,
                                               name_index, string_table_size,
                                               "ELF section name");
@@ -488,12 +527,13 @@ void parse_elf(std::span<const uint8_t> data, BinaryInfo& info) {
         return true;
     };
 
-    // Dynamic symbols: undefined symbols become imports, global defined
-    // functions become exports.
+    // Dynamic and regular symbol tables: undefined dynamic symbols become
+    // imports, global/weak defined functions become exports.
     for (size_t s = 0; s < section_types.size(); ++s) {
-        if (section_types[s] != 11) {  // SHT_DYNSYM
+        if (section_types[s] != 11 && section_types[s] != 2) {  // DYNSYM/SYMTAB
             continue;
         }
+        bool is_dynsym = section_types[s] == 11;
 
         size_t sym_size = elf64 ? 24 : 16;
         size_t stride = static_cast<size_t>(
@@ -535,17 +575,25 @@ void parse_elf(std::span<const uint8_t> data, BinaryInfo& info) {
             uint8_t bind = static_cast<uint8_t>(info_byte >> 4);  // STB_LOCAL=0 etc.
             uint8_t type = static_cast<uint8_t>(info_byte & 0xF); // STT_*
 
-            if (section_index == 0) {
+            if (section_index == 0 && is_dynsym) {
                 Import imported;
                 imported.library = "ELF";
                 imported.name = name;
                 info.imports.push_back(std::move(imported));
-            } else if ((bind == 1 || bind == 2) && (type == 2 || type == 0)) {
+            } else if (section_index != 0 && (bind == 1 || bind == 2) &&
+                       (type == 2 || type == 0)) {
                 Export exported;
                 exported.name = name;
                 exported.address = value;
                 info.exports.push_back(std::move(exported));
             }
+        }
+    }
+
+    for (const Export& exported : info.exports) {
+        if (exported.name == "main" || exported.name == "_main") {
+            info.main_entry_point = exported.address;
+            break;
         }
     }
 }
@@ -663,17 +711,28 @@ void parse_macho(std::span<const uint8_t> data, BinaryInfo& info) {
     uint32_t symoff = 0, nsyms = 0, stroff = 0, strsize = 0;
     bool has_symtab = false;
 
+    const uint64_t commands_end =
+        static_cast<uint64_t>(header_size) + sizeofcmds;
     size_t command_offset = header_size;
     for (uint32_t i = 0; i < ncmds; ++i) {
+        if (static_cast<uint64_t>(command_offset) + 8 > commands_end) {
+            throw Error("Mach-O load command exceeds sizeofcmds");
+        }
         require_range(data, command_offset, 8, "Mach-O load command header");
         uint32_t cmd = read_u32(data, command_offset, "Mach-O load command id");
         uint32_t cmdsize = read_u32(data, command_offset + 4, "Mach-O load command size");
         if (cmdsize < 8) {
             throw Error("Mach-O load command has invalid size");
         }
+        if (static_cast<uint64_t>(command_offset) + cmdsize > commands_end) {
+            throw Error("Mach-O load command exceeds sizeofcmds");
+        }
         require_range(data, command_offset, cmdsize, "Mach-O load command body");
 
         if (cmd == 0x19U) {  // LC_SEGMENT_64
+            if (cmdsize < 72) {
+                throw Error("Mach-O LC_SEGMENT_64 command is too small");
+            }
             uint64_t vmaddr = read_u64(data, command_offset + 24, "Mach-O segment address");
             uint64_t filesize = read_u64(data, command_offset + 48, "Mach-O segment file size");
             uint64_t fileoff = read_u64(data, command_offset + 40, "Mach-O segment file offset");
@@ -715,6 +774,9 @@ void parse_macho(std::span<const uint8_t> data, BinaryInfo& info) {
                 info.sections.push_back(std::move(section));
             }
         } else if (cmd == 0x1U) {  // LC_SEGMENT (32-bit)
+            if (cmdsize < 56) {
+                throw Error("Mach-O LC_SEGMENT command is too small");
+            }
             uint32_t vmaddr = read_u32(data, command_offset + 24, "Mach-O segment address");
             uint32_t filesize = read_u32(data, command_offset + 36, "Mach-O segment file size");
             uint32_t fileoff = read_u32(data, command_offset + 32, "Mach-O segment file offset");
@@ -754,10 +816,16 @@ void parse_macho(std::span<const uint8_t> data, BinaryInfo& info) {
                 info.sections.push_back(std::move(section));
             }
         } else if (cmd == 0x80000028U) {  // LC_MAIN
+            if (cmdsize < 24) {
+                throw Error("Mach-O LC_MAIN command is too small");
+            }
             require_range(data, command_offset, 24, "Mach-O LC_MAIN command");
             entry_offset = read_u64(data, command_offset + 8, "Mach-O entry offset");
             has_main_entry = true;
         } else if (cmd == 0x2U) {  // LC_SYMTAB
+            if (cmdsize < 24) {
+                throw Error("Mach-O LC_SYMTAB command is too small");
+            }
             require_range(data, command_offset, 24, "Mach-O LC_SYMTAB command");
             symoff = read_u32(data, command_offset + 8, "Mach-O symbol table offset");
             nsyms = read_u32(data, command_offset + 12, "Mach-O symbol count");
@@ -771,6 +839,9 @@ void parse_macho(std::span<const uint8_t> data, BinaryInfo& info) {
 
     info.image_base = base_found ? base : 0;
     info.entry_point = has_main_entry ? info.image_base + entry_offset : info.image_base;
+    if (has_main_entry) {
+        info.main_entry_point = info.entry_point;
+    }
 
     if (has_symtab) {
         parse_macho_symtab(data, info, is64, symoff, nsyms, stroff, strsize);

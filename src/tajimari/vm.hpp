@@ -9,6 +9,58 @@
 
 namespace tajimari::vm {
 
+// Generic extended-operation selectors used with Kind::ExtOp. Operands and
+// results are passed through the VM stack as raw IEEE-754 bit patterns.
+namespace ext {
+constexpr uint64_t AddSS = 0;
+constexpr uint64_t AddSD = 1;
+constexpr uint64_t SubSS = 2;
+constexpr uint64_t SubSD = 3;
+constexpr uint64_t MulSS = 4;
+constexpr uint64_t MulSD = 5;
+constexpr uint64_t DivSS = 6;
+constexpr uint64_t DivSD = 7;
+constexpr uint64_t SqrtSS = 8;
+constexpr uint64_t SqrtSD = 9;
+constexpr uint64_t MinSS = 10;
+constexpr uint64_t MinSD = 11;
+constexpr uint64_t MaxSS = 12;
+constexpr uint64_t MaxSD = 13;
+constexpr uint64_t CmpSS = 14;
+constexpr uint64_t CmpSD = 15;
+constexpr uint64_t CvtSS2SD = 16;
+constexpr uint64_t CvtSD2SS = 17;
+constexpr uint64_t Cvtsi2SS32 = 18;
+constexpr uint64_t Cvtsi2SS64 = 19;
+constexpr uint64_t Cvtsi2SD32 = 20;
+constexpr uint64_t Cvtsi2SD64 = 21;
+constexpr uint64_t CvttSS2SI32 = 22;
+constexpr uint64_t CvttSS2SI64 = 23;
+constexpr uint64_t CvttSD2SI32 = 24;
+constexpr uint64_t CvttSD2SI64 = 25;
+constexpr uint64_t CvtSS2SI32 = 26;
+constexpr uint64_t CvtSS2SI64 = 27;
+constexpr uint64_t CvtSD2SI32 = 28;
+constexpr uint64_t CvtSD2SI64 = 29;
+constexpr uint64_t Add2F = 30;
+constexpr uint64_t Sub2F = 31;
+constexpr uint64_t Mul2F = 32;
+constexpr uint64_t Div2F = 33;
+constexpr uint64_t Sqrt2F = 34;
+constexpr uint64_t Min2F = 35;
+constexpr uint64_t Max2F = 36;
+constexpr uint64_t Cvtsi2SS32U = 37;
+constexpr uint64_t Cvtsi2SS64U = 38;
+constexpr uint64_t Cvtsi2SD32U = 39;
+constexpr uint64_t Cvtsi2SD64U = 40;
+constexpr uint64_t CvttSS2UI32 = 41;
+constexpr uint64_t CvttSS2UI64 = 42;
+constexpr uint64_t CvttSD2UI32 = 43;
+constexpr uint64_t CvttSD2UI64 = 44;
+constexpr uint64_t ArmCmpSS = 45;
+constexpr uint64_t ArmCmpSD = 46;
+}  // namespace ext
+
 // The VM is a stack machine modelled on VMProtect's VM command set.
 // Every semantic operation is realised by one of several randomly-keyed
 // handlers. The bytecode stream contains a randomized handler id followed by
@@ -57,6 +109,88 @@ enum class Kind : uint8_t {
     CallNativeReg,
     Ret,
     Nop,
+    AddF8,
+    AddF16,
+    AddF32,
+    AddF64,
+    SubF8,
+    SubF16,
+    SubF32,
+    SubF64,
+    AdcF8,
+    AdcF16,
+    AdcF32,
+    AdcF64,
+    SbbF8,
+    SbbF16,
+    SbbF32,
+    SbbF64,
+    Udiv32,
+    Udiv64,
+    PushFlags,
+    PopFlags,
+    Trap,
+    AndF8,
+    AndF16,
+    AndF32,
+    AndF64,
+    Jcs,
+    Jcc,
+    Jhi,
+    Jls,
+    Jmi,
+    Jpl,
+    Jvs,
+    Jvc,
+    Cmp8,
+    Cmp16,
+    IncF8,
+    IncF16,
+    IncF32,
+    IncF64,
+    DecF8,
+    DecF16,
+    DecF32,
+    DecF64,
+    ShlF8,
+    ShlF16,
+    ShlF32,
+    ShlF64,
+    ShrF8,
+    ShrF16,
+    ShrF32,
+    ShrF64,
+    SarF8,
+    SarF16,
+    SarF32,
+    SarF64,
+    RolF8,
+    RolF16,
+    RolF32,
+    RolF64,
+    RorF8,
+    RorF16,
+    RorF32,
+    RorF64,
+    MulExtU8,
+    MulExtU16,
+    MulExtU32,
+    MulExtU64,
+    MulExtS8,
+    MulExtS16,
+    MulExtS32,
+    MulExtS64,
+    DivExtU8,
+    DivExtU16,
+    DivExtU32,
+    DivExtU64,
+    DivExtS8,
+    DivExtS16,
+    DivExtS32,
+    DivExtS64,
+    Sdiv32,
+    Sdiv64,
+    ExtOp,
     Count,
 };
 
@@ -137,7 +271,9 @@ uint64_t execute_from(const Program& program,
                       std::span<const uint64_t> input_registers,
                       const MemoryWindow* memory = nullptr,
                       uint64_t max_steps = 50'000'000,
-                      const NativeBridge* native = nullptr);
+                      const NativeBridge* native = nullptr,
+                      std::vector<uint64_t>* final_registers = nullptr,
+                      uint64_t* steps_used = nullptr);
 
 uint64_t execute(const Program& program,
                  std::span<const uint64_t> input_registers,

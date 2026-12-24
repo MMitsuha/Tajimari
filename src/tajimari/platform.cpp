@@ -28,6 +28,84 @@ namespace tajimari::platform {
 
 namespace {
 
+#if defined(__linux__)
+// glibc rejects dlopen() on PIE executables because of DF_1_PIE. The target
+// payload is already a temporary copy, so clear that flag to allow loading it
+// as a native module for target-VM execution.
+void clear_elf_pie_flag(const std::string& path) {
+    try {
+        std::vector<uint8_t> data = read_file(path);
+        if (data.size() < 64 || data[4] != 2 || data[5] != 1) {
+            return;
+        }
+        auto u16_at = [&](size_t offset) -> uint16_t {
+            return static_cast<uint16_t>(data[offset]) |
+                   (static_cast<uint16_t>(data[offset + 1]) << 8);
+        };
+        auto u32_at = [&](size_t offset) -> uint32_t {
+            return static_cast<uint32_t>(data[offset]) |
+                   (static_cast<uint32_t>(data[offset + 1]) << 8) |
+                   (static_cast<uint32_t>(data[offset + 2]) << 16) |
+                   (static_cast<uint32_t>(data[offset + 3]) << 24);
+        };
+        auto u64_at = [&](size_t offset) -> uint64_t {
+            uint64_t value = 0;
+            for (int i = 0; i < 8; ++i) {
+                value |= static_cast<uint64_t>(data[offset + i]) << (i * 8);
+            }
+            return value;
+        };
+        auto put_u64 = [&](size_t offset, uint64_t value) {
+            for (int i = 0; i < 8; ++i) {
+                data[offset + i] = static_cast<uint8_t>((value >> (i * 8)) & 0xFF);
+            }
+        };
+        uint64_t phoff = u64_at(32);
+        uint16_t phentsize = u16_at(54);
+        uint16_t phnum = u16_at(56);
+        if (phentsize < 56 || phoff > data.size()) {
+            return;
+        }
+        for (uint16_t i = 0; i < phnum; ++i) {
+            uint64_t ph = phoff + static_cast<uint64_t>(i) * phentsize;
+            if (ph + 56 > data.size()) {
+                return;
+            }
+            uint32_t ptype = u32_at(static_cast<size_t>(ph));
+            if (ptype != 2) {  // PT_DYNAMIC
+                continue;
+            }
+            uint64_t offset = u64_at(static_cast<size_t>(ph + 8));
+            uint64_t filesz = u64_at(static_cast<size_t>(ph + 32));
+            if (offset > data.size()) {
+                return;
+            }
+            uint64_t end = offset + filesz;
+            if (end > data.size()) {
+                end = data.size();
+            }
+            for (uint64_t entry = offset; entry + 16 <= end; entry += 16) {
+                int64_t tag = static_cast<int64_t>(u64_at(static_cast<size_t>(entry)));
+                if (tag == 0) {
+                    return;
+                }
+                if (tag == 0x6ffffffb) {  // DT_FLAGS_1
+                    uint64_t value = u64_at(static_cast<size_t>(entry + 8));
+                    uint64_t cleared = value & ~0x08000000ULL;  // DF_1_PIE
+                    if (cleared != value) {
+                        put_u64(static_cast<size_t>(entry + 8), cleared);
+                        write_file(path, data);
+                    }
+                    return;
+                }
+            }
+            return;
+        }
+    } catch (...) {
+    }
+}
+#endif
+
 #ifdef _WIN32
 std::wstring to_wide(const std::string& text) {
     int length = static_cast<int>(text.size());
@@ -206,6 +284,9 @@ LoadedImage load_image(const std::string& path, uint64_t target_image_base) {
     auto canonical = std::filesystem::canonical(path, canonical_error);
     std::string wanted = canonical_error ? path : canonical.string();
 
+#if defined(__linux__)
+    clear_elf_pie_flag(path);
+#endif
     void* handle = ::dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (handle == nullptr) {
         const char* message = ::dlerror();
@@ -248,7 +329,7 @@ LoadedImage load_image(const std::string& path, uint64_t target_image_base) {
     SearchContext context{wanted, 0, false};
     ::dl_iterate_phdr([](struct dl_phdr_info* info, size_t, void* data) -> int {
         auto* search = static_cast<SearchContext*>(data);
-        if (info->dlpi_name == nullptr || info->dlpi_name[0] == ' ') {
+        if (info->dlpi_name == nullptr || info->dlpi_name[0] == '\0') {
             return 0;
         }
         std::error_code error;
@@ -313,14 +394,19 @@ int spawn_process(const std::string& executable_path,
     if (std_input != nullptr && std_input != INVALID_HANDLE_VALUE &&
         std_output != nullptr && std_output != INVALID_HANDLE_VALUE &&
         std_error != nullptr && std_error != INVALID_HANDLE_VALUE) {
-        SetHandleInformation(std_input, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-        SetHandleInformation(std_output, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-        SetHandleInformation(std_error, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-        startup.dwFlags = STARTF_USESTDHANDLES;
-        startup.hStdInput = std_input;
-        startup.hStdOutput = std_output;
-        startup.hStdError = std_error;
-        inherit_handles = TRUE;
+        BOOL input_ok = SetHandleInformation(
+            std_input, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        BOOL output_ok = SetHandleInformation(
+            std_output, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        BOOL error_ok = SetHandleInformation(
+            std_error, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        if (input_ok && output_ok && error_ok) {
+            startup.dwFlags = STARTF_USESTDHANDLES;
+            startup.hStdInput = std_input;
+            startup.hStdOutput = std_output;
+            startup.hStdError = std_error;
+            inherit_handles = TRUE;
+        }
     }
 
     BOOL created = CreateProcessW(

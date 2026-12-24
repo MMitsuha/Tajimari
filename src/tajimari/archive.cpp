@@ -15,6 +15,34 @@ namespace {
 
 constexpr const char* FNV_PRIME = "0x100000001b3";
 
+// Derive a distinct nonce for each encrypted archive region so the same
+// ChaCha20 keystream is never reused.
+crypto::Nonce region_nonce(const crypto::Nonce& base, uint32_t region) {
+    if (region == 0) {
+        return base;
+    }
+    crypto::Nonce nonce = base;
+    uint32_t value = (static_cast<uint32_t>(nonce[8]) << 24) |
+                     (static_cast<uint32_t>(nonce[9]) << 16) |
+                     (static_cast<uint32_t>(nonce[10]) << 8) |
+                     static_cast<uint32_t>(nonce[11]);
+    value += region;
+    nonce[8] = static_cast<uint8_t>((value >> 24) & 0xFF);
+    nonce[9] = static_cast<uint8_t>((value >> 16) & 0xFF);
+    nonce[10] = static_cast<uint8_t>((value >> 8) & 0xFF);
+    nonce[11] = static_cast<uint8_t>(value & 0xFF);
+    return nonce;
+}
+
+bool regions_overlap(uint64_t lhs_offset, uint64_t lhs_size,
+                     uint64_t rhs_offset, uint64_t rhs_size) {
+    if (lhs_size == 0 || rhs_size == 0) {
+        return false;
+    }
+    return lhs_offset < rhs_offset + rhs_size &&
+           rhs_offset < lhs_offset + lhs_size;
+}
+
 // This routine is virtualized into bytecode and executed by the shell before
 // the payload is launched. Inputs: r0 = payload address, r1 = payload size,
 // r5 = expected FNV-1a hash. Result: 0 when intact, 1 when tampered.
@@ -134,13 +162,13 @@ std::vector<uint8_t> create_pack(std::span<const uint8_t> shell,
         compressed.assign(target.begin(), target.end());
     }
 
-    crypto::encrypt_bytes(compressed, key, nonce);
+    crypto::encrypt_bytes(compressed, key, region_nonce(nonce, 0));
 
     std::vector<uint8_t> vm_encrypted;
     bool vm_flag = false;
     if (options.virtualize) {
         std::vector<uint8_t> vm_blob = vm::assemble_script(guard_script(), vm_seed);
-        crypto::encrypt_bytes(vm_blob, key, nonce);
+        crypto::encrypt_bytes(vm_blob, key, region_nonce(nonce, 1));
         vm_encrypted = std::move(vm_blob);
         vm_flag = true;
     }
@@ -149,7 +177,7 @@ std::vector<uint8_t> create_pack(std::span<const uint8_t> shell,
     bool target_vm_flag = false;
     if (options.target_vm_blob.has_value() && !options.target_vm_blob->empty()) {
         std::vector<uint8_t> blob = options.target_vm_blob.value();
-        crypto::encrypt_bytes(blob, key, nonce);
+        crypto::encrypt_bytes(blob, key, region_nonce(nonce, 2));
         target_vm_encrypted = std::move(blob);
         target_vm_flag = true;
     }
@@ -204,25 +232,42 @@ Unpacked unpack(std::span<const uint8_t> file) {
         throw Error("archive target VM blob extends beyond file data");
     }
 
-    const uint64_t payload_region_end = footer.payload_offset + footer.payload_size;
-    if (footer.vm_size != 0 &&
-        footer.vm_offset < payload_region_end &&
-        footer.vm_offset + footer.vm_size > footer.payload_offset) {
+    constexpr uint16_t known_flags = FLAG_COMPRESSED | FLAG_ANTI_DEBUG |
+                                     FLAG_VM | FLAG_TARGET_VM;
+    if ((footer.flags & static_cast<uint16_t>(~known_flags)) != 0) {
+        throw Error("archive footer contains unknown flags");
+    }
+    if ((footer.flags & FLAG_VM) != 0 && footer.vm_size == 0) {
+        throw Error("VM flag set but no VM blob is present");
+    }
+    if ((footer.flags & FLAG_VM) == 0 && footer.vm_size != 0) {
+        throw Error("VM blob present but VM flag is not set");
+    }
+    if ((footer.flags & FLAG_TARGET_VM) != 0 && footer.target_vm_size == 0) {
+        throw Error("target VM flag set but no target VM blob is present");
+    }
+    if ((footer.flags & FLAG_TARGET_VM) == 0 && footer.target_vm_size != 0) {
+        throw Error("target VM blob present but target VM flag is not set");
+    }
+    if (regions_overlap(footer.payload_offset, footer.payload_size,
+                        footer.vm_offset, footer.vm_size)) {
         throw Error("archive payload and VM blob overlap");
     }
-    const uint64_t vm_region_end = footer.vm_offset + footer.vm_size;
-    if (footer.target_vm_size != 0 &&
-        footer.target_vm_offset < vm_region_end &&
-        footer.target_vm_offset + footer.target_vm_size > footer.vm_offset) {
+    if (regions_overlap(footer.payload_offset, footer.payload_size,
+                        footer.target_vm_offset, footer.target_vm_size)) {
+        throw Error("archive payload and target VM blob overlap");
+    }
+    if (regions_overlap(footer.vm_offset, footer.vm_size,
+                        footer.target_vm_offset, footer.target_vm_size)) {
         throw Error("archive VM guard and target VM blobs overlap");
     }
 
-    crypto::ChaCha20 cipher(footer.key, footer.nonce);
+    crypto::ChaCha20 payload_cipher(footer.key, region_nonce(footer.nonce, 0));
 
     std::vector<uint8_t> payload(
         file.begin() + static_cast<size_t>(footer.payload_offset),
         file.begin() + static_cast<size_t>(footer.payload_offset + footer.payload_size));
-    cipher.xor_stream(payload);
+    payload_cipher.xor_stream(payload);
 
     if ((footer.flags & FLAG_COMPRESSED) != 0) {
         payload = compress::lzss_decompress(payload, footer.original_size);
@@ -241,7 +286,8 @@ Unpacked unpack(std::span<const uint8_t> file) {
         std::vector<uint8_t> vm_blob(
             file.begin() + static_cast<size_t>(footer.vm_offset),
             file.begin() + static_cast<size_t>(footer.vm_offset + footer.vm_size));
-        cipher.xor_stream(vm_blob);
+        crypto::ChaCha20 vm_cipher(footer.key, region_nonce(footer.nonce, 1));
+        vm_cipher.xor_stream(vm_blob);
 
         vm::Program program = vm::parse_blob(vm_blob);
         if (program.register_count < 8) {
@@ -273,7 +319,9 @@ Unpacked unpack(std::span<const uint8_t> file) {
             file.begin() + static_cast<size_t>(footer.target_vm_offset),
             file.begin() + static_cast<size_t>(footer.target_vm_offset +
                                                 footer.target_vm_size));
-        cipher.xor_stream(target_vm_blob);
+        crypto::ChaCha20 target_cipher(
+            footer.key, region_nonce(footer.nonce, 2));
+        target_cipher.xor_stream(target_vm_blob);
         // Validate the serialized target function VM bundle during unpack.
         targetvm::parse_bundle(target_vm_blob);
     }

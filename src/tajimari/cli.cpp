@@ -235,11 +235,18 @@ int command_pack(const std::vector<std::string>& args,
 
     size_t target_vm_instructions = 0;
     size_t target_vm_functions = 0;
-    if (!no_target_vm) {
+    // Target VM startup models a user-level main(argc, argv). Mach-O LC_MAIN
+    // provides it directly; ELF/PE use a discovered main symbol when present.
+    if (!no_target_vm &&
+        (info.format == binary::Format::MachO || info.main_entry_point != 0)) {
         try {
             uint64_t target_seed = seed.has_value() ? (seed.value() == 0 ? 1ULL : seed.value()) : 0;
+            binary::BinaryInfo translation_info = info;
+            if (info.main_entry_point != 0) {
+                translation_info.entry_point = info.main_entry_point;
+            }
             targetvm::Translation translation =
-                targetvm::translate_entry(target, info, target_seed);
+                targetvm::translate_entry(target, translation_info, target_seed);
             target_vm_instructions = translation.program.instructions.size();
             target_vm_functions = translation.functions.size();
             options.target_vm_blob = std::move(translation.blob);

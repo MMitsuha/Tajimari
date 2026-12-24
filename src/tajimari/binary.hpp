@@ -52,6 +52,9 @@ struct BinaryInfo {
     bool is_64 = false;
     bool is_executable = false;
     uint64_t entry_point = 0;
+    // User-level main entry when it can be identified (Mach-O LC_MAIN or a
+    // symbol named main). Used by target VM execution.
+    uint64_t main_entry_point = 0;
     uint64_t image_base = 0;
     uint64_t file_size = 0;
     std::vector<Section> sections;

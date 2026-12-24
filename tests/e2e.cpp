@@ -13,7 +13,10 @@
 
 #include "tajimari/archive.hpp"
 #include "tajimari/base.hpp"
+#include "tajimari/binary.hpp"
 #include "tajimari/platform.hpp"
+#include "tajimari/targetvm.hpp"
+#include "tajimari/vm.hpp"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -869,6 +872,53 @@ void test_pack_modes_and_inspect(TestContext& context) {
           "corrupted footer hash reports error");
 }
 
+void test_crafted_bundle_rejection(TestContext& context) {
+#if !defined(__APPLE__)
+    (void)context;
+    return;
+#else
+    const std::string tajimari = context.binary("tajimari");
+    const std::string sample = context.binary("tajimari_fibonacci");
+    std::vector<uint8_t> shell = tajimari::platform::read_file(tajimari);
+    std::vector<uint8_t> target = tajimari::platform::read_file(sample);
+    tajimari::binary::BinaryInfo info = tajimari::binary::parse_binary(target);
+
+    tajimari::vm::Program program;
+    // ARM64 requires at least 37 registers for translator scratch space and
+    // x86-64 requires at least 20; use one below the bound to ensure the
+    // shell rejects the bundle instead of writing out of bounds.
+    program.register_count =
+        info.architecture == tajimari::binary::Architecture::ARM_64 ? 33 : 17;
+    program.entry = 0;
+    tajimari::vm::HandlerDescriptor handler;
+    handler.encoded_id = 0;
+    handler.kind = tajimari::vm::Kind::Nop;
+    program.handlers.push_back(handler);
+    tajimari::vm::Instruction instruction;
+    instruction.kind = tajimari::vm::Kind::Nop;
+    instruction.handler_index = 0;
+    program.instructions.push_back(instruction);
+    auto blob = tajimari::targetvm::serialize_bundle(
+        program, {{info.entry_point - info.image_base, 0}});
+
+    tajimari::pack::PackOptions options;
+    options.compress = true;
+    options.virtualize = true;
+    options.seed = 123;
+    options.target_vm_blob = blob;
+    std::vector<uint8_t> packed =
+        tajimari::pack::create_pack(shell, target, options);
+    std::string output = context.scratch("crafted_bundle" + context.exe_suffix());
+    tajimari::platform::write_file(output, packed);
+    tajimari::platform::make_executable(output);
+    RunResult result = context.run(output, {"10"});
+    check(result.exit_code == 1,
+          "crafted small-register bundle exits with error rather than crashing");
+    check(contains(result.err, "scratch registers"),
+          "crafted small-register bundle reports missing scratch registers");
+#endif
+}
+
 struct TestCase {
     const char* name;
     void (*function)(TestContext&);
@@ -898,6 +948,7 @@ int main(int argc, char** argv) {
             {"vm tools", test_vm_tools},
             {"pack and run samples", test_pack_and_run_samples},
             {"pack modes and inspect", test_pack_modes_and_inspect},
+            {"crafted bundle rejection", test_crafted_bundle_rejection},
         };
         for (const TestCase& test_case : cases) {
             try {

@@ -1,5 +1,6 @@
 #include "tajimari/shell.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -28,7 +29,7 @@ std::array<uint64_t, 2> invoke_arm64_native(uint64_t host_address,
     uint64_t result0 = 0;
     uint64_t result1 = 0;
     __asm__ __volatile__(
-        "mov x11, x30\n"
+        "str x30, [sp, #-16]!\n"
         "ldp x0, x1, [%[regs]]\n"
         "ldp x2, x3, [%[regs], #16]\n"
         "ldp x4, x5, [%[regs], #32]\n"
@@ -36,13 +37,14 @@ std::array<uint64_t, 2> invoke_arm64_native(uint64_t host_address,
         "ldr x8, [%[regs], #64]\n"
         "mov x12, %[addr]\n"
         "blr x12\n"
-        "mov x30, x11\n"
+        "ldr x30, [sp], #16\n"
         "mov %[res0], x0\n"
         "mov %[res1], x1\n"
         : [res0] "=r" (result0), [res1] "=r" (result1)
         : [regs] "r" (vm_registers), [addr] "r" (host_address)
         : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
-          "x8", "x9", "x10", "x11", "x12", "x30");
+          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+          "x16", "x17", "x30", "cc", "memory");
     return {result0, result1};
 }
 #endif
@@ -55,7 +57,8 @@ public:
     HostNativeBridge(binary::Architecture architecture, uint64_t host_base,
                      const vm::Program* program,
                      const std::unordered_map<uint64_t, uint32_t>* function_entries)
-        : architecture_(architecture), program_(program), function_entries_(function_entries) {
+        : architecture_(architecture), program_(program),
+          function_entries_(function_entries) {
         image_base = host_base;
     }
 
@@ -66,9 +69,37 @@ public:
             uint64_t offset = host_address - image_base;
             auto it = function_entries_->find(offset);
             if (it != function_entries_->end()) {
-                uint64_t result = vm::execute_from(
-                    *program_, it->second, registers, nullptr,
-                    50'000'000, this);
+                if (recursion_depth_ >= 512) {
+                    throw Error("VM native bridge recursion depth exceeded");
+                }
+                if (remaining_steps_ == 0) {
+                    throw Error("VM execution exceeded its step budget");
+                }
+                std::vector<uint64_t> callee_registers;
+                uint64_t used_steps = 0;
+                ++recursion_depth_;
+                uint64_t result = 0;
+                try {
+                    result = vm::execute_from(
+                        *program_, it->second, registers, nullptr,
+                        remaining_steps_, this, &callee_registers, &used_steps);
+                } catch (...) {
+                    --recursion_depth_;
+                    throw;
+                }
+                --recursion_depth_;
+                remaining_steps_ = used_steps >= remaining_steps_
+                    ? 0 : remaining_steps_ - used_steps;
+                // Propagate guest-visible registers (including x1/RDX
+                // secondary return values and caller-saved registers).
+                size_t register_limit =
+                    architecture_ == binary::Architecture::ARM_64 ? 32U : 16U;
+                size_t copy_count = std::min(
+                    std::min(register_limit, registers.size()),
+                    callee_registers.size());
+                for (size_t i = 0; i < copy_count; ++i) {
+                    registers[i] = callee_registers[i];
+                }
                 registers[0] = result;
                 return;
             }
@@ -107,16 +138,21 @@ public:
                                        registers[8], registers[9]);
             registers[0] = result;
 #else
-            using Function = uint64_t (*)(uint64_t, uint64_t, uint64_t,
-                                          uint64_t, uint64_t, uint64_t);
+            struct NativePair {
+                uint64_t first = 0;
+                uint64_t second = 0;
+            };
+            using Function = NativePair (*)(uint64_t, uint64_t, uint64_t,
+                                            uint64_t, uint64_t, uint64_t);
             auto function = reinterpret_cast<Function>(host_address);
-            // SysV x86-64: RDI, RSI, RDX, RCX, R8, R9; return RAX.
+            // SysV x86-64: RDI, RSI, RDX, RCX, R8, R9; return RAX:RDX.
             if (registers.size() < 10) {
                 throw Error("x86-64 native call needs at least 10 VM registers");
             }
-            uint64_t result = function(registers[7], registers[6], registers[2],
-                                       registers[1], registers[8], registers[9]);
-            registers[0] = result;
+            NativePair result = function(registers[7], registers[6], registers[2],
+                                         registers[1], registers[8], registers[9]);
+            registers[0] = result.first;
+            registers[1] = result.second;
 #endif
             return;
         }
@@ -128,6 +164,8 @@ private:
     binary::Architecture architecture_;
     const vm::Program* program_;
     const std::unordered_map<uint64_t, uint32_t>* function_entries_;
+    mutable uint64_t remaining_steps_ = 50'000'000;
+    mutable size_t recursion_depth_ = 0;
 };
 
 int run_virtualized_target(const binary::BinaryInfo& info,
@@ -147,7 +185,9 @@ int run_virtualized_target(const binary::BinaryInfo& info,
             function_entries[entry.image_offset] = entry.vm_entry;
         }
 
-        uint64_t entry_offset = info.entry_point - info.image_base;
+        uint64_t target_entry = info.main_entry_point != 0
+            ? info.main_entry_point : info.entry_point;
+        uint64_t entry_offset = target_entry - info.image_base;
         auto entry_it = function_entries.find(entry_offset);
         if (entry_it == function_entries.end()) {
             throw Error("target VM bundle has no entry for the target entry point");
@@ -171,8 +211,11 @@ int run_virtualized_target(const binary::BinaryInfo& info,
         std::vector<uint64_t> registers(program.register_count, 0);
 
         if (info.architecture == binary::Architecture::ARM_64) {
-            if (program.register_count <= 32) {
-                throw Error("ARM64 target VM program does not declare SP/base registers");
+#if !defined(__aarch64__)
+            throw Error("ARM64 target VM cannot run on this host architecture");
+#else
+            if (program.register_count < 37) {
+                throw Error("ARM64 target VM program does not declare scratch registers");
             }
             registers[0] = arguments.size();  // x0 = argc (Mach-O LC_MAIN main)
             registers[1] = reinterpret_cast<uint64_t>(argument_pointers.data());
@@ -183,17 +226,27 @@ int run_virtualized_target(const binary::BinaryInfo& info,
             registers[33] = 0;                 // XZR scratch
             registers[35] = 0;                 // discard scratch
             registers[36] = 8;                 // LDP/STP second element offset
+#endif
         } else if (info.architecture == binary::Architecture::X86_64) {
-            if (program.register_count <= 16) {
-                throw Error("x86-64 target VM program does not declare RSP/base registers");
+#if !defined(__x86_64__) && !defined(_M_X64)
+            throw Error("x86-64 target VM cannot run on this host architecture");
+#else
+            if (program.register_count < 20) {
+                throw Error("x86-64 target VM program does not declare scratch registers");
             }
             // Mapping follows x86 register encoding: 0=RAX,1=RCX,2=RDX,3=RBX,
             // 4=RSP,5=RBP,6=RSI,7=RDI,8..15=R8..R15,16=host base scratch.
-            registers[7] = arguments.size();  // RDI = argc for LC_MAIN main
+#ifdef _WIN32
+            registers[1] = arguments.size();  // RCX = argc (Windows x64)
+            registers[2] = reinterpret_cast<uint64_t>(argument_pointers.data());
+#else
+            registers[7] = arguments.size();  // RDI = argc (SysV)
             registers[6] = reinterpret_cast<uint64_t>(argument_pointers.data());
+#endif
             registers[4] = stack_pointer;     // RSP
             registers[16] = image.host_base;  // host base scratch
             registers[19] = 0;                // zero-offset scratch
+#endif
         } else {
             throw Error("target VM execution supports ARM64 and x86-64 only");
         }
@@ -259,7 +312,9 @@ int execute_packed(std::span<const uint8_t> self_image,
         }
 
         int exit_code = 0;
-        if (!unpacked.target_vm_blob.empty()) {
+        if (!unpacked.target_vm_blob.empty() &&
+            (info.format == binary::Format::MachO ||
+             info.main_entry_point != 0)) {
             targetvm::ParsedBundle bundle =
                 targetvm::parse_bundle(unpacked.target_vm_blob);
             exit_code = run_virtualized_target(info, child_arguments,

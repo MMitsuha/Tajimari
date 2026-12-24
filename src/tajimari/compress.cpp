@@ -74,6 +74,16 @@ public:
         return value;
     }
 
+    bool has_trailing_data() {
+        if (used_ < 8) {
+            if ((current_ >> used_) != 0) {
+                return true;
+            }
+            used_ = 8;
+        }
+        return position_ < data_.size();
+    }
+
 private:
     std::span<const uint8_t> data_;
     size_t position_ = 0;
@@ -97,10 +107,11 @@ std::vector<uint8_t> lzss_compress(std::span<const uint8_t> input) {
     std::vector<uint8_t> output;
     BitWriter writer;
 
-    std::array<int, HASH_SIZE> head{};
-    head.fill(-1);
-    std::array<int, WINDOW_SIZE> prev{};
-    prev.fill(-1);
+    constexpr size_t no_position = std::numeric_limits<size_t>::max();
+    std::array<size_t, HASH_SIZE> head{};
+    head.fill(no_position);
+    std::array<size_t, WINDOW_SIZE> prev{};
+    prev.fill(no_position);
 
     auto insert = [&](size_t position) {
         if (position + 2 >= n) {
@@ -109,7 +120,7 @@ std::vector<uint8_t> lzss_compress(std::span<const uint8_t> input) {
         uint32_t h = hash3(input, position);
         size_t slot = position & WINDOW_MASK;
         prev[slot] = head[h];
-        head[h] = static_cast<int>(position);
+        head[h] = position;
     };
 
     size_t position = 0;
@@ -119,11 +130,11 @@ std::vector<uint8_t> lzss_compress(std::span<const uint8_t> input) {
 
         if (position + 2 < n) {
             uint32_t h = hash3(input, position);
-            int candidate = head[h];
+            size_t candidate = head[h];
             int inspected = 0;
 
-            while (candidate >= 0 && inspected < 64) {
-                size_t cand = static_cast<size_t>(candidate);
+            while (candidate != no_position && inspected < 64) {
+                size_t cand = candidate;
                 if (cand >= position) {
                     break;
                 }
@@ -145,8 +156,8 @@ std::vector<uint8_t> lzss_compress(std::span<const uint8_t> input) {
                     }
                 }
 
-                int next = prev[cand & WINDOW_MASK];
-                if (next >= candidate) {
+                size_t next = prev[cand & WINDOW_MASK];
+                if (next == no_position || next >= candidate) {
                     break;
                 }
                 candidate = next;
@@ -179,6 +190,13 @@ std::vector<uint8_t> lzss_decompress(std::span<const uint8_t> compressed,
     if (expected_size > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
         throw Error("payload size exceeds addressable memory");
     }
+    // A back-reference consumes 22 bits and can produce at most 258 bytes,
+    // so a compressed stream cannot expand beyond ~94x its size (plus tail).
+    const uint64_t maximum_expansion =
+        static_cast<uint64_t>(compressed.size()) * 96ULL + 258ULL;
+    if (expected_size > maximum_expansion) {
+        throw Error("declared uncompressed size is impossible for compressed payload");
+    }
 
     std::vector<uint8_t> output;
     output.reserve(static_cast<size_t>(expected_size));
@@ -209,6 +227,9 @@ std::vector<uint8_t> lzss_decompress(std::span<const uint8_t> compressed,
         }
     }
 
+    if (reader.has_trailing_data()) {
+        throw Error("compressed payload has trailing data");
+    }
     return output;
 }
 
