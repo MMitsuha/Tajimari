@@ -99,17 +99,14 @@
 
       <!-- Capability pills -->
       <g transform="translate(0, 224)" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="600">
-        <rect x="0" y="0" width="82" height="28" rx="6" fill="#0C2233" stroke="#0EA5E9" stroke-opacity="0.5"/>
-        <text x="41" y="18.5" text-anchor="middle" fill="#7DD3FC">C++20</text>
+        <rect x="0" y="0" width="72" height="28" rx="6" fill="#0C2233" stroke="#0EA5E9" stroke-opacity="0.5"/>
+        <text x="36" y="14.5" text-anchor="middle" dominant-baseline="central" fill="#7DD3FC">C++20</text>
 
-        <rect x="92" y="0" width="128" height="28" rx="6" fill="#171E38" stroke="#6366F1" stroke-opacity="0.5"/>
-        <text x="156" y="18.5" text-anchor="middle" fill="#A5B4FC">Zero Deps</text>
+        <rect x="84" y="0" width="144" height="28" rx="6" fill="#231D13" stroke="#F59E0B" stroke-opacity="0.45"/>
+        <text x="156" y="14.5" text-anchor="middle" dominant-baseline="central" fill="#FCD34D">172 VM Handlers</text>
 
-        <rect x="230" y="0" width="150" height="28" rx="6" fill="#231D13" stroke="#F59E0B" stroke-opacity="0.45"/>
-        <text x="305" y="18.5" text-anchor="middle" fill="#FCD34D">172 VM Handlers</text>
-
-        <rect x="390" y="0" width="152" height="28" rx="6" fill="#102521" stroke="#10B981" stroke-opacity="0.45"/>
-        <text x="466" y="18.5" text-anchor="middle" fill="#6EE7B7">PE / ELF / Mach-O</text>
+        <rect x="240" y="0" width="160" height="28" rx="6" fill="#102521" stroke="#10B981" stroke-opacity="0.45"/>
+        <text x="320" y="14.5" text-anchor="middle" dominant-baseline="central" fill="#6EE7B7">PE / ELF / Mach-O</text>
       </g>
     </g>
   </g>
