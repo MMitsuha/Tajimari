@@ -1,0 +1,144 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" width="1200" height="540" role="img" aria-label="Tajimari Protected Container Layout &amp; Runtime Virtualization Pipeline">
+  <defs>
+    <linearGradient id="arch-bg-l" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F8FAFC"/>
+    </linearGradient>
+    <marker id="arrow-cyan-l" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#0284C7"/>
+    </marker>
+    <marker id="arrow-indigo-l" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#4F46E5"/>
+    </marker>
+    <marker id="arrow-emerald-l" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#059669"/>
+    </marker>
+    <marker id="arrow-amber-l" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#D97706"/>
+    </marker>
+    <marker id="arrow-slate-l" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#64748B"/>
+    </marker>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="1199" height="539" rx="16" fill="url(#arch-bg-l)" stroke="#CBD5E1" stroke-width="1.2"/>
+
+  <!-- Section 1: Protected Binary Layout -->
+  <text x="32" y="38" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700" letter-spacing="2.2" fill="#0284C7">01 · PROTECTED EXECUTABLE LAYOUT</text>
+  <text x="1168" y="38" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748B">PE / ELF / Mach-O loaders ignore trailing bytes</text>
+
+  <!-- 5 Segment Bar -->
+  <g transform="translate(32, 54)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif">
+    <rect x="0" y="0" width="236" height="74" rx="10" fill="#F1F5F9" stroke="#94A3B8" stroke-width="1.4"/>
+    <text x="118" y="29" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0F172A">Native Shell Image</text>
+    <text x="118" y="51" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#475569">tajimari binary (PE/ELF/Mach-O)</text>
+
+    <text x="247" y="42" text-anchor="middle" font-size="15" font-weight="700" fill="#94A3B8">+</text>
+
+    <rect x="258" y="0" width="224" height="74" rx="10" fill="#E0F2FE" stroke="#0284C7" stroke-opacity="0.65" stroke-width="1.4"/>
+    <text x="370" y="29" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0C4A6E">Encrypted Payload</text>
+    <text x="370" y="51" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#0369A1">ChaCha20 + optional LZSS</text>
+
+    <text x="493" y="42" text-anchor="middle" font-size="15" font-weight="700" fill="#94A3B8">+</text>
+
+    <rect x="504" y="0" width="186" height="74" rx="10" fill="#E0E7FF" stroke="#4F46E5" stroke-opacity="0.65" stroke-width="1.4"/>
+    <text x="597" y="29" text-anchor="middle" font-size="13.5" font-weight="700" fill="#312E81">VM Guard</text>
+    <text x="597" y="51" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#4338CA">TJVM · FNV-1a check</text>
+
+    <text x="701" y="42" text-anchor="middle" font-size="15" font-weight="700" fill="#94A3B8">+</text>
+
+    <rect x="712" y="0" width="236" height="74" rx="10" fill="#F3E8FF" stroke="#9333EA" stroke-opacity="0.65" stroke-width="1.4"/>
+    <text x="830" y="29" text-anchor="middle" font-size="13.5" font-weight="700" fill="#581C87">Target VM Bundle</text>
+    <text x="830" y="51" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#7E22CE">TJMB · bytecode + fn map</text>
+
+    <text x="959" y="42" text-anchor="middle" font-size="15" font-weight="700" fill="#94A3B8">+</text>
+
+    <rect x="970" y="0" width="166" height="74" rx="10" fill="#FEF3C7" stroke="#D97706" stroke-opacity="0.7" stroke-width="1.4"/>
+    <text x="1053" y="29" text-anchor="middle" font-size="13.5" font-weight="700" fill="#78350F">Footer v2</text>
+    <text x="1053" y="51" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#B45309">TJMR · 116 bytes</text>
+  </g>
+
+  <line x1="32" y1="156" x2="1168" y2="156" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- Section 2: Runtime Execution Pipeline -->
+  <text x="32" y="186" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700" letter-spacing="2.2" fill="#4F46E5">02 · RUNTIME SHELL &amp; VIRTUALIZATION PIPELINE</text>
+  <text x="1168" y="186" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#64748B">Recursive user-function VM dispatch with native ABI trampoline</text>
+
+  <!-- Top row: Unpack & Verification -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif">
+    <rect x="32" y="208" width="194" height="84" rx="12" fill="#F8FAFC" stroke="#94A3B8" stroke-width="1.4"/>
+    <text x="48" y="232" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#0284C7">STEP 1</text>
+    <text x="48" y="254" font-size="14" font-weight="700" fill="#0F172A">Footer &amp; Anti-Debug</text>
+    <text x="48" y="275" font-size="11.5" fill="#475569">解析尾部 TJMR 与调试器检测</text>
+
+    <line x1="226" y1="250" x2="262" y2="250" stroke="#0284C7" stroke-width="1.8" marker-end="url(#arrow-cyan-l)"/>
+
+    <rect x="270" y="208" width="234" height="84" rx="12" fill="#F0F9FF" stroke="#0284C7" stroke-opacity="0.6" stroke-width="1.4"/>
+    <text x="286" y="232" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#0284C7">STEP 2</text>
+    <text x="286" y="254" font-size="14" font-weight="700" fill="#0F172A">ChaCha20 &amp; LZSS</text>
+    <text x="286" y="275" font-size="11.5" fill="#475569">解密负载、VM 守卫与目标 Bundle</text>
+
+    <line x1="504" y1="250" x2="540" y2="250" stroke="#4F46E5" stroke-width="1.8" marker-end="url(#arrow-indigo-l)"/>
+
+    <rect x="548" y="208" width="256" height="84" rx="12" fill="#EEF2FF" stroke="#4F46E5" stroke-opacity="0.6" stroke-width="1.4"/>
+    <text x="564" y="232" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#4F46E5">STEP 3</text>
+    <text x="564" y="254" font-size="14" font-weight="700" fill="#0F172A">双重 FNV-1a 完整性守卫</text>
+    <text x="564" y="275" font-size="11.5" fill="#475569">虚拟化 VM 守卫字节码 + 原生复核</text>
+
+    <line x1="804" y1="250" x2="840" y2="250" stroke="#059669" stroke-width="1.8" marker-end="url(#arrow-emerald-l)"/>
+
+    <rect x="848" y="208" width="320" height="84" rx="12" fill="#ECFDF5" stroke="#059669" stroke-opacity="0.6" stroke-width="1.4"/>
+    <text x="864" y="232" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#059669">STEP 4 · DISPATCH</text>
+    <text x="864" y="254" font-size="14" font-weight="700" fill="#0F172A">执行模式分发与映像装载</text>
+    <text x="864" y="275" font-family="ui-monospace, monospace" font-size="11" fill="#047857">bundle ? dlopen/LoadLibraryW : spawn</text>
+  </g>
+
+  <path d="M 1008 292 L 1008 320 L 210 320 L 210 344" fill="none" stroke="#4F46E5" stroke-width="1.8" marker-end="url(#arrow-indigo-l)"/>
+  <rect x="526" y="308" width="164" height="22" rx="11" fill="#E0E7FF" stroke="#4F46E5" stroke-opacity="0.5"/>
+  <text x="608" y="323" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10.5" font-weight="600" fill="#3730A3">FLAG_TARGET_VM active</text>
+
+  <!-- Bottom row: VM Execution & Bridge -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif">
+    <rect x="32" y="352" width="356" height="156" rx="14" fill="#FAF5FF" stroke="#9333EA" stroke-opacity="0.65" stroke-width="1.6"/>
+    <text x="52" y="378" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#7E22CE">STEP 5 · STACK VM ENGINE</text>
+    <text x="52" y="402" font-size="15.5" font-weight="700" fill="#0F172A">VMProtect 风格栈式解释器</text>
+    <text x="52" y="425" font-size="12" fill="#334155">• 43 种语义指令 × 4 随机变体 = 172 个 Handler</text>
+    <text x="52" y="446" font-size="12" fill="#334155">• Per-Handler 操作数加密（ROL → XOR → ADD）</text>
+    <text x="52" y="467" font-size="12" fill="#334155">• 按目标 ABI 初始化寄存器与 1 MiB 虚拟栈</text>
+    <text x="52" y="488" font-family="ui-monospace, monospace" font-size="11" fill="#6B21A8">execute_from(program, entry_idx, regs, &amp;bridge)</text>
+
+    <line x1="388" y1="416" x2="438" y2="416" stroke="#0284C7" stroke-width="1.8" marker-end="url(#arrow-cyan-l)"/>
+    <line x1="444" y1="448" x2="394" y2="448" stroke="#059669" stroke-width="1.8" marker-end="url(#arrow-emerald-l)"/>
+
+    <rect x="446" y="352" width="262" height="156" rx="14" fill="#F0F9FF" stroke="#0284C7" stroke-opacity="0.65" stroke-width="1.6"/>
+    <text x="466" y="378" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#0284C7">HOST NATIVE BRIDGE</text>
+    <text x="466" y="402" font-size="15" font-weight="700" fill="#0F172A">CallNative / CallNativeReg</text>
+    <text x="466" y="426" font-family="ui-monospace, monospace" font-size="11.5" fill="#475569">offset = host_addr - image_base</text>
+    <rect x="466" y="440" width="222" height="52" rx="8" fill="#FFFFFF" stroke="#BAE6FD" stroke-width="1"/>
+    <text x="478" y="461" font-size="11.5" fill="#047857">✓ 命中函数表 → 递归进入 VM</text>
+    <text x="478" y="481" font-size="11.5" fill="#B45309">✗ 未命中函数表 → 原生 ABI 桥</text>
+
+    <line x1="708" y1="392" x2="758" y2="392" stroke="#059669" stroke-width="1.8" marker-end="url(#arrow-emerald-l)"/>
+    <line x1="708" y1="468" x2="758" y2="468" stroke="#D97706" stroke-width="1.8" marker-end="url(#arrow-amber-l)"/>
+
+    <rect x="766" y="352" width="204" height="72" rx="12" fill="#ECFDF5" stroke="#059669" stroke-opacity="0.65" stroke-width="1.4"/>
+    <text x="782" y="376" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#059669">USER FUNCTION HIT</text>
+    <text x="782" y="397" font-size="13" font-weight="700" fill="#064E3B">递归共享 VM 执行</text>
+    <text x="782" y="414" font-size="11" fill="#047857">写回 r0 返回值继续解释</text>
+
+    <rect x="766" y="436" width="204" height="72" rx="12" fill="#FFFBEB" stroke="#D97706" stroke-opacity="0.65" stroke-width="1.4"/>
+    <text x="782" y="460" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#D97706">STUB / IMPORT MISS</text>
+    <text x="782" y="481" font-size="13" font-weight="700" fill="#78350F">宿主 ABI Trampoline</text>
+    <text x="782" y="498" font-size="11" fill="#92400E">ARM64 x0..x8 / SysV / Win64</text>
+
+    <rect x="992" y="352" width="176" height="156" rx="14" fill="#F8FAFC" stroke="#94A3B8" stroke-dasharray="5 4" stroke-width="1.4"/>
+    <text x="1008" y="378" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#475569">NATIVE FALLBACK</text>
+    <text x="1008" y="401" font-size="14" font-weight="700" fill="#0F172A">原生进程回退</text>
+    <text x="1008" y="424" font-size="11.5" fill="#475569">--no-target-vm 或含未</text>
+    <text x="1008" y="442" font-size="11.5" fill="#475569">支持指令时直接拉起：</text>
+    <text x="1008" y="470" font-family="ui-monospace, monospace" font-size="10.5" fill="#334155">Unix : fork + execv</text>
+    <text x="1008" y="490" font-family="ui-monospace, monospace" font-size="10.5" fill="#334155">Win  : CreateProcessW</text>
+
+    <path d="M 1080 292 L 1080 344" fill="none" stroke="#64748B" stroke-dasharray="4 4" stroke-width="1.5" marker-end="url(#arrow-slate-l)"/>
+  </g>
+</svg>
