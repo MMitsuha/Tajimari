@@ -8,10 +8,9 @@
 
 <br>
 
-[![CI](https://github.com/MMitsuha/Tajimari/actions/workflows/xmake.yml/badge.svg)](https://github.com/MMitsuha/Tajimari/actions/workflows/xmake.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/MMitsuha/Tajimari/xmake.yml?branch=master&style=flat-square&label=CI)](https://github.com/MMitsuha/Tajimari/actions/workflows/xmake.yml)
 ![C++20](https://img.shields.io/badge/C%2B%2B-20-0284C7?style=flat-square&logo=cplusplus&logoColor=white)
 ![Build](https://img.shields.io/badge/build-xmake-4F46E5?style=flat-square)
-![Dependencies](https://img.shields.io/badge/dependencies-zero-10B981?style=flat-square)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-334155?style=flat-square)
 [![License: AGPL v3](https://img.shields.io/badge/license-AGPL--3.0--or--later-D97706?style=flat-square)](LICENSE.txt)
 
