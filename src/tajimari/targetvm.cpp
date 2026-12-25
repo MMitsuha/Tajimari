@@ -11918,6 +11918,49 @@ Translation translate_x86_entry(std::span<const uint8_t> target,
                     return finish(false, false, 0);
                 }
 
+                // VPTEST (66 0F 38 17), VEX.128/256.WIG.
+                if (v66 && vex_op == 0x17) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint8_t dst = modrm.reg_field;
+                    lines.push_back("mov " + vm_reg(X86_TEMP_A) + ", 0");
+                    lines.push_back("mov " + vm_reg(X86_TEMP_B) + ", 0");
+                    for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+                        auto s2 = load_src2_lane(modrm.operand, lane,
+                                                 X86_TEMP_C, X86_TEMP_D);
+                        for (uint32_t h = 0; h < 2U; ++h) {
+                            uint8_t d_q = vec_q(dst, lane * 2U + h);
+                            uint8_t s_q = h == 0 ? s2.first : s2.second;
+                            lines.push_back("mov " + vm_reg(X86_TEMP_E) + ", " +
+                                            vm_reg(d_q));
+                            lines.push_back("and " + vm_reg(X86_TEMP_E) + ", " +
+                                            vm_reg(s_q));
+                            lines.push_back("or " + vm_reg(X86_TEMP_A) + ", " +
+                                            vm_reg(X86_TEMP_E));
+                            lines.push_back("mov " + vm_reg(X86_TEMP_E) + ", " +
+                                            vm_reg(d_q));
+                            lines.push_back("nor " + vm_reg(X86_TEMP_E) + ", 0");
+                            lines.push_back("and " + vm_reg(X86_TEMP_E) + ", " +
+                                            vm_reg(s_q));
+                            lines.push_back("or " + vm_reg(X86_TEMP_B) + ", " +
+                                            vm_reg(X86_TEMP_E));
+                        }
+                    }
+                    // Packed flags: bit0=CF ((~dst & src) == 0), bit2=ZF ((dst & src) == 0), OF=SF=0.
+                    std::string tag = "VPTEST_" + hex_u64(pc);
+                    lines.push_back("mov " + vm_reg(X86_TEMP_C) + ", 0");
+                    lines.push_back("cmp " + vm_reg(X86_TEMP_A) + ", 0");
+                    lines.push_back("jne " + tag + "_nz");
+                    lines.push_back("or " + vm_reg(X86_TEMP_C) + ", 4");
+                    lines.push_back(tag + "_nz:");
+                    lines.push_back("cmp " + vm_reg(X86_TEMP_B) + ", 0");
+                    lines.push_back("jne " + tag + "_nc");
+                    lines.push_back("or " + vm_reg(X86_TEMP_C) + ", 1");
+                    lines.push_back(tag + "_nc:");
+                    lines.push_back("push " + vm_reg(X86_TEMP_C));
+                    lines.push_back("popflags");
+                    return finish(false, false, 0);
+                }
+
                 // VPERMPS (66 0F 38 16) / VPERMD (66 0F 38 36), VEX.256.W0.
                 if (v66 && vex_l && !vex_w &&
                     (vex_op == 0x16 || vex_op == 0x36)) {
