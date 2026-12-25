@@ -1,6 +1,7 @@
 #include "tajimari/cli.hpp"
 
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <optional>
@@ -10,7 +11,9 @@
 #include "tajimari/archive.hpp"
 #include "tajimari/base.hpp"
 #include "tajimari/binary.hpp"
+#include "tajimari/license.hpp"
 #include "tajimari/platform.hpp"
+#include "tajimari/runtime_config.hpp"
 #include "tajimari/targetvm.hpp"
 #include "tajimari/vm.hpp"
 
@@ -24,10 +27,24 @@ void print_usage() {
         "\n"
         "Usage:\n"
         "  tajimari pack <executable> [-o <output>] [--anti-debug]\n"
+        "                          [--anti-vm] [--memory-protection]\n"
+        "                          [--import-protection]\n"
+        "                          [--license-secret <64-hex>]\n"
+        "                          [--license-public-key <64-hex>]\n"
+        "                          [--virtual-file <name>=<path>]\n"
+        "                          [--string-protection]\n"
+        "                          [--resource-protection]\n"
         "                          [--no-vm] [--no-target-vm] [--no-compress]\n"
         "                          [--shell <image>]\n"
         "                          [--seed <number>]\n"
         "  tajimari inspect <executable-or-protected-file>\n"
+        "  tajimari license generate (--secret <64-hex> | --private-key <64-hex>)\n"
+        "                           [--user <name>] [--email <email>]\n"
+        "                           [--expire YYYYMMDD] [--max-build YYYYMMDD]\n"
+        "                           [--hwid <id>] [--running-time <minutes>]\n"
+        "                           [--data <hex>]\n"
+        "  tajimari license keygen [--seed <64-hex>]\n"
+        "  tajimari license hwid\n"
         "  tajimari vm assemble <script.vmasm> [-o <blob>] [--seed <number>]\n"
         "  tajimari vm disassemble <blob>\n"
         "  tajimari vm run <blob> [--data <file>] [--reg rN=<value>]\n"
@@ -58,8 +75,16 @@ std::string flags_text(uint16_t flags) {
     std::vector<std::string> parts;
     if (flags & pack::FLAG_COMPRESSED) parts.push_back("compressed");
     if (flags & pack::FLAG_ANTI_DEBUG) parts.push_back("anti-debug");
+    if (flags & pack::FLAG_ANTI_VM) parts.push_back("anti-vm");
+    if (flags & pack::FLAG_MEMORY_PROTECTED) parts.push_back("memory-protected");
+    if (flags & pack::FLAG_IMPORT_PROTECTED) parts.push_back("import-protected");
+    if (flags & pack::FLAG_LICENSING) parts.push_back("licensing");
+    if (flags & pack::FLAG_VIRTUAL_FILES) parts.push_back("virtual-files");
+    if (flags & pack::FLAG_STRING_PROTECTED) parts.push_back("string-protected");
+    if (flags & pack::FLAG_RESOURCE_PROTECTED) parts.push_back("resource-protected");
     if (flags & pack::FLAG_VM) parts.push_back("virtualized-guard");
     if (flags & pack::FLAG_TARGET_VM) parts.push_back("target-virtualization");
+    if (flags & pack::FLAG_SCRUBBED) parts.push_back("code-scrubbed");
     if (parts.empty()) parts.push_back("none");
     std::string result;
     for (size_t i = 0; i < parts.size(); ++i) {
@@ -147,6 +172,14 @@ int command_pack(const std::vector<std::string>& args,
     std::string output;
     std::string shell_path;
     bool anti_debug = false;
+    bool anti_vm = false;
+    bool memory_protection = false;
+    bool import_protection = false;
+    bool string_protection = false;
+    bool resource_protection = false;
+    runtime::Config runtime_config;
+    runtime_config.build_date = license::current_date();
+    std::vector<std::pair<std::string, std::string>> virtual_file_specs;
     bool no_vm = false;
     bool no_target_vm = false;
     bool no_compress = false;
@@ -174,6 +207,60 @@ int command_pack(const std::vector<std::string>& args,
         } else if (arg == "--anti-debug") {
             anti_debug = true;
             ++i;
+        } else if (arg == "--anti-vm") {
+            anti_vm = true;
+            ++i;
+        } else if (arg == "--memory-protection") {
+            memory_protection = true;
+            ++i;
+        } else if (arg == "--import-protection") {
+            import_protection = true;
+            ++i;
+        } else if (arg == "--string-protection") {
+            string_protection = true;
+            ++i;
+        } else if (arg == "--resource-protection") {
+            resource_protection = true;
+            ++i;
+        } else if (arg == "--license-secret") {
+            if (i + 1 >= args.size()) {
+                throw Error("missing value after --license-secret");
+            }
+            std::vector<uint8_t> secret;
+            if (!license::hex_decode(args[i + 1], secret) ||
+                secret.size() != runtime_config.license_secret.size()) {
+                throw Error("--license-secret expects 64 hex characters");
+            }
+            std::memcpy(runtime_config.license_secret.data(), secret.data(),
+                        secret.size());
+            runtime_config.has_license_secret = true;
+            i += 2;
+        } else if (arg == "--license-public-key") {
+            if (i + 1 >= args.size()) {
+                throw Error("missing value after --license-public-key");
+            }
+            std::vector<uint8_t> public_key;
+            if (!license::hex_decode(args[i + 1], public_key) ||
+                public_key.size() != runtime_config.license_public_key.size()) {
+                throw Error("--license-public-key expects 64 hex characters");
+            }
+            std::memcpy(runtime_config.license_public_key.data(),
+                        public_key.data(), public_key.size());
+            runtime_config.has_license_public_key = true;
+            i += 2;
+        } else if (arg == "--virtual-file") {
+            if (i + 1 >= args.size()) {
+                throw Error("missing value after --virtual-file");
+            }
+            const std::string& spec = args[i + 1];
+            size_t separator = spec.find('=');
+            if (separator == std::string::npos || separator == 0 ||
+                separator + 1 >= spec.size()) {
+                throw Error("--virtual-file expects <name>=<path>");
+            }
+            virtual_file_specs.emplace_back(spec.substr(0, separator),
+                                            spec.substr(separator + 1));
+            i += 2;
         } else if (arg == "--no-vm") {
             no_vm = true;
             ++i;
@@ -227,12 +314,31 @@ int command_pack(const std::vector<std::string>& args,
         shell_bytes = platform::read_file(shell_path);
     }
 
+    for (const auto& spec : virtual_file_specs) {
+        for (const runtime::VirtualFile& existing : runtime_config.virtual_files) {
+            if (existing.name == spec.first) {
+                throw Error("duplicate virtual file name: " + spec.first);
+            }
+        }
+        runtime::VirtualFile file;
+        file.name = spec.first;
+        file.data = platform::read_file(spec.second);
+        runtime_config.virtual_files.push_back(std::move(file));
+    }
+
     pack::PackOptions options;
     options.compress = !no_compress;
     options.anti_debug = anti_debug;
+    options.anti_vm = anti_vm;
+    options.memory_protection = memory_protection;
+    options.import_protection = import_protection;
+    options.licensing = runtime_config.has_license_secret ||
+                        runtime_config.has_license_public_key;
+    options.virtual_files = !runtime_config.virtual_files.empty();
     options.virtualize = !no_vm;
     options.seed = seed;
 
+    std::vector<uint8_t> payload_target = target;
     size_t target_vm_instructions = 0;
     size_t target_vm_functions = 0;
     // Target VM startup models a user-level main(argc, argv). Mach-O LC_MAIN
@@ -250,13 +356,55 @@ int command_pack(const std::vector<std::string>& args,
             target_vm_instructions = translation.program.instructions.size();
             target_vm_functions = translation.functions.size();
             options.target_vm_blob = std::move(translation.blob);
+
+            // VMP-style: once every user instruction lives in VM bytecode,
+            // destroy the original machine code in the stored payload so a
+            // decrypted payload cannot be disassembled back to the source.
+            uint64_t scrub_seed = target_seed != 0 ? target_seed : random_u64();
+            try {
+                targetvm::scrub_user_code(payload_target, info, scrub_seed);
+                // The original initializer code has just been erased; stop the
+                // OS loader from calling it and let the VM run initializers.
+                targetvm::neutralize_init_arrays(payload_target, info);
+                options.code_scrubbed = true;
+            } catch (const Error& error) {
+                std::cerr << "Payload code scrubbing unavailable: "
+                          << error.what() << "\n";
+                payload_target = target;
+                options.code_scrubbed = false;
+            }
         } catch (const Error& error) {
             std::cerr << "Target user-function VM translation unavailable: "
                       << error.what() << "\n";
         }
     }
 
-    std::vector<uint8_t> packed = pack::create_pack(shell_bytes, target, options);
+    if (string_protection) {
+        runtime_config.string_ranges =
+            runtime::find_string_ranges(payload_target, info);
+        if (!runtime_config.string_ranges.empty()) {
+            runtime::ensure_payload_key(runtime_config);
+            options.string_protection = true;
+        }
+    }
+    if (resource_protection) {
+        runtime_config.resource_ranges =
+            runtime::find_resource_ranges(payload_target, info);
+        if (!runtime_config.resource_ranges.empty()) {
+            runtime::ensure_payload_key(runtime_config);
+            options.resource_protection = true;
+        }
+    }
+    if (options.string_protection || options.resource_protection) {
+        runtime::apply_payload_protection(payload_target, runtime_config);
+    }
+    if (!runtime_config.empty()) {
+        payload_target = runtime::append_config(std::move(payload_target),
+                                                runtime_config);
+    }
+
+    std::vector<uint8_t> packed =
+        pack::create_pack(shell_bytes, payload_target, options);
     platform::write_file(output, packed);
     platform::make_executable(output);
 
@@ -295,7 +443,9 @@ int command_inspect(const std::vector<std::string>& args) {
     if (footer_opt.has_value()) {
         print_footer(footer_opt.value());
         pack::Unpacked unpacked = pack::unpack(bytes);
-        binary::BinaryInfo payload_info = binary::parse_binary(unpacked.payload);
+        runtime::Extracted extracted = runtime::extract_config(unpacked.payload);
+        runtime::apply_payload_protection(extracted.payload, extracted.config);
+        binary::BinaryInfo payload_info = binary::parse_binary(extracted.payload);
         print_binary(payload_info, "Protected payload");
         return 0;
     }
@@ -499,6 +649,135 @@ int command_vm_run(const std::vector<std::string>& args) {
     return 0;
 }
 
+bool parse_license_date(const std::string& token, license::Date& date) {
+    if (token.size() != 8) {
+        return false;
+    }
+    for (char c : token) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+    }
+    date.year = static_cast<uint16_t>(std::stoi(token.substr(0, 4)));
+    date.month = static_cast<uint8_t>(std::stoi(token.substr(4, 2)));
+    date.day = static_cast<uint8_t>(std::stoi(token.substr(6, 2)));
+    return date.month >= 1 && date.month <= 12 && date.day >= 1 &&
+           date.day <= 31;
+}
+
+int command_license(const std::vector<std::string>& args) {
+    if (args.size() < 3) {
+        throw Error("license expects generate, keygen, or hwid");
+    }
+    const std::string& subcommand = args[2];
+    if (subcommand == "hwid") {
+        if (args.size() != 3) {
+            throw Error("license hwid takes no arguments");
+        }
+        std::cout << license::current_hwid() << "\n";
+        return 0;
+    }
+    if (subcommand == "keygen") {
+        std::array<uint8_t, 32> seed{};
+        bool have_seed = false;
+        size_t i = 3;
+        while (i < args.size()) {
+            const std::string& arg = args[i];
+            if (arg == "--seed") {
+                if (i + 1 >= args.size()) {
+                    throw Error("missing value after --seed");
+                }
+                std::vector<uint8_t> bytes;
+                if (!license::hex_decode(args[i + 1], bytes) ||
+                    bytes.size() != seed.size()) {
+                    throw Error("--seed expects 64 hex characters");
+                }
+                std::memcpy(seed.data(), bytes.data(), seed.size());
+                have_seed = true;
+                i += 2;
+            } else {
+                throw Error("unknown license keygen option: " + arg);
+            }
+        }
+        if (!have_seed) {
+            seed = random_bytes<32>();
+        }
+        ed25519::PublicKey public_key = ed25519::public_key_from_seed(seed);
+        std::cout << "private "
+                  << license::hex_encode(
+                         std::span<const uint8_t>(seed.data(), seed.size()))
+                  << "\n";
+        std::cout << "public "
+                  << license::hex_encode(std::span<const uint8_t>(
+                         public_key.data(), public_key.size()))
+                  << "\n";
+        return 0;
+    }
+    if (subcommand != "generate") {
+        throw Error("unknown license subcommand: " + subcommand);
+    }
+    license::SerialSpec spec;
+    std::vector<uint8_t> secret;
+    std::vector<uint8_t> private_key;
+    bool have_secret = false;
+    bool have_private_key = false;
+    size_t i = 3;
+    while (i < args.size()) {
+        const std::string& arg = args[i];
+        if (i + 1 >= args.size()) {
+            throw Error("missing value after " + arg);
+        }
+        const std::string& value = args[i + 1];
+        if (arg == "--secret") {
+            if (!license::hex_decode(value, secret) || secret.size() != 32) {
+                throw Error("--secret expects 64 hex characters");
+            }
+            have_secret = true;
+        } else if (arg == "--private-key") {
+            if (!license::hex_decode(value, private_key) ||
+                private_key.size() != 32) {
+                throw Error("--private-key expects 64 hex characters");
+            }
+            have_private_key = true;
+        } else if (arg == "--user") {
+            spec.user_name = value;
+        } else if (arg == "--email") {
+            spec.email = value;
+        } else if (arg == "--expire") {
+            if (!parse_license_date(value, spec.expire)) {
+                throw Error("invalid --expire date (expected YYYYMMDD)");
+            }
+        } else if (arg == "--max-build") {
+            if (!parse_license_date(value, spec.max_build)) {
+                throw Error("invalid --max-build date (expected YYYYMMDD)");
+            }
+        } else if (arg == "--hwid") {
+            spec.required_hwid = value;
+        } else if (arg == "--running-time") {
+            spec.running_time =
+                static_cast<int>(parse_number(value, "running-time"));
+        } else if (arg == "--data") {
+            if (!license::hex_decode(value, spec.user_data)) {
+                throw Error("invalid --data hex string");
+            }
+        } else {
+            throw Error("unknown license generate option: " + arg);
+        }
+        i += 2;
+    }
+    if (have_secret == have_private_key) {
+        throw Error("license generate requires exactly one of --secret or --private-key");
+    }
+    if (have_private_key) {
+        ed25519::Seed seed{};
+        std::memcpy(seed.data(), private_key.data(), seed.size());
+        std::cout << license::create_serial_ed25519(spec, seed) << "\n";
+    } else {
+        std::cout << license::create_serial(spec, secret) << "\n";
+    }
+    return 0;
+}
+
 int command_vm(const std::vector<std::string>& args) {
     if (args.size() < 3) {
         throw Error("vm requires a subcommand: assemble, disassemble, or run");
@@ -539,6 +818,9 @@ int run(const std::vector<std::string>& arguments,
     }
     if (command == "vm") {
         return command_vm(arguments);
+    }
+    if (command == "license") {
+        return command_license(arguments);
     }
     throw Error("unknown command: " + command);
 }

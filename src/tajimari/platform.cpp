@@ -1,6 +1,9 @@
 #include "tajimari/platform.hpp"
 
+#include <algorithm>
 #include <cerrno>
+#include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -11,15 +14,27 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <intrin.h>
 #elif defined(__APPLE__)
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <libkern/OSCacheControl.h>
 #include <mach-o/dyld.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <pthread.h>
+#include <sys/mman.h>
+#include <sys/proc.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #else
 #include <dlfcn.h>
 #include <link.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -467,6 +482,490 @@ int spawn_process(const std::string& executable_path,
 #endif
 }
 
+void ad_hoc_sign(const std::string& path) {
+#if defined(__APPLE__)
+    pid_t pid = ::fork();
+    if (pid < 0) {
+        throw Error("fork failed while signing payload");
+    }
+    if (pid == 0) {
+        int null_fd = ::open("/dev/null", O_WRONLY);
+        if (null_fd >= 0) {
+            ::dup2(null_fd, STDOUT_FILENO);
+            ::dup2(null_fd, STDERR_FILENO);
+            ::close(null_fd);
+        }
+        char* const args[] = {
+            const_cast<char*>("/usr/bin/codesign"),
+            const_cast<char*>("--force"),
+            const_cast<char*>("--sign"),
+            const_cast<char*>("-"),
+            const_cast<char*>(path.c_str()),
+            nullptr};
+        ::execv(args[0], args);
+        _exit(127);
+    }
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            throw Error("waitpid failed while signing payload");
+        }
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        throw Error("failed to ad-hoc sign temporary payload");
+    }
+#else
+    (void)path;
+#endif
+}
+
+void* allocate_executable_code(size_t size) {
+#ifdef _WIN32
+    return VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT,
+                        PAGE_READWRITE);
+#elif defined(__APPLE__) && (defined(__aarch64__) || defined(_M_ARM64))
+    void* pointer = ::mmap(nullptr, size, PROT_READ | PROT_WRITE | PROT_EXEC,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+    if (pointer == MAP_FAILED) {
+        return nullptr;
+    }
+    pthread_jit_write_protect_np(0);
+    return pointer;
+#elif defined(__APPLE__)
+    void* pointer = ::mmap(nullptr, size, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return pointer == MAP_FAILED ? nullptr : pointer;
+#else
+    void* pointer = ::mmap(nullptr, size, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return pointer == MAP_FAILED ? nullptr : pointer;
+#endif
+}
+
+void seal_executable_code(void* address, size_t size) {
+    if (address == nullptr) {
+        return;
+    }
+#ifdef _WIN32
+    DWORD previous = 0;
+    VirtualProtect(address, size, PAGE_EXECUTE_READ, &previous);
+    FlushInstructionCache(GetCurrentProcess(), address, size);
+#elif defined(__APPLE__) && (defined(__aarch64__) || defined(_M_ARM64))
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(address, size);
+#elif defined(__APPLE__)
+    ::mprotect(address, size, PROT_READ | PROT_EXEC);
+#else
+    ::mprotect(address, size, PROT_READ | PROT_EXEC);
+#if defined(__arm__) || defined(__aarch64__)
+    __builtin___clear_cache(static_cast<char*>(address),
+                            static_cast<char*>(address) + size);
+#endif
+#endif
+}
+
+void set_executable_code_writable(void* address, size_t size, bool writable) {
+    if (address == nullptr) {
+        return;
+    }
+#ifdef _WIN32
+    DWORD previous = 0;
+    VirtualProtect(address, size,
+                   writable ? PAGE_READWRITE : PAGE_EXECUTE_READ, &previous);
+    if (!writable) {
+        FlushInstructionCache(GetCurrentProcess(), address, size);
+    }
+#elif defined(__APPLE__) && (defined(__aarch64__) || defined(_M_ARM64))
+    pthread_jit_write_protect_np(writable ? 0 : 1);
+    if (!writable) {
+        sys_icache_invalidate(address, size);
+    }
+#elif defined(__APPLE__)
+    ::mprotect(address, size, writable ? (PROT_READ | PROT_WRITE)
+                                       : (PROT_READ | PROT_EXEC));
+#else
+    ::mprotect(address, size, writable ? (PROT_READ | PROT_WRITE)
+                                       : (PROT_READ | PROT_EXEC));
+    if (!writable) {
+#if defined(__arm__) || defined(__aarch64__)
+        __builtin___clear_cache(static_cast<char*>(address),
+                                static_cast<char*>(address) + size);
+#endif
+    }
+#endif
+}
+
+void free_executable_code(void* address, size_t size) {
+    if (address == nullptr) {
+        return;
+    }
+#ifdef _WIN32
+    (void)size;
+    VirtualFree(address, 0, MEM_RELEASE);
+#else
+    ::munmap(address, size);
+#endif
+}
+
+bool query_memory_region(const void* address, MemoryRegionInfo* region) {
+    if (region == nullptr) {
+        return false;
+    }
+    *region = MemoryRegionInfo{};
+#ifdef _WIN32
+    MEMORY_BASIC_INFORMATION info{};
+    if (VirtualQuery(address, &info, sizeof(info)) == 0 ||
+        info.State != MEM_COMMIT) {
+        return false;
+    }
+    if ((info.Protect & PAGE_GUARD) != 0 ||
+        (info.Protect & 0xFFU) == PAGE_NOACCESS) {
+        return false;
+    }
+    DWORD protect = info.Protect & 0xFFU;
+    region->base = reinterpret_cast<uint64_t>(info.BaseAddress);
+    region->size = static_cast<uint64_t>(info.RegionSize);
+    region->readable =
+        protect == PAGE_READONLY || protect == PAGE_READWRITE ||
+        protect == PAGE_WRITECOPY || protect == PAGE_EXECUTE_READ ||
+        protect == PAGE_EXECUTE_READWRITE || protect == PAGE_EXECUTE_WRITECOPY;
+    region->writable =
+        protect == PAGE_READWRITE || protect == PAGE_WRITECOPY ||
+        protect == PAGE_EXECUTE_READWRITE || protect == PAGE_EXECUTE_WRITECOPY;
+    region->executable =
+        protect == PAGE_EXECUTE || protect == PAGE_EXECUTE_READ ||
+        protect == PAGE_EXECUTE_READWRITE || protect == PAGE_EXECUTE_WRITECOPY;
+    return true;
+#elif defined(__APPLE__)
+    uint64_t wanted = reinterpret_cast<uint64_t>(address);
+    if (wanted == 0) {
+        return false;
+    }
+    mach_vm_address_t region_address = static_cast<mach_vm_address_t>(wanted);
+    mach_vm_size_t region_size = 0;
+    vm_region_basic_info_data_64_t info{};
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object_name = MACH_PORT_NULL;
+    kern_return_t result = mach_vm_region(
+        mach_task_self(), &region_address, &region_size,
+        VM_REGION_BASIC_INFO_64,
+        reinterpret_cast<vm_region_info_t>(&info), &count, &object_name);
+    if (object_name != MACH_PORT_NULL) {
+        mach_port_deallocate(mach_task_self(), object_name);
+    }
+    if (result != KERN_SUCCESS || region_size == 0) {
+        return false;
+    }
+    uint64_t base = static_cast<uint64_t>(region_address);
+    uint64_t size = static_cast<uint64_t>(region_size);
+    if (wanted < base || wanted - base >= size) {
+        return false;
+    }
+    region->base = base;
+    region->size = size;
+    region->readable = (info.protection & VM_PROT_READ) != 0;
+    region->writable = (info.protection & VM_PROT_WRITE) != 0;
+    region->executable = (info.protection & VM_PROT_EXECUTE) != 0;
+    return true;
+#elif defined(__linux__)
+    uint64_t wanted = reinterpret_cast<uint64_t>(address);
+    if (wanted == 0) {
+        return false;
+    }
+    std::ifstream maps("/proc/self/maps");
+    if (!maps) {
+        return false;
+    }
+    std::string line;
+    while (std::getline(maps, line)) {
+        unsigned long long start = 0;
+        unsigned long long end = 0;
+        char perms[5] = {};
+        if (std::sscanf(line.c_str(), "%llx-%llx %4s", &start, &end, perms) != 3) {
+            continue;
+        }
+        if (wanted < static_cast<uint64_t>(start) ||
+            wanted >= static_cast<uint64_t>(end)) {
+            continue;
+        }
+        region->base = static_cast<uint64_t>(start);
+        region->size = static_cast<uint64_t>(end - start);
+        region->readable = perms[0] == 'r';
+        region->writable = perms[1] == 'w';
+        region->executable = perms[2] == 'x';
+        return true;
+    }
+    return false;
+#else
+    (void)address;
+    return false;
+#endif
+}
+
+uint64_t thread_local_base() {
+#if defined(__linux__) && defined(__x86_64__)
+    uint64_t base = 0;
+    __asm__ __volatile__("movq %%fs:0, %0" : "=r"(base));
+    return base;
+#else
+    return 0;
+#endif
+}
+
+size_t safe_read_memory(const void* source, void* destination, size_t size) {
+    if (source == nullptr || destination == nullptr || size == 0) {
+        return 0;
+    }
+#ifdef _WIN32
+    SIZE_T copied = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), source, destination, size,
+                           &copied)) {
+        return static_cast<size_t>(copied);
+    }
+    return static_cast<size_t>(copied);
+#elif defined(__APPLE__)
+    mach_vm_size_t copied = 0;
+    kern_return_t result = mach_vm_read_overwrite(
+        mach_task_self(),
+        static_cast<mach_vm_address_t>(reinterpret_cast<uintptr_t>(source)),
+        static_cast<mach_vm_size_t>(size),
+        static_cast<mach_vm_address_t>(
+            reinterpret_cast<uintptr_t>(destination)),
+        &copied);
+    return result == KERN_SUCCESS ? static_cast<size_t>(copied) : 0;
+#elif defined(__linux__)
+    struct iovec local {
+        destination, size
+    };
+    struct iovec remote {
+        const_cast<void*>(source), size
+    };
+    ssize_t copied =
+        ::process_vm_readv(::getpid(), &local, 1, &remote, 1, 0);
+    return copied > 0 ? static_cast<size_t>(copied) : 0;
+#else
+    std::memcpy(destination, source, size);
+    return size;
+#endif
+}
+
+bool begin_memory_write(void* address, size_t size, MemoryWriteScope* scope) {
+    if (address == nullptr || size == 0 || scope == nullptr) {
+        return false;
+    }
+    *scope = MemoryWriteScope{};
+    MemoryRegionInfo region;
+    if (!query_memory_region(address, &region) || !region.readable) {
+        return false;
+    }
+    if (region.writable) {
+        return true;
+    }
+#ifdef _WIN32
+    DWORD previous = 0;
+    DWORD desired = region.executable ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
+    if (!VirtualProtect(address, size, desired, &previous)) {
+        return false;
+    }
+    scope->address = address;
+    scope->size = size;
+    scope->previous_protection = static_cast<uint64_t>(previous);
+    return true;
+#else
+    long page_size_value = ::sysconf(_SC_PAGESIZE);
+    if (page_size_value <= 0) {
+        return false;
+    }
+    uint64_t page_size = static_cast<uint64_t>(page_size_value);
+    uint64_t start =
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(address));
+    if (size > UINT64_MAX - start) {
+        return false;
+    }
+    uint64_t end = start + size;
+    uint64_t aligned_start = start & ~(page_size - 1U);
+    if (end > UINT64_MAX - (page_size - 1U)) {
+        return false;
+    }
+    uint64_t aligned_end = (end + page_size - 1U) & ~(page_size - 1U);
+    if (aligned_end <= aligned_start) {
+        return false;
+    }
+    int previous = (region.readable ? PROT_READ : 0) |
+                   (region.executable ? PROT_EXEC : 0);
+    int desired = PROT_READ | PROT_WRITE |
+                  (region.executable ? PROT_EXEC : 0);
+    if (::mprotect(reinterpret_cast<void*>(static_cast<uintptr_t>(aligned_start)),
+                   static_cast<size_t>(aligned_end - aligned_start), desired) != 0) {
+        return false;
+    }
+    scope->address =
+        reinterpret_cast<void*>(static_cast<uintptr_t>(aligned_start));
+    scope->size = static_cast<size_t>(aligned_end - aligned_start);
+    scope->previous_protection = static_cast<uint64_t>(previous);
+    return true;
+#endif
+}
+
+void end_memory_write(const MemoryWriteScope& scope) {
+    if (scope.address == nullptr || scope.size == 0) {
+        return;
+    }
+#ifdef _WIN32
+    DWORD previous = 0;
+    VirtualProtect(scope.address, scope.size,
+                   static_cast<DWORD>(scope.previous_protection), &previous);
+#else
+    ::mprotect(scope.address, scope.size,
+               static_cast<int>(scope.previous_protection));
+#endif
+}
+
+std::string hardware_identifier() {
+    std::string raw;
+#ifdef _WIN32
+    char computer[MAX_COMPUTERNAME_LENGTH + 1] = {0};
+    DWORD computer_size = sizeof(computer);
+    if (GetComputerNameA(computer, &computer_size)) {
+        raw += computer;
+    }
+    DWORD volume_serial = 0;
+    if (GetVolumeInformationA("C:\\", nullptr, 0, &volume_serial, nullptr,
+                              nullptr, nullptr, 0)) {
+        char buffer[32] = {0};
+        std::snprintf(buffer, sizeof(buffer), "-%08X", volume_serial);
+        raw += buffer;
+    }
+#elif defined(__APPLE__)
+    char uuid[64] = {0};
+    size_t uuid_size = sizeof(uuid) - 1;
+    if (::sysctlbyname("kern.uuid", uuid, &uuid_size, nullptr, 0) == 0 &&
+        uuid_size > 0) {
+        uuid[std::min<size_t>(uuid_size, sizeof(uuid) - 1)] = 0;
+        raw = uuid;
+    }
+    if (raw.empty()) {
+        char model[128] = {0};
+        size_t model_size = sizeof(model) - 1;
+        if (::sysctlbyname("hw.model", model, &model_size, nullptr, 0) == 0) {
+            raw = model;
+        }
+    }
+#else
+    const char* candidates[] = {"/etc/machine-id", "/var/lib/dbus/machine-id",
+                                "/sys/class/dmi/id/product_uuid"};
+    for (const char* path : candidates) {
+        std::ifstream file(path);
+        if (!file.good()) {
+            continue;
+        }
+        std::string line;
+        std::getline(file, line);
+        while (!line.empty() &&
+               (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
+            line.pop_back();
+        }
+        if (!line.empty()) {
+            raw = line;
+            break;
+        }
+    }
+#endif
+    if (raw.empty()) {
+        char hostname[256] = {0};
+        if (::gethostname(hostname, sizeof(hostname) - 1) == 0) {
+            raw = hostname;
+        }
+    }
+    if (raw.empty()) {
+        raw = "tajimari-unknown-host";
+    }
+    return raw;
+}
+
+bool virtual_machine_present() {
+#if defined(_WIN32)
+#if defined(_M_X64) || defined(_M_IX86)
+    int registers[4] = {0, 0, 0, 0};
+    __cpuid(registers, 1);
+    return (registers[2] & (1 << 31)) != 0;
+#else
+    return false;
+#endif
+#elif defined(__APPLE__)
+    int present = 0;
+    size_t present_size = sizeof(present);
+    if (::sysctlbyname("kern.hv_vmm_present", &present, &present_size,
+                       nullptr, 0) == 0) {
+        return present != 0;
+    }
+#if defined(__x86_64__) || defined(__i386__)
+    unsigned int eax = 1;
+    unsigned int ebx = 0;
+    unsigned int ecx = 0;
+    unsigned int edx = 0;
+    __asm__ __volatile__("cpuid"
+                         : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                         :
+                         : "memory");
+    return (ecx & (1U << 31)) != 0;
+#else
+    return false;
+#endif
+#elif defined(__linux__)
+#if defined(__x86_64__) || defined(__i386__)
+    unsigned int eax = 1;
+    unsigned int ebx = 0;
+    unsigned int ecx = 0;
+    unsigned int edx = 0;
+    __asm__ __volatile__("cpuid"
+                         : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                         :
+                         : "memory");
+    if ((ecx & (1U << 31)) != 0) {
+        return true;
+    }
+#endif
+    {
+        std::ifstream hypervisor("/sys/hypervisor/type");
+        if (hypervisor.good()) {
+            return true;
+        }
+    }
+    {
+        std::ifstream product("/sys/class/dmi/id/product_name");
+        std::string name;
+        if (product && std::getline(product, name)) {
+            for (char& character : name) {
+                if (character >= 'A' && character <= 'Z') {
+                    character = static_cast<char>(character - 'A' + 'a');
+                }
+            }
+            static const char* const markers[] = {
+                "qemu", "kvm", "vmware", "virtualbox", "xen", "hyper-v",
+                "virtual machine", "bochs", "bhyve"};
+            for (const char* marker : markers) {
+                if (name.find(marker) != std::string::npos) {
+                    return true;
+                }
+            }
+        }
+    }
+    {
+        std::ifstream cpuinfo("/proc/cpuinfo");
+        std::string line;
+        while (std::getline(cpuinfo, line)) {
+            if (line.find("hypervisor") != std::string::npos) {
+                return true;
+            }
+        }
+    }
+    return false;
+#else
+    return false;
+#endif
+}
+
 bool debugger_present() {
 #ifdef _WIN32
     if (IsDebuggerPresent()) {
@@ -475,6 +974,16 @@ bool debugger_present() {
     HANDLE process = GetCurrentProcess();
     BOOL remote = FALSE;
     if (CheckRemoteDebuggerPresent(process, &remote) && remote) {
+        return true;
+    }
+    return false;
+#elif defined(__APPLE__)
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, ::getpid()};
+    struct kinfo_proc info;
+    std::memset(&info, 0, sizeof(info));
+    size_t size = sizeof(info);
+    if (::sysctl(mib, 4, &info, &size, nullptr, 0) == 0 &&
+        (info.kp_proc.p_flag & P_TRACED) != 0) {
         return true;
     }
     return false;

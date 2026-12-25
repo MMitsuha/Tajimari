@@ -2,12 +2,18 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
+
 #include "tajimari/base.hpp"
+#include "tajimari/platform.hpp"
 
 namespace tajimari::targetvm {
 
@@ -161,9 +167,19 @@ uint64_t decode_arm64_block(uint32_t word, uint64_t pc,
     const uint32_t top = word >> 24;
     const uint32_t len = 4;
 
-    // RET
-    if (word == 0xD65F03C0U) {
+    // RET / RETAA / RETAB (pointer authentication is not enforced by the VM)
+    if (word == 0xD65F03C0U || word == 0xD65F0BFFU || word == 0xD65F0FFFU) {
         lines.push_back("ret r0");
+        return pc + 4;
+    }
+
+    // NOP, pointer-authentication prologue/epilogue markers and BTI landing
+    // pads. They are all no-ops in the interpreted execution model.
+    if (word == 0xD503201FU || word == 0xD503233FU ||
+        word == 0xD50323BFU || word == 0xD503237FU ||
+        word == 0xD50323FFU || word == 0xD503241FU ||
+        word == 0xD503245FU || word == 0xD503249FU ||
+        word == 0xD50324DFU) {
         return pc + 4;
     }
 
@@ -190,8 +206,31 @@ uint64_t decode_arm64_block(uint32_t word, uint64_t pc,
         }
         uint64_t target = pc + static_cast<uint64_t>(imm * 4LL);
         if (branch_kind == 5) {
-            required_label = branch_label(target);
-            lines.push_back("jmp " + required_label);
+            bool target_in_text = false;
+            for (const binary::Section& section : info.sections) {
+                if (!section.executable ||
+                    (section.name != ".text" && section.name != "__text")) {
+                    continue;
+                }
+                uint64_t section_size =
+                    section.file_size != 0 ? section.file_size : section.size;
+                if (target >= section.address &&
+                    target < section.address + section_size) {
+                    target_in_text = true;
+                    break;
+                }
+            }
+            if (target_in_text) {
+                required_label = branch_label(target);
+                lines.push_back("jmp " + required_label);
+            } else {
+                // Tail branch to native code outside the virtualized section
+                // (e.g., an ELF PLT stub or CRT helper): invoke it through the
+                // native bridge and return its result.
+                uint64_t offset = target - info.image_base;
+                lines.push_back("callnative " + hex_imm(offset));
+                lines.push_back("ret r0");
+            }
         } else {
             uint64_t offset = target - info.image_base;
             lines.push_back("callnative " + hex_imm(offset));
@@ -236,15 +275,17 @@ uint64_t decode_arm64_block(uint32_t word, uint64_t pc,
         return pc + 4;
     }
 
-    // TBZ / TBNZ W: top byte 0x36 / 0x37, imm14 [18:5], bit [23:19].
-    if (top == 0x36U || top == 0x37U) {
+    // TBZ / TBNZ W/X: top byte 0x36/0x37 (W) or 0xB6/0xB7 (X), imm14 [18:5],
+    // bit index [23:19] plus bit31 as bit 5 for 64-bit registers.
+    if (top == 0x36U || top == 0x37U || top == 0xB6U || top == 0xB7U) {
+        bool is_x = top == 0xB6U || top == 0xB7U;
         uint8_t reg = static_cast<uint8_t>(word & 31U);
         uint32_t imm14 = (word >> 5) & 0x3FFFU;
         int64_t imm = static_cast<int64_t>(imm14);
         if (imm & (1LL << 13)) {
             imm -= (1LL << 14);
         }
-        uint32_t bit = (word >> 19) & 31U;
+        uint32_t bit = ((word >> 19) & 31U) | (is_x ? 32U : 0U);
         uint64_t target = pc + static_cast<uint64_t>(imm * 4LL);
         required_label = branch_label(target);
         std::string temp = vm_reg(ARM_TEMP_REG);
@@ -258,7 +299,7 @@ uint64_t decode_arm64_block(uint32_t word, uint64_t pc,
         lines.push_back("shr " + temp + ", " + std::to_string(bit));
         lines.push_back("and " + temp + ", 1");
         lines.push_back("cmp32 " + temp + ", 0");
-        lines.push_back((top == 0x36U ? "je " : "jne ") + taken_label);
+        lines.push_back(((top & 0x7FU) == 0x36U ? "je " : "jne ") + taken_label);
         lines.push_back("popflags");
         lines.push_back("jmp " + end_label);
         lines.push_back(taken_label + ":");
@@ -334,6 +375,12 @@ uint64_t decode_arm64_block(uint32_t word, uint64_t pc,
         if (is_w) {
             lines.push_back("and " + dst + ", 0xffffffff");
         }
+        return pc + 4;
+    }
+
+    // BRK #imm: debug breakpoint / unreachable trap marker.
+    if ((word & 0xFFE0001FU) == 0xD4200000U) {
+        lines.push_back("trap");
         return pc + 4;
     }
 
@@ -453,51 +500,80 @@ uint64_t decode_arm64_block(uint32_t word, uint64_t pc,
         return pc + 4;
     }
 
-    if (matched_reg && ((word >> 21) & 1U) == 0 && ((word >> 10) & 0x3FU) == 0) {
-        uint8_t rd = static_cast<uint8_t>(word & 31U);
-        uint8_t rn = static_cast<uint8_t>((word >> 5) & 31U);
+    // ADD/SUB shifted register forms with any LSL/LSR/ASR/ROR immediate,
+    // including ADDS/SUBS CMP/CMN aliases. Encoding: sf op S 01011 shift 0
+    // Rm imm6 Rn Rd.
+    if (((word >> 24) & 0x1FU) == 0x0BU && ((word >> 21) & 1U) == 0) {
+        bool is_w = (word >> 31) == 0;
+        bool is_sub = ((word >> 30) & 1U) != 0;
+        bool sets_flags = ((word >> 29) & 1U) != 0;
+        uint32_t shift = (word >> 22) & 3U;
         uint8_t rm = static_cast<uint8_t>((word >> 16) & 31U);
-        bool is_sub = reg_op == ImmOpcode::SubW || reg_op == ImmOpcode::SubSW ||
-                      reg_op == ImmOpcode::SubX || reg_op == ImmOpcode::SubSX;
-        bool sets_flags = reg_op == ImmOpcode::AddSW || reg_op == ImmOpcode::AddSX ||
-                          reg_op == ImmOpcode::SubSW || reg_op == ImmOpcode::SubSX;
-        bool is_w = reg_op == ImmOpcode::AddW || reg_op == ImmOpcode::AddSW ||
-                    reg_op == ImmOpcode::SubW || reg_op == ImmOpcode::SubSW;
+        uint32_t imm6 = (word >> 10) & 0x3FU;
+        uint8_t rn = static_cast<uint8_t>((word >> 5) & 31U);
+        uint8_t rd = static_cast<uint8_t>(word & 31U);
+        if (imm6 >= (is_w ? 32U : 64U)) {
+            throw Error("invalid ARM64 add/sub shift amount at 0x" + hex_u64(pc));
+        }
+
+        std::string temp = vm_reg(ARM_TEMP_REG);
+        lines.push_back("mov " + temp + ", " +
+                        vm_reg(arm_data_index(rm, false)));
+        if (is_w) {
+            lines.push_back("and " + temp + ", 0xffffffff");
+        }
+        if (imm6 != 0) {
+            if (shift == 0) {
+                lines.push_back("shl " + temp + ", " + std::to_string(imm6));
+            } else if (shift == 1) {
+                lines.push_back("shr " + temp + ", " + std::to_string(imm6));
+            } else if (shift == 2) {
+                if (is_w) {
+                    lines.push_back("shl " + temp + ", 32");
+                    lines.push_back("sar " + temp + ", " +
+                                    std::to_string(32U + imm6));
+                } else {
+                    lines.push_back("sar " + temp + ", " + std::to_string(imm6));
+                }
+            } else {
+                if (is_w) {
+                    std::string rotated = vm_reg(ARM_TEMP2_REG);
+                    lines.push_back("mov " + rotated + ", " + temp);
+                    lines.push_back("shl " + rotated + ", " +
+                                    std::to_string(32U - imm6));
+                    lines.push_back("shr " + temp + ", " + std::to_string(imm6));
+                    lines.push_back("or " + temp + ", " + rotated);
+                } else {
+                    lines.push_back("ror " + temp + ", " + std::to_string(imm6));
+                }
+            }
+        }
+        if (is_w) {
+            lines.push_back("and " + temp + ", 0xffffffff");
+        }
 
         uint8_t src_n = arm_data_index(rn, false);
-        uint8_t src_m = arm_data_index(rm, false);
         std::string src_n_name = vm_reg(src_n);
-        std::string src_m_name = vm_reg(src_m);
-
         if (sets_flags) {
             std::string flag_op = std::string(is_sub ? "subf" : "addf") +
                                   (is_w ? "32" : "64");
-            if (rd == 31) {
-                std::string temp = vm_reg(ARM_TEMP_REG);
-                lines.push_back("mov " + temp + ", " + src_n_name);
-                lines.push_back(flag_op + " " + temp + ", " + src_m_name);
-                return pc + 4;
+            std::string result = vm_reg(ARM_TEMP2_REG);
+            lines.push_back("mov " + result + ", " + src_n_name);
+            lines.push_back(flag_op + " " + result + ", " + temp);
+            if (rd != 31) {
+                lines.push_back("mov " + vm_reg(rd) + ", " + result);
             }
-            std::string temp = vm_reg(ARM_TEMP_REG);
-            lines.push_back("mov " + temp + ", " + src_n_name);
-            lines.push_back(flag_op + " " + temp + ", " + src_m_name);
-            lines.push_back("mov " + vm_reg(rd) + ", " + temp);
             return pc + 4;
         }
 
-        uint8_t dst_idx = (rd == 31 ? ARM_SP_REG : rd);
+        uint8_t dst_idx = rd == 31 ? ARM_DISCARD_REG : rd;
         std::string dst = vm_reg(dst_idx);
         std::string op = is_sub ? "sub" : "add";
         if (dst_idx == src_n) {
-            lines.push_back(op + " " + dst + ", " + src_m_name);
-        } else if (dst_idx == src_m) {
-            std::string temp = vm_reg(ARM_TEMP_REG);
-            lines.push_back("mov " + temp + ", " + src_m_name);
-            lines.push_back("mov " + dst + ", " + src_n_name);
             lines.push_back(op + " " + dst + ", " + temp);
         } else {
             lines.push_back("mov " + dst + ", " + src_n_name);
-            lines.push_back(op + " " + dst + ", " + src_m_name);
+            lines.push_back(op + " " + dst + ", " + temp);
         }
         if (is_w) {
             lines.push_back("and " + dst + ", 0xffffffff");
@@ -653,6 +729,53 @@ uint64_t decode_arm64_block(uint32_t word, uint64_t pc,
         return pc + 4;
     }
 
+    // CCMP / CCMN (conditional compare, immediate and register forms).
+    if ((word & 0x3FE00410U) == 0x3A400000U) {
+        bool is_w = (word >> 31) == 0;
+        bool is_sub = ((word >> 30) & 1U) != 0;  // CCMP subtract / CCMN add
+        bool is_immediate = ((word >> 11) & 1U) != 0;
+        uint8_t operand_field = static_cast<uint8_t>((word >> 16) & 31U);
+        int condition = static_cast<int>((word >> 12) & 0x0FU);
+        uint8_t rn = static_cast<uint8_t>((word >> 5) & 31U);
+        uint32_t nzcv = word & 0x0FU;
+        CondBranch cond = decode_cond(condition);
+        if (cond == CondBranch::Unknown) {
+            throw Error("unsupported CCMP condition cond=" +
+                        std::to_string(condition) + " at 0x" + hex_u64(pc));
+        }
+        uint64_t packed_nzcv =
+            (((nzcv >> 3) & 1U) << 3) |  // N -> sign
+            (((nzcv >> 2) & 1U) << 2) |  // Z -> zero
+            (((nzcv >> 1) & 1U) << 0) |  // C -> x86 carry
+            (((nzcv >> 1) & 1U) << 4) |  // C -> ARM carry
+            (((nzcv >> 0) & 1U) << 1);   // V -> overflow
+        std::string execute_label = "CCMP_" + hex_u64(pc) + "_exec";
+        std::string end_label = "CCMP_" + hex_u64(pc) + "_end";
+        if (cond != CondBranch::Jmp) {
+            lines.push_back(cond_mnemonic(cond) + " " + execute_label);
+            lines.push_back("push " + std::to_string(packed_nzcv));
+            lines.push_back("popflags");
+            lines.push_back("jmp " + end_label);
+            lines.push_back(execute_label + ":");
+        }
+        std::string temp = vm_reg(ARM_TEMP_REG);
+        lines.push_back("mov " + temp + ", " +
+                        arm_data_reg(rn, false));
+        std::string flag_op =
+            std::string(is_sub ? "subf" : "addf") + (is_w ? "32" : "64");
+        if (is_immediate) {
+            lines.push_back(flag_op + " " + temp + ", " +
+                            hex_imm(static_cast<uint64_t>(operand_field)));
+        } else {
+            lines.push_back(flag_op + " " + temp + ", " +
+                            arm_data_reg(operand_field, false));
+        }
+        if (cond != CondBranch::Jmp) {
+            lines.push_back(end_label + ":");
+        }
+        return pc + 4;
+    }
+
     // MADD / MSUB (including MUL alias with Ra=31): bits [31:21] encode
     // sf + 00 + 11011 + 000; bit15 selects subtract, bit10.. no.
     if ((word & 0xFFE00000U) == 0x1B000000U ||
@@ -688,6 +811,23 @@ uint64_t decode_arm64_block(uint32_t word, uint64_t pc,
         if (is_w) {
             lines.push_back("and " + dst + ", 0xffffffff");
         }
+        return pc + 4;
+    }
+
+    // SMULH / UMULH: high 64 bits of 64x64 product.
+    if ((word & 0xFFE0FC00U) == 0x9B407C00U ||
+        (word & 0xFFE0FC00U) == 0x9BC07C00U) {
+        bool is_unsigned = (word & 0xFFE0FC00U) == 0x9BC07C00U;
+        uint8_t rm = static_cast<uint8_t>((word >> 16) & 31U);
+        uint8_t rn = static_cast<uint8_t>((word >> 5) & 31U);
+        uint8_t rd = static_cast<uint8_t>(word & 31U);
+        lines.push_back("push " + vm_reg(arm_data_index(rm, false)));
+        lines.push_back("push " + vm_reg(arm_data_index(rn, false)));
+        lines.push_back(is_unsigned ? "mulextu64" : "mulexts64");
+        lines.push_back("pop " + vm_reg(ARM_TEMP_REG));
+        lines.push_back("pop " + vm_reg(ARM_TEMP2_REG));
+        lines.push_back("mov " + vm_reg(arm_write_index(rd)) + ", " +
+                        vm_reg(ARM_TEMP_REG));
         return pc + 4;
     }
 
@@ -1272,34 +1412,55 @@ uint64_t decode_arm64_block(uint32_t word, uint64_t pc,
 
     // Floating-point scalar loads/stores (LDR/STR S/D).
     {
-        bool fp_store_unsigned = mode == 1012 || mode == 756;
-        bool fp_load_unsigned = mode == 1013 || mode == 757;
-        bool fp_store_other = mode == 1008 || mode == 752;
-        bool fp_load_other = mode == 1009 || mode == 753;
+        bool is_quad = mode == 246 || mode == 247 || mode == 242 || mode == 243;
+        bool fp_store_unsigned = mode == 1012 || mode == 756 || mode == 246;
+        bool fp_load_unsigned = mode == 1013 || mode == 757 || mode == 247;
+        bool fp_store_other = mode == 1008 || mode == 752 || mode == 242;
+        bool fp_load_other = mode == 1009 || mode == 753 || mode == 243;
         bool fp_load = fp_load_unsigned || fp_load_other;
         bool fp_store = fp_store_unsigned || fp_store_other;
         if (fp_load || fp_store) {
             bool is_double = mode == 1012 || mode == 1013 ||
                              mode == 1008 || mode == 1009;
+            uint64_t fp_stride = is_quad ? 16ULL : (is_double ? 8ULL : 4ULL);
             uint8_t vt = static_cast<uint8_t>(word & 31U);
             uint8_t rn = static_cast<uint8_t>((word >> 5) & 31U);
             std::string base = arm_base_reg(rn);
             std::string temp = vm_reg(ARM_TEMP_REG);
+            std::string temp2 = vm_reg(ARM_TEMP2_REG);
             std::string zero = vm_reg(ARM_ZERO_REG);
             auto emit_fp_load = [&](const std::string& address,
                                     const std::string& offset) {
+                if (is_quad) {
+                    lines.push_back("load64 " + arm_vec_low(vt) + ", " +
+                                    address + ", " + offset);
+                    lines.push_back("mov " + temp2 + ", " + offset);
+                    lines.push_back("add " + temp2 + ", 8");
+                    lines.push_back("load64 " + arm_vec_high(vt) + ", " +
+                                    address + ", " + temp2);
+                    return;
+                }
                 lines.push_back(std::string(is_double ? "load64 " : "load32 ") +
                                 arm_vec_low(vt) + ", " + address + ", " + offset);
                 lines.push_back("mov " + arm_vec_high(vt) + ", 0");
             };
             auto emit_fp_store = [&](const std::string& address,
                                      const std::string& offset) {
+                if (is_quad) {
+                    lines.push_back("store64 " + address + ", " +
+                                    arm_vec_low(vt) + ", " + offset);
+                    lines.push_back("mov " + temp2 + ", " + offset);
+                    lines.push_back("add " + temp2 + ", 8");
+                    lines.push_back("store64 " + address + ", " +
+                                    arm_vec_high(vt) + ", " + temp2);
+                    return;
+                }
                 lines.push_back(std::string(is_double ? "store64 " : "store32 ") +
                                 address + ", " + arm_vec_low(vt) + ", " + offset);
             };
             if (fp_load_unsigned || fp_store_unsigned) {
                 uint64_t imm12 = (word >> 10) & 0xFFFU;
-                uint64_t offset = imm12 * (is_double ? 8ULL : 4ULL);
+                uint64_t offset = imm12 * fp_stride;
                 lines.push_back("mov " + temp + ", " + hex_imm(offset));
                 if (fp_load) {
                     emit_fp_load(base, temp);
@@ -1315,7 +1476,7 @@ uint64_t decode_arm64_block(uint32_t word, uint64_t pc,
                 uint32_t option = (word >> 13) & 7U;
                 uint8_t rm = static_cast<uint8_t>((word >> 16) & 31U);
                 uint32_t scale = ((word >> 12) & 1U)
-                    ? (is_double ? 3U : 2U) : 0U;
+                    ? (is_quad ? 4U : (is_double ? 3U : 2U)) : 0U;
                 lines.push_back("mov " + temp + ", " +
                                 arm_data_reg(rm, false));
                 switch (option) {
@@ -1358,7 +1519,7 @@ uint64_t decode_arm64_block(uint32_t word, uint64_t pc,
             if (signed_imm & 0x100LL) {
                 signed_imm -= 512LL;
             }
-            uint64_t offset = static_cast<uint64_t>(signed_imm);
+            uint64_t offset = static_cast<uint64_t>(signed_imm) * fp_stride;
             bool post_index = addressing == 1U;
             bool pre_index = addressing == 3U;
             std::string address_base = base;
@@ -1382,6 +1543,147 @@ uint64_t decode_arm64_block(uint32_t word, uint64_t pc,
             if (post_index && offset != 0) {
                 lines.push_back("add " + base + ", " + hex_imm(offset));
             }
+            return pc + 4;
+        }
+    }
+
+    // SIMD&FP LDP/STP immediate forms (S/D/Q scalar registers).
+    {
+        uint32_t opc = (word >> 30) & 3U;
+        uint32_t pair_group = (word >> 27) & 7U;
+        bool is_vector = ((word >> 26) & 1U) != 0;
+        uint32_t op = (word >> 23) & 3U;
+        if (opc <= 2U && pair_group == 5U && is_vector &&
+            ((word >> 25) & 1U) == 0U &&
+            (op == 1U || op == 2U || op == 3U)) {
+            bool is_load = ((word >> 22) & 1U) != 0;
+            uint8_t rt = static_cast<uint8_t>(word & 31U);
+            uint8_t rn = static_cast<uint8_t>((word >> 5) & 31U);
+            uint8_t rt2 = static_cast<uint8_t>((word >> 10) & 31U);
+            uint32_t imm7 = (word >> 15) & 0x7FU;
+            int64_t signed_imm = imm7 >= 64
+                ? static_cast<int64_t>(imm7) - 128
+                : static_cast<int64_t>(imm7);
+            uint32_t element_size = opc == 0U ? 4U : (opc == 1U ? 8U : 16U);
+            int64_t offset =
+                signed_imm * static_cast<int64_t>(element_size);
+            uint64_t offset_u = static_cast<uint64_t>(offset);
+            bool is_post = op == 1U;
+            bool is_pre = op == 3U;
+
+            std::string base = emit_base_rn(rn);
+            std::string temp = vm_reg(ARM_TEMP_REG);
+            std::string offset_reg = vm_reg(ARM_TEMP2_REG);
+            std::string zero = vm_reg(ARM_ZERO_REG);
+
+            std::string address_base;
+            if (is_post) {
+                address_base = base;
+            } else {
+                lines.push_back("mov " + temp + ", " + hex_imm(offset_u));
+                lines.push_back("add " + temp + ", " + base);
+                address_base = temp;
+                if (is_pre) {
+                    lines.push_back("mov " + base + ", " + temp);
+                }
+            }
+
+            auto emit_element = [&](uint8_t vt, uint64_t byte_offset) {
+                std::string offset_value = zero;
+                if (byte_offset != 0) {
+                    lines.push_back("mov " + offset_reg + ", " +
+                                    hex_imm(byte_offset));
+                    offset_value = offset_reg;
+                }
+                if (is_load) {
+                    if (opc == 0U) {
+                        lines.push_back("load32 " + arm_vec_low(vt) + ", " +
+                                        address_base + ", " + offset_value);
+                        lines.push_back("mov " + arm_vec_high(vt) + ", 0");
+                    } else if (opc == 1U) {
+                        lines.push_back("load64 " + arm_vec_low(vt) + ", " +
+                                        address_base + ", " + offset_value);
+                        lines.push_back("mov " + arm_vec_high(vt) + ", 0");
+                    } else {
+                        lines.push_back("load64 " + arm_vec_low(vt) + ", " +
+                                        address_base + ", " + offset_value);
+                        lines.push_back("mov " + offset_reg + ", " +
+                                        hex_imm(byte_offset + 8U));
+                        lines.push_back("load64 " + arm_vec_high(vt) + ", " +
+                                        address_base + ", " + offset_reg);
+                    }
+                } else {
+                    if (opc == 0U) {
+                        lines.push_back("store32 " + address_base + ", " +
+                                        arm_vec_low(vt) + ", " + offset_value);
+                    } else if (opc == 1U) {
+                        lines.push_back("store64 " + address_base + ", " +
+                                        arm_vec_low(vt) + ", " + offset_value);
+                    } else {
+                        lines.push_back("store64 " + address_base + ", " +
+                                        arm_vec_low(vt) + ", " + offset_value);
+                        lines.push_back("mov " + offset_reg + ", " +
+                                        hex_imm(byte_offset + 8U));
+                        lines.push_back("store64 " + address_base + ", " +
+                                        arm_vec_high(vt) + ", " + offset_reg);
+                    }
+                }
+            };
+            emit_element(rt, 0);
+            emit_element(rt2, element_size);
+            if (is_post && offset != 0) {
+                lines.push_back("add " + base + ", " + hex_imm(offset_u));
+            }
+            return pc + 4;
+        }
+    }
+
+    // Advanced SIMD modified immediate (MOVI/MVNI vector forms).
+    if ((word & 0x9F800400U) == 0x0F000400U) {
+        bool q = ((word >> 30) & 1U) != 0;
+        bool op_bit = ((word >> 29) & 1U) != 0;
+        uint32_t cmode = (word >> 12) & 0xFU;
+        uint64_t imm8 = (((word >> 16) & 7U) << 5) | ((word >> 5) & 31U);
+        uint8_t rd = static_cast<uint8_t>(word & 31U);
+        uint64_t low = 0;
+        uint64_t high = 0;
+        bool supported = true;
+        if (cmode == 0xEU) {
+            if (!op_bit) {
+                low = imm8 * 0x0101010101010101ULL;
+            } else {
+                for (unsigned i = 0; i < 8; ++i) {
+                    if (((imm8 >> i) & 1U) != 0) {
+                        low |= 0xFFULL << (i * 8);
+                    }
+                }
+            }
+            high = q ? low : 0;
+        } else if (cmode == 0U || cmode == 2U || cmode == 4U || cmode == 6U) {
+            uint32_t shift = (cmode / 2U) * 8U;
+            uint32_t lane = static_cast<uint32_t>(imm8 << shift);
+            if (op_bit) {
+                lane = ~lane;
+            }
+            low = static_cast<uint64_t>(lane) |
+                  (static_cast<uint64_t>(lane) << 32);
+            high = q ? low : 0;
+        } else if (cmode == 8U || cmode == 10U) {
+            uint32_t shift = cmode == 10U ? 8U : 0U;
+            uint64_t lane = (imm8 << shift) & 0xFFFFULL;
+            if (op_bit) {
+                lane = (~lane) & 0xFFFFULL;
+            }
+            for (unsigned i = 0; i < 4; ++i) {
+                low |= lane << (i * 16);
+            }
+            high = q ? low : 0;
+        } else {
+            supported = false;
+        }
+        if (supported) {
+            lines.push_back("mov " + arm_vec_low(rd) + ", " + hex_imm(low));
+            lines.push_back("mov " + arm_vec_high(rd) + ", " + hex_imm(high));
             return pc + 4;
         }
     }
@@ -1428,6 +1730,32 @@ uint64_t decode_arm64_block(uint32_t word, uint64_t pc,
                     lines.push_back("push " + arm_vec_low(rm));
                 }
                 lines.push_back("extop " + std::to_string(selector));
+                return pc + 4;
+            }
+            // FMOV Sd/Dd, #imm (8-bit encoded floating-point immediate).
+            if ((word & 0xFFA01FE0U) == 0x1E201000U) {
+                bool is_double = (word & 0x00400000U) != 0;
+                uint8_t imm8 = static_cast<uint8_t>((word >> 13) & 0xFFU);
+                uint8_t rd = static_cast<uint8_t>(word & 31U);
+                bool negative = (imm8 & 0x80U) != 0;
+                bool high_exp = (imm8 & 0x40U) != 0;
+                uint32_t exp8 = (high_exp ? 0x7CU : 0x80U) |
+                                ((imm8 >> 4) & 0x03U);
+                uint32_t fraction = imm8 & 0x0FU;
+                if (is_double) {
+                    uint64_t bits =
+                        (negative ? (1ULL << 63) : 0ULL) |
+                        (static_cast<uint64_t>(exp8 + 896U) << 52) |
+                        (static_cast<uint64_t>(fraction) << 48);
+                    lines.push_back("mov " + arm_vec_low(rd) + ", " +
+                                    hex_imm(bits));
+                } else {
+                    uint32_t bits = (negative ? (1U << 31) : 0U) |
+                                    (exp8 << 23) | (fraction << 19);
+                    lines.push_back("mov " + arm_vec_low(rd) + ", " +
+                                    hex_imm(static_cast<uint64_t>(bits)));
+                }
+                lines.push_back("mov " + arm_vec_high(rd) + ", 0");
                 return pc + 4;
             }
 
@@ -1587,6 +1915,161 @@ uint64_t decode_arm64_block(uint32_t word, uint64_t pc,
         }
     }
 
+    // Advanced SIMD three-same integer vector operations (ADD/SUB/AND/ORR/EOR).
+    if ((word & 0xBF200400U) == 0x0E200400U) {
+        bool q = ((word >> 30) & 1U) != 0;
+        bool u = ((word >> 29) & 1U) != 0;
+        uint32_t size = (word >> 22) & 3U;
+        uint32_t opcode = (word >> 11) & 0x1FU;
+        uint8_t rm = static_cast<uint8_t>((word >> 16) & 31U);
+        uint8_t rn = static_cast<uint8_t>((word >> 5) & 31U);
+        uint8_t rd = static_cast<uint8_t>(word & 31U);
+        std::string operation;
+        bool bitwise = false;
+        if (opcode == 16U) {
+            operation = u ? "sub" : "add";
+        } else if (opcode == 3U) {
+            bitwise = true;
+            if (!u && size == 0U) operation = "and";
+            else if (!u && size == 2U) operation = "or";
+            else if (u && size == 0U) operation = "xor";
+        }
+        if (!operation.empty()) {
+            std::string t0 = vm_reg(38);
+            std::string t1 = vm_reg(39);
+            std::string t2 = vm_reg(ARM_TEMP_REG);
+            uint32_t lane_bits = 8U << size;
+            uint64_t lane_mask = lane_bits == 64U
+                ? ~0ULL : ((uint64_t{1} << lane_bits) - 1ULL);
+            auto emit_qword = [&](const std::string& dst,
+                                  const std::string& lhs,
+                                  const std::string& rhs) {
+                if (bitwise) {
+                    lines.push_back("mov " + t0 + ", " + lhs);
+                    lines.push_back("mov " + t1 + ", " + rhs);
+                    lines.push_back(operation + " " + t0 + ", " + t1);
+                    lines.push_back("mov " + dst + ", " + t0);
+                    return;
+                }
+                if (lane_bits == 64U) {
+                    lines.push_back("mov " + t0 + ", " + lhs);
+                    lines.push_back(operation + " " + t0 + ", " + rhs);
+                    lines.push_back("mov " + dst + ", " + t0);
+                    return;
+                }
+                uint32_t lanes = 64U / lane_bits;
+                for (uint32_t lane = 0; lane < lanes; ++lane) {
+                    uint32_t shift = lane * lane_bits;
+                    lines.push_back("mov " + t1 + ", " + lhs);
+                    lines.push_back("mov " + t2 + ", " + rhs);
+                    if (shift != 0) {
+                        lines.push_back("shr " + t1 + ", " +
+                                        std::to_string(shift));
+                        lines.push_back("shr " + t2 + ", " +
+                                        std::to_string(shift));
+                    }
+                    lines.push_back("and " + t1 + ", " + hex_imm(lane_mask));
+                    lines.push_back("and " + t2 + ", " + hex_imm(lane_mask));
+                    lines.push_back(operation + " " + t1 + ", " + t2);
+                    lines.push_back("and " + t1 + ", " + hex_imm(lane_mask));
+                    if (shift != 0) {
+                        lines.push_back("shl " + t1 + ", " +
+                                        std::to_string(shift));
+                    }
+                    if (lane == 0) {
+                        lines.push_back("mov " + t0 + ", " + t1);
+                    } else {
+                        lines.push_back("or " + t0 + ", " + t1);
+                    }
+                }
+                lines.push_back("mov " + dst + ", " + t0);
+            };
+            emit_qword(arm_vec_low(rd), arm_vec_low(rn), arm_vec_low(rm));
+            if (q) {
+                emit_qword(arm_vec_high(rd), arm_vec_high(rn),
+                           arm_vec_high(rm));
+            } else {
+                lines.push_back("mov " + arm_vec_high(rd) + ", 0");
+            }
+            return pc + 4;
+        }
+    }
+
+    // ADDV (vector across-lanes sum) for 8/16/32-bit lanes.
+    if ((word & 0x9F3FFC00U) == 0x0E31B800U) {
+        uint32_t size = (word >> 22) & 3U;
+        if (size <= 2U) {
+            bool q = ((word >> 30) & 1U) != 0;
+            uint8_t rn = static_cast<uint8_t>((word >> 5) & 31U);
+            uint8_t rd = static_cast<uint8_t>(word & 31U);
+            uint32_t lane_bits = 8U << size;
+            uint64_t lane_mask = (uint64_t{1} << lane_bits) - 1ULL;
+            std::string sum = vm_reg(38);
+            std::string temp = vm_reg(39);
+            lines.push_back("mov " + sum + ", 0");
+            auto add_qword = [&](const std::string& source) {
+                uint32_t lanes = 64U / lane_bits;
+                for (uint32_t lane = 0; lane < lanes; ++lane) {
+                    uint32_t shift = lane * lane_bits;
+                    lines.push_back("mov " + temp + ", " + source);
+                    if (shift != 0) {
+                        lines.push_back("shr " + temp + ", " +
+                                        std::to_string(shift));
+                    }
+                    lines.push_back("and " + temp + ", " + hex_imm(lane_mask));
+                    lines.push_back("add " + sum + ", " + temp);
+                }
+                lines.push_back("and " + sum + ", " + hex_imm(lane_mask));
+            };
+            add_qword(arm_vec_low(rn));
+            if (q) add_qword(arm_vec_high(rn));
+            lines.push_back("mov " + arm_vec_low(rd) + ", " + sum);
+            lines.push_back("mov " + arm_vec_high(rd) + ", 0");
+            return pc + 4;
+        }
+    }
+
+    // INS (general): MOV Vd.<T>[index], Rn.
+    if ((word & 0xFFE0FC00U) == 0x4E001C00U) {
+        uint32_t imm5 = (word >> 16) & 0x1FU;
+        uint8_t rn = static_cast<uint8_t>((word >> 5) & 31U);
+        uint8_t rd = static_cast<uint8_t>(word & 31U);
+        uint32_t size_code = imm5 & (~imm5 + 1U);
+        if (size_code != 0 && (size_code & (size_code - 1U)) == 0) {
+            uint32_t lane_bits = size_code * 8U;
+            uint32_t shift_count = 0;
+            uint32_t temp = size_code;
+            while (temp > 1U) {
+                temp >>= 1;
+                ++shift_count;
+            }
+            uint32_t lane = imm5 >> (shift_count + 1U);
+            uint64_t lane_mask = lane_bits == 64U
+                ? ~0ULL : ((uint64_t{1} << lane_bits) - 1ULL);
+            std::string source = vm_reg(arm_data_index(rn, lane_bits == 64U));
+            std::string value = vm_reg(38);
+            std::string temp_reg = vm_reg(39);
+            lines.push_back("mov " + value + ", " + source);
+            lines.push_back("and " + value + ", " + hex_imm(lane_mask));
+            uint32_t lanes_per_qword = 64U / lane_bits;
+            bool high_half = lane >= lanes_per_qword;
+            uint32_t lane_in_half = high_half ? lane - lanes_per_qword : lane;
+            uint32_t bit_shift = lane_in_half * lane_bits;
+            if (bit_shift != 0) {
+                lines.push_back("shl " + value + ", " +
+                                std::to_string(bit_shift));
+            }
+            uint64_t shifted_mask = lane_mask << bit_shift;
+            std::string destination =
+                high_half ? arm_vec_high(rd) : arm_vec_low(rd);
+            lines.push_back("mov " + temp_reg + ", " + destination);
+            lines.push_back("and " + temp_reg + ", " + hex_imm(~shifted_mask));
+            lines.push_back("or " + temp_reg + ", " + value);
+            lines.push_back("mov " + destination + ", " + temp_reg);
+            return pc + 4;
+        }
+    }
+
     throw Error("unsupported ARM64 instruction 0x" + hex_u64(word) +
                 " at 0x" + hex_u64(pc));
 }
@@ -1598,31 +2081,62 @@ uint64_t decode_arm64_block(uint32_t word, uint64_t pc,
 // ---------------------------------------------------------------------------
 
 constexpr uint32_t BUNDLE_MAGIC = 0x424D4A54U;  // little-endian bytes "TJMB"
-constexpr uint16_t BUNDLE_VERSION = 1;
-constexpr size_t BUNDLE_HEADER_SIZE = 14;       // magic(4)+version(2)+programSize(4)+count(4)
-constexpr size_t BUNDLE_ENTRY_SIZE = 12;        // image_offset(8)+vm_entry(4)
+constexpr uint16_t BUNDLE_VERSION = 2;
+constexpr size_t BUNDLE_HEADER_SIZE = 18;  // magic(4)+version(2)+programSize(4)+entryCount(4)+instructionCount(4)
+constexpr size_t BUNDLE_ENTRY_SIZE = 12;   // image_offset(8)+vm_entry(4)
+constexpr size_t MAX_FUNCTION_ENTRIES = 100000;
+constexpr size_t MAX_INSTRUCTION_ENTRIES = 500000;
+
+void append_bundle_entries(std::vector<uint8_t>& blob,
+                           const std::vector<BundleEntry>& entries) {
+    for (const BundleEntry& entry : entries) {
+        append_u64(blob, entry.image_offset);
+        append_u32(blob, entry.vm_entry);
+    }
+}
+
+std::vector<BundleEntry> read_bundle_entries(std::span<const uint8_t> blob,
+                                             size_t& cursor, uint32_t count,
+                                             const std::string& context) {
+    require_range(blob, cursor,
+                  static_cast<size_t>(count) * BUNDLE_ENTRY_SIZE, context);
+    std::vector<BundleEntry> entries;
+    entries.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        BundleEntry entry;
+        entry.image_offset = read_u64(blob, cursor, "bundle entry image offset");
+        entry.vm_entry = read_u32(blob, cursor + 8, "bundle entry VM index");
+        cursor += BUNDLE_ENTRY_SIZE;
+        entries.push_back(entry);
+    }
+    return entries;
+}
 
 std::vector<uint8_t> serialize_bundle(const vm::Program& program,
-                                      const std::vector<BundleEntry>& entries) {
+                                      const std::vector<BundleEntry>& entries,
+                                      const std::vector<BundleEntry>& instruction_map) {
     std::vector<uint8_t> program_blob = vm::serialize_program(program);
     if (program_blob.size() > std::numeric_limits<uint32_t>::max()) {
         throw Error("serialized target VM program is too large");
     }
-    if (entries.size() > 100000) {
+    if (entries.size() > MAX_FUNCTION_ENTRIES) {
         throw Error("target VM bundle has too many function entries");
+    }
+    if (instruction_map.size() > MAX_INSTRUCTION_ENTRIES) {
+        throw Error("target VM bundle has too many instruction entries");
     }
 
     std::vector<uint8_t> blob;
-    blob.reserve(BUNDLE_HEADER_SIZE + entries.size() * BUNDLE_ENTRY_SIZE +
+    blob.reserve(BUNDLE_HEADER_SIZE +
+                 (entries.size() + instruction_map.size()) * BUNDLE_ENTRY_SIZE +
                  program_blob.size());
     append_u32(blob, BUNDLE_MAGIC);
     append_u16(blob, BUNDLE_VERSION);
     append_u32(blob, static_cast<uint32_t>(program_blob.size()));
     append_u32(blob, static_cast<uint32_t>(entries.size()));
-    for (const BundleEntry& entry : entries) {
-        append_u64(blob, entry.image_offset);
-        append_u32(blob, entry.vm_entry);
-    }
+    append_u32(blob, static_cast<uint32_t>(instruction_map.size()));
+    append_bundle_entries(blob, entries);
+    append_bundle_entries(blob, instruction_map);
     append_bytes(blob, program_blob);
     return blob;
 }
@@ -1638,23 +2152,19 @@ ParsedBundle parse_bundle(std::span<const uint8_t> blob) {
     }
     uint32_t program_size = read_u32(blob, 6, "bundle program size");
     uint32_t entry_count = read_u32(blob, 10, "bundle function entry count");
-    if (entry_count > 100000) {
+    uint32_t instruction_count = read_u32(blob, 14, "bundle instruction entry count");
+    if (entry_count > MAX_FUNCTION_ENTRIES) {
         throw Error("target VM bundle has too many function entries");
+    }
+    if (instruction_count > MAX_INSTRUCTION_ENTRIES) {
+        throw Error("target VM bundle has too many instruction entries");
     }
 
     size_t cursor = BUNDLE_HEADER_SIZE;
-    require_range(blob, cursor,
-                  static_cast<size_t>(entry_count) * BUNDLE_ENTRY_SIZE,
-                  "target VM bundle entries");
-    std::vector<BundleEntry> entries;
-    entries.reserve(entry_count);
-    for (uint32_t i = 0; i < entry_count; ++i) {
-        BundleEntry entry;
-        entry.image_offset = read_u64(blob, cursor, "bundle function image offset");
-        entry.vm_entry = read_u32(blob, cursor + 8, "bundle function VM entry");
-        cursor += BUNDLE_ENTRY_SIZE;
-        entries.push_back(entry);
-    }
+    std::vector<BundleEntry> entries =
+        read_bundle_entries(blob, cursor, entry_count, "target VM bundle entries");
+    std::vector<BundleEntry> instruction_map = read_bundle_entries(
+        blob, cursor, instruction_count, "target VM bundle instruction map");
 
     require_range(blob, cursor, program_size, "bundle VM program");
     ParsedBundle result;
@@ -1664,13 +2174,564 @@ ParsedBundle parse_bundle(std::span<const uint8_t> blob) {
         throw Error("target VM bundle has trailing bytes");
     }
 
+    const size_t instruction_total = result.program.instructions.size();
     for (const BundleEntry& entry : entries) {
-        if (entry.vm_entry >= result.program.instructions.size()) {
+        if (entry.vm_entry >= instruction_total) {
             throw Error("bundle function VM entry index is out of range");
         }
     }
+    for (const BundleEntry& entry : instruction_map) {
+        if (entry.vm_entry >= instruction_total) {
+            throw Error("bundle instruction VM entry index is out of range");
+        }
+    }
     result.entries = std::move(entries);
+    result.instruction_map = std::move(instruction_map);
     return result;
+}
+
+void scrub_user_code(std::span<uint8_t> target, const binary::BinaryInfo& info,
+                     uint64_t seed) {
+    uint64_t state = seed != 0 ? seed : 0x9E3779B97F4A7C15ULL;
+    bool scrubbed = false;
+    for (const binary::Section& section : info.sections) {
+        if (!section.executable) {
+            continue;
+        }
+        if (section.name != ".text" && section.name != "__text") {
+            continue;
+        }
+        if (section.file_size == 0) {
+            continue;
+        }
+        if (section.file_offset > target.size() ||
+            section.file_size > target.size() - section.file_offset) {
+            throw Error("target code section extends past file data");
+        }
+        state = splitmix64(state) ^
+                (section.address * 0x9E3779B97F4A7C15ULL);
+        for (uint64_t i = 0; i < section.file_size; ++i) {
+            target[static_cast<size_t>(section.file_offset + i)] =
+                static_cast<uint8_t>(splitmix64(state) & 0xFF);
+        }
+        scrubbed = true;
+    }
+    if (!scrubbed) {
+        throw Error("target has no file-backed executable user code section");
+    }
+}
+
+namespace {
+
+bool is_macho_init_section(const binary::Section& section) {
+    uint32_t type = section.flags & 0xFFU;
+    return section.name == "__init_offsets" || type == 0x16U ||
+           section.name == "__mod_init_func" || type == 0x09U;
+}
+
+bool is_fat_macho(std::span<const uint8_t> payload) {
+    return payload.size() >= 4 && payload[0] == 0xCA && payload[1] == 0xFE &&
+           payload[2] == 0xBA && payload[3] == 0xBE;
+}
+
+bool is_pe_init_section(const std::string& name) {
+    return name.rfind(".CRT$XC", 0) == 0 || name.rfind(".CRT$XI", 0) == 0 ||
+           name == ".ctors" || name == ".init_array";
+}
+
+}  // namespace
+
+std::vector<uint64_t> init_function_offsets(std::span<const uint8_t> payload,
+                                            const binary::BinaryInfo& info) {
+    std::vector<uint64_t> offsets;
+    if (info.format == binary::Format::ELF) {
+        bool executable_type = false;
+        if (payload.size() >= 18 && payload[0] == 0x7F &&
+            payload[1] == 'E' && payload[2] == 'L' && payload[3] == 'F') {
+            executable_type =
+                read_u16(payload, 16, "ELF type") == 2;  // ET_EXEC
+        }
+        uint64_t stride = info.is_64 ? 8U : 4U;
+        for (const binary::Section& section : info.sections) {
+            if (section.name != ".init_array" ||
+                section.file_size < stride) {
+                continue;
+            }
+            if (section.file_offset > payload.size() ||
+                section.file_size > payload.size() - section.file_offset) {
+                continue;
+            }
+            for (uint64_t pos = 0; pos + stride <= section.file_size;
+                 pos += stride) {
+                size_t at =
+                    static_cast<size_t>(section.file_offset + pos);
+                uint64_t value = info.is_64
+                    ? read_u64(payload, at, "ELF init pointer")
+                    : static_cast<uint64_t>(
+                          read_u32(payload, at, "ELF init pointer"));
+                if (value == 0) {
+                    continue;
+                }
+                uint64_t offset = value;
+                if (executable_type) {
+                    if (value >= info.image_base) {
+                        offset = value - info.image_base;
+                    }
+                } else if (info.image_base != 0 &&
+                           value >= info.image_base) {
+                    offset = value - info.image_base;
+                }
+                offsets.push_back(offset);
+            }
+        }
+        return offsets;
+    }
+    if (info.format == binary::Format::PE) {
+        uint64_t stride = info.is_64 ? 8U : 4U;
+        for (const binary::Section& section : info.sections) {
+            if (!is_pe_init_section(section.name) ||
+                section.file_size < stride) {
+                continue;
+            }
+            if (section.file_offset > payload.size() ||
+                section.file_size > payload.size() - section.file_offset) {
+                continue;
+            }
+            for (uint64_t pos = 0; pos + stride <= section.file_size;
+                 pos += stride) {
+                size_t at = static_cast<size_t>(section.file_offset + pos);
+                uint64_t value = info.is_64
+                    ? read_u64(payload, at, "PE init pointer")
+                    : static_cast<uint64_t>(
+                          read_u32(payload, at, "PE init pointer"));
+                if (value == 0) {
+                    continue;
+                }
+                offsets.push_back(value >= info.image_base
+                                      ? value - info.image_base
+                                      : value);
+            }
+        }
+        return offsets;
+    }
+    if (info.format != binary::Format::MachO || is_fat_macho(payload)) {
+        return offsets;
+    }
+    for (const binary::Section& section : info.sections) {
+        if (!is_macho_init_section(section) || section.file_size == 0) {
+            continue;
+        }
+        if (section.file_offset > payload.size() ||
+            section.file_size > payload.size() - section.file_offset) {
+            continue;
+        }
+        uint32_t type = section.flags & 0xFFU;
+        bool offset_table =
+            section.name == "__init_offsets" || type == 0x16U;
+        if (offset_table) {
+            for (uint64_t pos = 0; pos + 4 <= section.file_size; pos += 4) {
+                uint32_t value = read_u32(
+                    payload,
+                    static_cast<size_t>(section.file_offset + pos),
+                    "Mach-O init offset");
+                if (value != 0) {
+                    offsets.push_back(static_cast<uint64_t>(value));
+                }
+            }
+        } else {
+            uint64_t stride = info.is_64 ? 8U : 4U;
+            for (uint64_t pos = 0; pos + stride <= section.file_size;
+                 pos += stride) {
+                size_t at =
+                    static_cast<size_t>(section.file_offset + pos);
+                uint64_t value = info.is_64
+                    ? read_u64(payload, at, "Mach-O init pointer")
+                    : static_cast<uint64_t>(
+                          read_u32(payload, at, "Mach-O init pointer"));
+                if (value == 0) {
+                    continue;
+                }
+                offsets.push_back(value >= info.image_base
+                                      ? value - info.image_base
+                                      : value);
+            }
+        }
+    }
+    return offsets;
+}
+
+void neutralize_init_arrays(std::span<uint8_t> payload,
+                            const binary::BinaryInfo& info) {
+    if (info.format == binary::Format::ELF) {
+        if (payload.size() < 52 || payload[0] != 0x7F ||
+            payload[1] != 'E' || payload[2] != 'L' || payload[3] != 'F' ||
+            payload[5] != 1) {
+            return;
+        }
+        bool is64 = payload[4] == 2;
+        uint64_t phoff = 0;
+        uint32_t phentsize = 0;
+        uint32_t phnum = 0;
+        if (is64) {
+            if (payload.size() < 64) {
+                return;
+            }
+            phoff = read_u64(payload, 32, "ELF program header offset");
+            phentsize = read_u16(payload, 54, "ELF program header size");
+            phnum = read_u16(payload, 56, "ELF program header count");
+            if (phentsize < 56) {
+                return;
+            }
+        } else {
+            phoff = read_u32(payload, 28, "ELF program header offset");
+            phentsize = read_u16(payload, 42, "ELF program header size");
+            phnum = read_u16(payload, 44, "ELF program header count");
+            if (phentsize < 32) {
+                return;
+            }
+        }
+        if (phoff > payload.size() ||
+            static_cast<uint64_t>(phentsize) * phnum >
+                payload.size() - phoff) {
+            return;
+        }
+        for (uint32_t i = 0; i < phnum; ++i) {
+            uint64_t ph = phoff + static_cast<uint64_t>(i) * phentsize;
+            if (read_u32(payload, static_cast<size_t>(ph),
+                         "ELF segment type") != 2U) {
+                continue;  // PT_DYNAMIC
+            }
+            uint64_t dynamic_offset = 0;
+            uint64_t dynamic_size = 0;
+            uint64_t entry_size = is64 ? 16U : 8U;
+            if (is64) {
+                dynamic_offset =
+                    read_u64(payload, static_cast<size_t>(ph + 8),
+                             "ELF dynamic offset");
+                dynamic_size =
+                    read_u64(payload, static_cast<size_t>(ph + 32),
+                             "ELF dynamic size");
+            } else {
+                dynamic_offset =
+                    read_u32(payload, static_cast<size_t>(ph + 4),
+                             "ELF dynamic offset");
+                dynamic_size =
+                    read_u32(payload, static_cast<size_t>(ph + 16),
+                             "ELF dynamic size");
+            }
+            if (dynamic_offset > payload.size() ||
+                dynamic_size > payload.size() - dynamic_offset) {
+                return;
+            }
+            for (uint64_t pos = 0; pos + entry_size <= dynamic_size;
+                 pos += entry_size) {
+                size_t at = static_cast<size_t>(dynamic_offset + pos);
+                int64_t tag = is64
+                    ? static_cast<int64_t>(
+                          read_u64(payload, at, "ELF dynamic tag"))
+                    : static_cast<int64_t>(static_cast<int32_t>(
+                          read_u32(payload, at, "ELF dynamic tag")));
+                if (tag == 0) {
+                    break;
+                }
+                size_t value_at = at + (is64 ? 8U : 4U);
+                size_t value_size = is64 ? 8U : 4U;
+                if (tag == 0x0c || tag == 0x0d) {  // DT_INIT / DT_FINI
+                    if (value_at + value_size > payload.size()) {
+                        return;
+                    }
+                    uint64_t ignored_tag = 0x6000000fULL;
+                    for (size_t b = 0; b < value_size; ++b) {
+                        payload[at + b] =
+                            static_cast<uint8_t>((ignored_tag >> (b * 8)) & 0xFFU);
+                        payload[value_at + b] = 0;
+                    }
+                } else if (tag == 0x1b || tag == 0x1c) {  // INIT/FINI_ARRAYSZ
+                    if (value_at + value_size > payload.size()) {
+                        return;
+                    }
+                    for (size_t b = 0; b < value_size; ++b) {
+                        payload[value_at + b] = 0;
+                    }
+                }
+            }
+            return;
+        }
+        return;
+    }
+    if (info.format == binary::Format::PE) {
+        for (const binary::Section& section : info.sections) {
+            if (!is_pe_init_section(section.name) || section.file_size == 0) {
+                continue;
+            }
+            if (section.file_offset > payload.size() ||
+                section.file_size > payload.size() - section.file_offset) {
+                continue;
+            }
+            std::fill(payload.begin() +
+                          static_cast<std::ptrdiff_t>(section.file_offset),
+                      payload.begin() +
+                          static_cast<std::ptrdiff_t>(section.file_offset +
+                                                      section.file_size),
+                      static_cast<uint8_t>(0));
+        }
+        return;
+    }
+    if (info.format != binary::Format::MachO || is_fat_macho(payload)) {
+        return;
+    }
+    for (const binary::Section& section : info.sections) {
+        uint32_t type = section.flags & 0xFFU;
+        if (type != 0x16U && type != 0x09U) {
+            continue;
+        }
+        uint64_t flags_offset =
+            section.header_offset + (info.is_64 ? 64U : 56U);
+        if (section.header_offset == 0 ||
+            flags_offset + 4 > payload.size()) {
+            continue;
+        }
+        uint32_t flags = read_u32(
+            payload, static_cast<size_t>(flags_offset),
+            "Mach-O section flags");
+        flags &= ~0xFFU;
+        for (int i = 0; i < 4; ++i) {
+            payload[static_cast<size_t>(flags_offset) +
+                    static_cast<size_t>(i)] =
+                static_cast<uint8_t>((flags >> (i * 8)) & 0xFFU);
+        }
+    }
+}
+
+
+void fixup_loaded_elf_copy_relocations(std::span<const uint8_t> payload,
+                                       const binary::BinaryInfo& info,
+                                       uint64_t host_base) {
+#if !defined(_WIN32)
+    if (info.format != binary::Format::ELF || !info.is_64) {
+        return;
+    }
+    if (payload.size() < 64 || payload[0] != 0x7F ||
+        payload[1] != 'E' || payload[2] != 'L' || payload[3] != 'F' ||
+        payload[4] != 2 || payload[5] != 1) {
+        return;
+    }
+    uint64_t shoff = read_u64(payload, 40, "ELF section header offset");
+    uint16_t shentsize = read_u16(payload, 58, "ELF section header size");
+    uint16_t shnum = read_u16(payload, 60, "ELF section count");
+    uint16_t shstrndx = read_u16(payload, 62, "ELF section string index");
+    if (shentsize < 64 || shoff > payload.size() ||
+        static_cast<uint64_t>(shentsize) * shnum > payload.size() - shoff ||
+        shstrndx >= shnum) {
+        return;
+    }
+    auto section_at = [&](uint16_t index) -> uint64_t {
+        return shoff + static_cast<uint64_t>(index) * shentsize;
+    };
+    uint64_t shstr_hdr = section_at(shstrndx);
+    if (shstr_hdr + 64 > payload.size()) {
+        return;
+    }
+    uint64_t shstr_off =
+        read_u64(payload, static_cast<size_t>(shstr_hdr + 24),
+                 "ELF section string offset");
+    uint64_t shstr_size =
+        read_u64(payload, static_cast<size_t>(shstr_hdr + 32),
+                 "ELF section string size");
+    if (shstr_off > payload.size() ||
+        shstr_size > payload.size() - shstr_off) {
+        return;
+    }
+    auto string_length = [](const char* text, size_t max_length) {
+        size_t length = 0;
+        while (length < max_length && text[length] != '\0') {
+            ++length;
+        }
+        return length;
+    };
+    auto section_name = [&](uint64_t header) -> std::string {
+        uint32_t name_offset =
+            read_u32(payload, static_cast<size_t>(header),
+                     "ELF section name offset");
+        if (name_offset >= shstr_size) {
+            return {};
+        }
+        const char* text = reinterpret_cast<const char*>(
+            payload.data() + shstr_off + name_offset);
+        return std::string(
+            text, string_length(text,
+                                static_cast<size_t>(shstr_size - name_offset)));
+    };
+
+    uint64_t dynsym_off = 0;
+    uint64_t dynsym_size = 0;
+    uint64_t dynsym_entsize = 24;
+    uint64_t dynstr_off = 0;
+    uint64_t dynstr_size = 0;
+    bool have_dynsym = false;
+    for (uint16_t i = 0; i < shnum; ++i) {
+        uint64_t header = section_at(i);
+        if (header + 64 > payload.size()) {
+            continue;
+        }
+        uint32_t type =
+            read_u32(payload, static_cast<size_t>(header + 4),
+                     "ELF section type");
+        if (type != 11) {  // SHT_DYNSYM
+            continue;
+        }
+        uint64_t offset =
+            read_u64(payload, static_cast<size_t>(header + 24),
+                     "ELF dynsym offset");
+        uint64_t size =
+            read_u64(payload, static_cast<size_t>(header + 32),
+                     "ELF dynsym size");
+        uint64_t entsize =
+            read_u64(payload, static_cast<size_t>(header + 56),
+                     "ELF dynsym entry size");
+        uint32_t link =
+            read_u32(payload, static_cast<size_t>(header + 40),
+                     "ELF dynsym string link");
+        if (link >= shnum || offset > payload.size() ||
+            size > payload.size() - offset || entsize < 24) {
+            continue;
+        }
+        uint64_t linked_header = section_at(static_cast<uint16_t>(link));
+        if (linked_header + 64 > payload.size()) {
+            continue;
+        }
+        uint64_t string_offset =
+            read_u64(payload, static_cast<size_t>(linked_header + 24),
+                     "ELF dynstr offset");
+        uint64_t string_size =
+            read_u64(payload, static_cast<size_t>(linked_header + 32),
+                     "ELF dynstr size");
+        if (string_offset > payload.size() ||
+            string_size > payload.size() - string_offset) {
+            continue;
+        }
+        dynsym_off = offset;
+        dynsym_size = size;
+        dynsym_entsize = entsize;
+        dynstr_off = string_offset;
+        dynstr_size = string_size;
+        have_dynsym = true;
+        break;
+    }
+    if (!have_dynsym) {
+        return;
+    }
+
+    for (uint16_t i = 0; i < shnum; ++i) {
+        uint64_t header = section_at(i);
+        if (header + 64 > payload.size()) {
+            continue;
+        }
+        uint32_t type =
+            read_u32(payload, static_cast<size_t>(header + 4),
+                     "ELF relocation section type");
+        if (type != 4 && type != 9) {  // SHT_RELA / SHT_REL
+            continue;
+        }
+        std::string section_name_str = section_name(header);
+        if (section_name_str != ".rela.dyn" &&
+            section_name_str != ".rel.dyn") {
+            continue;
+        }
+        uint64_t offset =
+            read_u64(payload, static_cast<size_t>(header + 24),
+                     "ELF relocation offset");
+        uint64_t size =
+            read_u64(payload, static_cast<size_t>(header + 32),
+                     "ELF relocation size");
+        uint64_t entsize =
+            read_u64(payload, static_cast<size_t>(header + 56),
+                     "ELF relocation entry size");
+        uint64_t minimum_entry = type == 4 ? 24U : 16U;
+        if (entsize < minimum_entry || offset > payload.size() ||
+            size > payload.size() - offset) {
+            continue;
+        }
+        for (uint64_t pos = 0; pos + minimum_entry <= size;
+             pos += entsize) {
+            size_t at = static_cast<size_t>(offset + pos);
+            uint64_t relocation_offset =
+                read_u64(payload, at, "ELF relocation offset");
+            uint64_t relocation_info =
+                read_u64(payload, at + 8, "ELF relocation info");
+            uint32_t relocation_type =
+                static_cast<uint32_t>(relocation_info & 0xFFFFFFFFULL);
+            uint32_t symbol_index =
+                static_cast<uint32_t>(relocation_info >> 32);
+            // R_X86_64_COPY == 5 and R_AARCH64_COPY == 1024.
+            if (relocation_type != 5U && relocation_type != 1024U) {
+                continue;
+            }
+            uint64_t symbol_at =
+                static_cast<uint64_t>(symbol_index) * dynsym_entsize;
+            if (symbol_at + 24 > dynsym_size) {
+                continue;
+            }
+            size_t symbol_entry =
+                static_cast<size_t>(dynsym_off + symbol_at);
+            uint32_t symbol_name_offset =
+                read_u32(payload, symbol_entry, "ELF symbol name offset");
+            uint64_t symbol_size =
+                read_u64(payload, symbol_entry + 16, "ELF symbol size");
+            if (symbol_size == 0 || symbol_size > (1U << 20) ||
+                symbol_name_offset >= dynstr_size) {
+                continue;
+            }
+            const char* symbol_name = reinterpret_cast<const char*>(
+                payload.data() + dynstr_off + symbol_name_offset);
+            size_t symbol_name_length = string_length(
+                symbol_name,
+                static_cast<size_t>(dynstr_size - symbol_name_offset));
+            if (symbol_name_length == 0) {
+                continue;
+            }
+            std::string name_copy(symbol_name, symbol_name_length);
+            void* source = ::dlsym(RTLD_DEFAULT, name_copy.c_str());
+            if (source == nullptr ||
+                relocation_offset < info.image_base) {
+                continue;
+            }
+            uint64_t destination_offset =
+                relocation_offset - info.image_base;
+            if (destination_offset > UINT64_MAX - host_base) {
+                continue;
+            }
+            void* destination = reinterpret_cast<void*>(
+                static_cast<uintptr_t>(host_base + destination_offset));
+            std::memcpy(destination, source,
+                        static_cast<size_t>(symbol_size));
+        }
+    }
+#else
+    (void)payload;
+    (void)info;
+    (void)host_base;
+#endif
+}
+
+void wipe_import_names(const binary::BinaryInfo& info, uint64_t host_base) {
+    for (const binary::AddressRange& range : info.import_name_ranges) {
+        if (range.size == 0 || range.size > (1U << 20)) {
+            continue;
+        }
+        if (range.offset > UINT64_MAX - host_base) {
+            continue;
+        }
+        void* address = reinterpret_cast<void*>(static_cast<uintptr_t>(
+            host_base + range.offset));
+        platform::MemoryWriteScope scope;
+        if (!platform::begin_memory_write(address, static_cast<size_t>(range.size),
+                                          &scope)) {
+            continue;
+        }
+        std::memset(address, 0, static_cast<size_t>(range.size));
+        platform::end_memory_write(scope);
+    }
 }
 
 std::vector<std::pair<uint64_t, uint64_t>> user_code_ranges(const binary::BinaryInfo& info) {
@@ -1772,6 +2833,26 @@ std::vector<BundleEntry> make_bundle_entries(
     return entries;
 }
 
+template <typename Block>
+std::vector<BundleEntry> make_instruction_map(
+    const binary::BinaryInfo& info, const std::vector<Block>& blocks,
+    const vm::AssembledVm& assembled) {
+    std::vector<BundleEntry> map;
+    map.reserve(blocks.size());
+    for (const Block& block : blocks) {
+        auto it = assembled.labels.find(branch_label(block.address));
+        if (it == assembled.labels.end()) {
+            throw Error("no VM label found for translated instruction at 0x" +
+                        hex_u64(block.address));
+        }
+        BundleEntry entry;
+        entry.image_offset = block.address - info.image_base;
+        entry.vm_entry = it->second;
+        map.push_back(entry);
+    }
+    return map;
+}
+
 Translation translate_arm64_entry(std::span<const uint8_t> target,
                                  const binary::BinaryInfo& info,
                                  uint64_t seed) {
@@ -1820,11 +2901,6 @@ Translation translate_arm64_entry(std::span<const uint8_t> target,
 
     std::vector<uint64_t> offsets =
         discover_function_offsets(info, blocks, decoded_addresses, ranges);
-    std::unordered_set<uint64_t> entry_addresses;
-    entry_addresses.reserve(offsets.size());
-    for (uint64_t offset : offsets) {
-        entry_addresses.insert(info.image_base + offset);
-    }
 
     // Validate that every translated branch points to a decoded block.
     std::string script;
@@ -1832,12 +2908,12 @@ Translation translate_arm64_entry(std::span<const uint8_t> target,
 
     for (const ArmBlock& block : blocks) {
         script += branch_label(block.address) + ":\n";
-        if (entry_addresses.find(block.address) != entry_addresses.end()) {
-            // Every virtualized function entry initializes the translator's
-            // scratch registers so execute_from can start directly at it.
-            script += "mov r" + std::to_string(ARM_ZERO_REG) + ", 0\n";
-            script += "mov r" + std::to_string(ARM_OFF8_REG) + ", 8\n";
-        }
+        // Every translated instruction is a potential VM entry point (the
+        // native call bridge routes arbitrary instruction addresses here after
+        // the original machine code is scrubbed), so initialize the
+        // translator's constant scratch registers at every block.
+        script += "mov r" + std::to_string(ARM_ZERO_REG) + ", 0\n";
+        script += "mov r" + std::to_string(ARM_OFF8_REG) + ", 8\n";
         for (const std::string& line : block.lines) {
             script += line + "\n";
             // Check branch label references by extracting the operand after the
@@ -1865,6 +2941,8 @@ Translation translate_arm64_entry(std::span<const uint8_t> target,
 
     vm::AssembledVm assembled = vm::assemble_script_labeled(script, seed);
     std::vector<BundleEntry> entries = make_bundle_entries(info, offsets, assembled);
+    std::vector<BundleEntry> instruction_map =
+        make_instruction_map(info, blocks, assembled);
 
     std::string entry_label = branch_label(info.entry_point);
     auto entry_it = assembled.labels.find(entry_label);
@@ -1875,11 +2953,13 @@ Translation translate_arm64_entry(std::span<const uint8_t> target,
     Translation translation;
     translation.program = std::move(assembled.program);
     translation.program.entry = entry_it->second;
-    translation.blob = serialize_bundle(translation.program, entries);
+    translation.blob =
+        serialize_bundle(translation.program, entries, instruction_map);
     translation.entry_address = info.entry_point;
     translation.entry_instruction = entry_it->second;
     translation.architecture = "arm64";
     translation.functions = std::move(entries);
+    translation.instruction_map = std::move(instruction_map);
     return translation;
 }
 
@@ -1901,6 +2981,7 @@ constexpr uint8_t X86_TEMP_B = 22;
 constexpr uint8_t X86_TEMP_C = 23;
 constexpr uint8_t X86_TEMP_D = 24;
 constexpr uint8_t X86_TEMP_E = 25;
+constexpr uint8_t X86_TLS_REG = 26;    // host FS base for segment-override loads
 constexpr uint8_t X86_XMM_BASE = 32;  // low qword of xmmN = base + 2*N
 
 struct X86Operand {
@@ -2004,6 +3085,22 @@ Translation translate_x86_entry(std::span<const uint8_t> target,
         bool has_branch_target = false;
     };
 
+    auto target_in_x86_user_code = [&](uint64_t target) -> bool {
+        for (const binary::Section& section : info.sections) {
+            if (!section.executable ||
+                (section.name != ".text" && section.name != "__text")) {
+                continue;
+            }
+            uint64_t size =
+                section.file_size != 0 ? section.file_size : section.size;
+            if (target >= section.address &&
+                target < section.address + size) {
+                return true;
+            }
+        }
+        return false;
+    };
+
     auto decode_one = [&](uint64_t pc, std::vector<std::string>& lines)
         -> DecodedInstruction {
         size_t len = 0;
@@ -2014,6 +3111,7 @@ Translation translate_x86_entry(std::span<const uint8_t> target,
         bool prefixF2 = false;
         bool prefixF3 = false;
         bool rep = false;
+        uint8_t segment_override = 0;
 
         // Prefixes.
         while (true) {
@@ -2045,8 +3143,12 @@ Translation translate_x86_entry(std::span<const uint8_t> target,
                 ++len;
                 continue;
             }
-            if (prefix == 0x2E || prefix == 0x3E || prefix == 0x26 ||
-                prefix == 0x64 || prefix == 0x65) {
+            if (prefix == 0x64 || prefix == 0x65) {
+                segment_override = prefix;
+                ++len;
+                continue;
+            }
+            if (prefix == 0x2E || prefix == 0x3E || prefix == 0x26) {
                 ++len;
                 continue;
             }
@@ -2186,13 +3288,13 @@ Translation translate_x86_entry(std::span<const uint8_t> target,
                     lines.push_back("add " + address + ", " + extra);
                 }
             } else {
-                uint64_t virtual_address =
-                    static_cast<uint64_t>(operand.displacement);
-                uint64_t offset = virtual_address - info.image_base;
-                lines.push_back("mov " + address + ", " + vm_reg(X86_BASE_REG));
-                if (offset != 0) {
-                    lines.push_back("add " + address + ", " + hex_imm(offset));
-                }
+                // Absolute SIB/index addressing (no base, not RIP-relative):
+                // the disp32 is a 64-bit-mode absolute displacement, most
+                // commonly zero in `[index*scale + 0]`, not an
+                // image-relative target address.
+                lines.push_back(
+                    "mov " + address + ", " +
+                    hex_imm(static_cast<uint64_t>(operand.displacement)));
                 if (operand.has_index) {
                     std::string extra = vm_reg(X86_EXTRA_REG);
                     lines.push_back("mov " + extra + ", " +
@@ -2203,6 +3305,10 @@ Translation translate_x86_entry(std::span<const uint8_t> target,
                     }
                     lines.push_back("add " + address + ", " + extra);
                 }
+            }
+            if (segment_override == 0x64) {  // FS segment: host TLS base
+                lines.push_back("add " + address + ", " +
+                                vm_reg(X86_TLS_REG));
             }
             return address;
         };
@@ -2828,6 +3934,50 @@ Translation translate_x86_entry(std::span<const uint8_t> target,
                 return finish(false, false, 0);
             }
 
+            // Three-byte 0F 38 opcodes (SSE4.1/SSSE3 subset).
+            if (second == 0x38) {
+                uint8_t third = byte_at(pc + len);
+                ++len;
+                if (third == 0x29 && prefix66) {  // PCMPEQQ xmm, xmm/m128
+                    ModRmDecoded modrm = parse_modrm(rex);
+                    uint8_t dst_low = xmm_low_index(modrm.reg_field);
+                    uint8_t dst_high = xmm_high_index(modrm.reg_field);
+                    std::string src_low;
+                    std::string src_high;
+                    if (modrm.operand.is_register) {
+                        src_low = vm_reg(xmm_low_index(
+                            modrm.operand.register_index));
+                        src_high = vm_reg(xmm_high_index(
+                            modrm.operand.register_index));
+                    } else {
+                        emit_load_mem128(X86_TEMP_C, X86_TEMP_D, modrm.operand);
+                        src_low = vm_reg(X86_TEMP_C);
+                        src_high = vm_reg(X86_TEMP_D);
+                    }
+                    std::string temp_a = vm_reg(X86_TEMP_A);
+                    std::string temp_b = vm_reg(X86_TEMP_B);
+                    auto emit_equal_mask = [&](const std::string& destination,
+                                               const std::string& lhs,
+                                               const std::string& rhs) {
+                        lines.push_back("mov " + temp_a + ", " + lhs);
+                        lines.push_back("xor " + temp_a + ", " + rhs);
+                        lines.push_back("mov " + temp_b + ", 0");
+                        lines.push_back("sub " + temp_b + ", " + temp_a);
+                        lines.push_back("or " + temp_a + ", " + temp_b);
+                        lines.push_back("sar " + temp_a + ", 63");
+                        lines.push_back("xor " + temp_a +
+                                        ", 0xffffffffffffffff");
+                        lines.push_back("mov " + destination + ", " + temp_a);
+                    };
+                    emit_equal_mask(vm_reg(dst_low), vm_reg(dst_low), src_low);
+                    emit_equal_mask(vm_reg(dst_high), vm_reg(dst_high),
+                                    src_high);
+                    return finish(false, false, 0);
+                }
+                throw Error("unsupported x86-64 0F 38 opcode 0x" +
+                            hex_u64(third) + " at 0x" + hex_u64(pc));
+            }
+
             // CMOVcc r, r/m.
             if (second >= 0x40 && second <= 0x4F) {
                 std::string condition =
@@ -2910,15 +4060,17 @@ Translation translate_x86_entry(std::span<const uint8_t> target,
                 return finish(false, false, 0);
             }
 
-            std::string mnemonic = x86_cond_mnemonic(second);
-            if (!mnemonic.empty()) {
-                int32_t rel = static_cast<int32_t>(
-                    x86_read_u32(target, info, pc + len));
-                len += 4;
-                uint64_t target_addr =
-                    pc + len + static_cast<uint64_t>(rel);
-                lines.push_back(mnemonic + " " + branch_label(target_addr));
-                return finish(false, true, target_addr);
+            if (second >= 0x80 && second <= 0x8F) {
+                std::string mnemonic = x86_cond_mnemonic(second);
+                if (!mnemonic.empty()) {
+                    int32_t rel = static_cast<int32_t>(
+                        x86_read_u32(target, info, pc + len));
+                    len += 4;
+                    uint64_t target_addr =
+                        pc + len + static_cast<uint64_t>(rel);
+                    lines.push_back(mnemonic + " " + branch_label(target_addr));
+                    return finish(false, true, target_addr);
+                }
             }
 
             if (second == 0xB6 || second == 0xB7 ||
@@ -2954,6 +4106,41 @@ Translation translate_x86_entry(std::span<const uint8_t> target,
                                     std::to_string(64U - source_width));
                 }
                 emit_write_reg(destination, value, destination_width);
+                return finish(false, false, 0);
+            }
+
+            // MOVLPS/MOVHPS/MOVLPD/MOVHPD (64-bit low/high half moves).
+            if ((second == 0x16 || second == 0x12 || second == 0x17 ||
+                 second == 0x13) && !prefixF2 && !prefixF3) {
+                ModRmDecoded modrm = parse_modrm(rex);
+                bool high_half = second == 0x16 || second == 0x17;
+                bool is_store = second == 0x17 || second == 0x13;
+                uint8_t low = xmm_low_index(modrm.reg_field);
+                uint8_t high = xmm_high_index(modrm.reg_field);
+                if (!is_store) {
+                    if (modrm.operand.is_register) {
+                        uint8_t source_low =
+                            xmm_low_index(modrm.operand.register_index);
+                        uint8_t source_high =
+                            xmm_high_index(modrm.operand.register_index);
+                        if (high_half) {
+                            lines.push_back("mov " + vm_reg(high) + ", " +
+                                            vm_reg(source_high));
+                        } else {
+                            // MOVHLPS copies the source high quadword into the
+                            // destination low quadword.
+                            lines.push_back("mov " + vm_reg(low) + ", " +
+                                            vm_reg(source_high));
+                        }
+                        (void)source_low;
+                    } else {
+                        emit_load_scalar_mem(high_half ? high : low,
+                                             modrm.operand, 64U);
+                    }
+                } else {
+                    emit_store_scalar_mem(high_half ? high : low,
+                                          modrm.operand, 64U);
+                }
                 return finish(false, false, 0);
             }
 
@@ -3038,6 +4225,164 @@ Translation translate_x86_entry(std::span<const uint8_t> target,
                     } else {
                         emit_store_mem128(src_low, src_high, modrm.operand);
                     }
+                }
+                return finish(false, false, 0);
+            }
+
+            // PXOR (packed bitwise XOR).
+            if (second == 0xEF && prefix66) {
+                ModRmDecoded modrm = parse_modrm(rex);
+                uint8_t dst_low = xmm_low_index(modrm.reg_field);
+                uint8_t dst_high = xmm_high_index(modrm.reg_field);
+                std::string src_low;
+                std::string src_high;
+                if (modrm.operand.is_register) {
+                    src_low = vm_reg(xmm_low_index(modrm.operand.register_index));
+                    src_high = vm_reg(xmm_high_index(modrm.operand.register_index));
+                } else {
+                    emit_load_mem128(X86_TEMP_C, X86_TEMP_D, modrm.operand);
+                    src_low = vm_reg(X86_TEMP_C);
+                    src_high = vm_reg(X86_TEMP_D);
+                }
+                lines.push_back("xor " + vm_reg(dst_low) + ", " + src_low);
+                lines.push_back("xor " + vm_reg(dst_high) + ", " + src_high);
+                return finish(false, false, 0);
+            }
+
+            // PACKSSDW (signed saturate pack 32-bit -> 16-bit).
+            if (second == 0x6B && prefix66) {
+                ModRmDecoded modrm = parse_modrm(rex);
+                uint8_t dst_low_index = xmm_low_index(modrm.reg_field);
+                uint8_t dst_high_index = xmm_high_index(modrm.reg_field);
+                std::string result_low = vm_reg(X86_TEMP_A);
+                std::string result_high = vm_reg(X86_TEMP_B);
+                std::string work = vm_reg(X86_TEMP_C);
+                std::string clamp = vm_reg(X86_TEMP_D);
+                lines.push_back("mov " + result_low + ", 0");
+                lines.push_back("mov " + result_high + ", 0");
+                uint32_t lane_counter = 0;
+                auto emit_lane = [&](const std::string& source,
+                                     bool high_dword, const std::string& dest,
+                                     uint32_t out_shift) {
+                    std::string tag = "PACKSSDW_" + hex_u64(pc) + "_" +
+                                      std::to_string(lane_counter++);
+                    lines.push_back("mov " + work + ", " + source);
+                    if (!high_dword) {
+                        lines.push_back("shl " + work + ", 32");
+                    }
+                    lines.push_back("sar " + work + ", 32");
+                    lines.push_back("mov " + clamp + ", 0x7fff");
+                    lines.push_back("cmp " + work + ", " + clamp);
+                    lines.push_back("jsle " + tag + "_lo");
+                    lines.push_back("mov " + work + ", " + clamp);
+                    lines.push_back("jmp " + tag + "_done");
+                    lines.push_back(tag + "_lo:");
+                    lines.push_back("mov " + clamp + ", 0xffffffffffff8000");
+                    lines.push_back("cmp " + work + ", " + clamp);
+                    lines.push_back("jsge " + tag + "_done");
+                    lines.push_back("mov " + work + ", " + clamp);
+                    lines.push_back(tag + "_done:");
+                    lines.push_back("and " + work + ", 0xffff");
+                    if (out_shift != 0) {
+                        lines.push_back("shl " + work + ", " +
+                                        std::to_string(out_shift));
+                    }
+                    lines.push_back("or " + dest + ", " + work);
+                };
+                emit_lane(vm_reg(dst_low_index), false, result_low, 0);
+                emit_lane(vm_reg(dst_low_index), true, result_low, 16);
+                emit_lane(vm_reg(dst_high_index), false, result_low, 32);
+                emit_lane(vm_reg(dst_high_index), true, result_low, 48);
+                std::string src_low;
+                std::string src_high;
+                if (modrm.operand.is_register) {
+                    src_low = vm_reg(xmm_low_index(modrm.operand.register_index));
+                    src_high = vm_reg(xmm_high_index(modrm.operand.register_index));
+                    emit_lane(src_low, false, result_high, 0);
+                    emit_lane(src_low, true, result_high, 16);
+                    emit_lane(src_high, false, result_high, 32);
+                    emit_lane(src_high, true, result_high, 48);
+                } else {
+                    emit_load_scalar_mem(X86_TEMP_E, modrm.operand, 64U);
+                    emit_lane(vm_reg(X86_TEMP_E), false, result_high, 0);
+                    emit_lane(vm_reg(X86_TEMP_E), true, result_high, 16);
+                    X86Operand high_operand = modrm.operand;
+                    high_operand.displacement += 8;
+                    emit_load_scalar_mem(X86_TEMP_E, high_operand, 64U);
+                    emit_lane(vm_reg(X86_TEMP_E), false, result_high, 32);
+                    emit_lane(vm_reg(X86_TEMP_E), true, result_high, 48);
+                }
+                lines.push_back("mov " + vm_reg(dst_low_index) + ", " +
+                                result_low);
+                lines.push_back("mov " + vm_reg(dst_high_index) + ", " +
+                                result_high);
+                return finish(false, false, 0);
+            }
+
+            // PMOVMSKB (extract MSB of each byte to a GPR mask).
+            if (second == 0xD7 && prefix66) {
+                ModRmDecoded modrm = parse_modrm(rex);
+                std::string src_low;
+                std::string src_high;
+                if (modrm.operand.is_register) {
+                    src_low = vm_reg(xmm_low_index(modrm.operand.register_index));
+                    src_high = vm_reg(xmm_high_index(modrm.operand.register_index));
+                } else {
+                    emit_load_mem128(X86_TEMP_C, X86_TEMP_D, modrm.operand);
+                    src_low = vm_reg(X86_TEMP_C);
+                    src_high = vm_reg(X86_TEMP_D);
+                }
+                std::string result = vm_reg(X86_TEMP_A);
+                std::string work = vm_reg(X86_TEMP_B);
+                lines.push_back("mov " + result + ", 0");
+                for (uint32_t byte_index = 0; byte_index < 16; ++byte_index) {
+                    const std::string& source =
+                        byte_index < 8 ? src_low : src_high;
+                    uint32_t within = byte_index < 8 ? byte_index
+                                                     : byte_index - 8;
+                    lines.push_back("mov " + work + ", " + source);
+                    lines.push_back("shr " + work + ", " +
+                                    std::to_string(within * 8 + 7));
+                    lines.push_back("and " + work + ", 1");
+                    lines.push_back("shl " + work + ", " +
+                                    std::to_string(byte_index));
+                    lines.push_back("or " + result + ", " + work);
+                }
+                emit_write_reg(modrm.reg_field, result, 32);
+                return finish(false, false, 0);
+            }
+
+            // PUNPCKLQDQ / PUNPCKHQDQ (interleave low/high quadwords).
+            if (second == 0x6C || second == 0x6D) {
+                ModRmDecoded modrm = parse_modrm(rex);
+                uint8_t dst_low = xmm_low_index(modrm.reg_field);
+                uint8_t dst_high = xmm_high_index(modrm.reg_field);
+                if (second == 0x6C) {
+                    if (modrm.operand.is_register) {
+                        uint8_t src_low =
+                            xmm_low_index(modrm.operand.register_index);
+                        lines.push_back("mov " + vm_reg(dst_high) + ", " +
+                                        vm_reg(src_low));
+                    } else {
+                        emit_load_scalar_mem(X86_TEMP_A, modrm.operand, 64U);
+                        lines.push_back("mov " + vm_reg(dst_high) + ", " +
+                                        vm_reg(X86_TEMP_A));
+                    }
+                } else {
+                    std::string source_high;
+                    if (modrm.operand.is_register) {
+                        source_high = vm_reg(
+                            xmm_high_index(modrm.operand.register_index));
+                    } else {
+                        emit_load_mem128(X86_TEMP_A, X86_TEMP_B, modrm.operand);
+                        source_high = vm_reg(X86_TEMP_B);
+                    }
+                    lines.push_back("mov " + vm_reg(X86_TEMP_C) + ", " +
+                                    vm_reg(dst_high));
+                    lines.push_back("mov " + vm_reg(dst_low) + ", " +
+                                    vm_reg(X86_TEMP_C));
+                    lines.push_back("mov " + vm_reg(dst_high) + ", " +
+                                    source_high);
                 }
                 return finish(false, false, 0);
             }
@@ -3160,7 +4505,10 @@ Translation translate_x86_entry(std::span<const uint8_t> target,
                     }
                     uint64_t selector = scalar_single ? ss_sel : sd_sel;
                     if (scalar_single) {
-                        std::string keep = vm_reg(X86_TEMP_A);
+                        // Keep the destination's upper 32 bits in a scratch
+                        // register distinct from X86_TEMP_A, which holds a
+                        // loaded memory source.
+                        std::string keep = vm_reg(X86_TEMP_C);
                         std::string result = vm_reg(X86_TEMP_D);
                         lines.push_back("mov " + keep + ", " +
                                         vm_reg(dest_low));
@@ -3282,7 +4630,7 @@ Translation translate_x86_entry(std::span<const uint8_t> target,
                 if (to_double) {
                     emit_extop_unary(selector, dest_low, src_low);
                 } else {
-                    std::string keep = vm_reg(X86_TEMP_A);
+                    std::string keep = vm_reg(X86_TEMP_C);
                     std::string result = vm_reg(X86_TEMP_D);
                     lines.push_back("mov " + keep + ", " + vm_reg(dest_low));
                     lines.push_back("push " + vm_reg(src_low));
@@ -3442,8 +4790,14 @@ Translation translate_x86_entry(std::span<const uint8_t> target,
             int8_t rel = static_cast<int8_t>(byte_at(pc + len));
             ++len;
             uint64_t target_addr = pc + len + static_cast<uint64_t>(rel);
-            lines.push_back("jmp " + branch_label(target_addr));
-            return finish(false, true, target_addr);
+            if (target_in_x86_user_code(target_addr)) {
+                lines.push_back("jmp " + branch_label(target_addr));
+                return finish(false, true, target_addr);
+            }
+            uint64_t offset = target_addr - info.image_base;
+            lines.push_back("callnative " + hex_imm(offset));
+            lines.push_back("ret r0");
+            return finish(true, false, 0);
         }
 
         if (opcode == 0xE8) {  // call rel32
@@ -3461,8 +4815,14 @@ Translation translate_x86_entry(std::span<const uint8_t> target,
                 x86_read_u32(target, info, pc + len));
             len += 4;
             uint64_t target_addr = pc + len + static_cast<uint64_t>(rel);
-            lines.push_back("jmp " + branch_label(target_addr));
-            return finish(false, true, target_addr);
+            if (target_in_x86_user_code(target_addr)) {
+                lines.push_back("jmp " + branch_label(target_addr));
+                return finish(false, true, target_addr);
+            }
+            uint64_t offset = target_addr - info.image_base;
+            lines.push_back("callnative " + hex_imm(offset));
+            lines.push_back("ret r0");
+            return finish(true, false, 0);
         }
 
         // MOV r8, imm8 (B0+r .. B7).
@@ -3644,6 +5004,10 @@ Translation translate_x86_entry(std::span<const uint8_t> target,
 
         if (opcode == 0x90) {  // NOP
             lines.push_back("nop");
+            return finish(false, false, 0);
+        }
+        if (opcode == 0xF4) {  // HLT (e.g., after __libc_start_main in _start)
+            lines.push_back("trap");
             return finish(false, false, 0);
         }
 
@@ -4355,6 +5719,36 @@ Translation translate_x86_entry(std::span<const uint8_t> target,
             throw Error("unsupported F6/F7 selector at 0x" + hex_u64(pc));
         }
 
+        // STOSB / STOSW / STOSD / STOSQ, optionally REP-prefixed.
+        if (opcode == 0xAA || opcode == 0xAB) {
+            uint32_t width = opcode == 0xAA
+                ? 1U
+                : (operand_size == 64 ? 8U
+                                      : (operand_size == 16 ? 2U : 4U));
+            std::string store_op = "store" + std::to_string(width * 8);
+            if (rep) {
+                std::string tag = "REP_STOS_" + hex_u64(pc);
+                lines.push_back("pushflags");
+                lines.push_back(tag + "_loop:");
+                lines.push_back("cmp " + vm_reg(1) + ", 0");
+                lines.push_back("je " + tag + "_done");
+                lines.push_back(store_op + " " + reg_vm(7) + ", " +
+                                reg_vm(0) + ", " + vm_reg(X86_ZERO_REG));
+                lines.push_back("add " + reg_vm(7) + ", " +
+                                std::to_string(width));
+                lines.push_back("sub " + vm_reg(1) + ", 1");
+                lines.push_back("jmp " + tag + "_loop");
+                lines.push_back(tag + "_done:");
+                lines.push_back("popflags");
+            } else {
+                lines.push_back(store_op + " " + reg_vm(7) + ", " +
+                                reg_vm(0) + ", " + vm_reg(X86_ZERO_REG));
+                lines.push_back("add " + reg_vm(7) + ", " +
+                                std::to_string(width));
+            }
+            return finish(false, false, 0);
+        }
+
         throw Error("unsupported x86-64 instruction opcode 0x" +
                     hex_u64(opcode) + " at 0x" + hex_u64(pc));
     };
@@ -4364,22 +5758,66 @@ Translation translate_x86_entry(std::span<const uint8_t> target,
         throw Error("x86-64 target has no user executable code section (.text/__text)");
     }
 
+    // Known entry points (entry/main/exports/static initializers) form hard
+    // instruction boundaries. x86 code is variable-length, so padding bytes
+    // before an aligned function can otherwise be decoded across its start
+    // and make the function's bytes unreachable by the instruction map.
+    std::vector<uint64_t> boundary_candidates;
+    if (info.entry_point != 0) {
+        boundary_candidates.push_back(info.entry_point);
+    }
+    if (info.main_entry_point != 0) {
+        boundary_candidates.push_back(info.main_entry_point);
+    }
+    for (const binary::Export& exported : info.exports) {
+        boundary_candidates.push_back(exported.address);
+    }
+    for (uint64_t function_address : info.function_addresses) {
+        boundary_candidates.push_back(function_address);
+    }
+    for (uint64_t init_offset : init_function_offsets(target, info)) {
+        boundary_candidates.push_back(info.image_base + init_offset);
+    }
+
     std::vector<X86Block> blocks;
     std::unordered_set<uint64_t> decoded_addresses;
     const size_t max_instructions = 500000;
 
     for (const auto& range : ranges) {
+        std::vector<uint64_t> range_boundaries;
+        for (uint64_t candidate : boundary_candidates) {
+            if (candidate >= range.first && candidate < range.second) {
+                range_boundaries.push_back(candidate);
+            }
+        }
+        std::sort(range_boundaries.begin(), range_boundaries.end());
+        range_boundaries.erase(
+            std::unique(range_boundaries.begin(), range_boundaries.end()),
+            range_boundaries.end());
+        size_t boundary_index = 0;
         uint64_t pc = range.first;
         while (pc < range.second) {
             if (blocks.size() >= max_instructions) {
                 throw Error("x86-64 user code has too many instructions");
             }
+            while (boundary_index < range_boundaries.size() &&
+                   range_boundaries[boundary_index] <= pc) {
+                ++boundary_index;
+            }
+            uint64_t next_boundary = boundary_index < range_boundaries.size()
+                ? range_boundaries[boundary_index] : range.second;
             X86Block block;
             block.address = pc;
             DecodedInstruction decoded = decode_one(pc, block.lines);
             if (decoded.next_pc <= pc || decoded.next_pc > range.second) {
                 throw Error("x86-64 instruction crosses user section boundary at 0x" +
                             hex_u64(pc));
+            }
+            if (decoded.next_pc > next_boundary) {
+                // Bytes before a known function start are alignment padding or
+                // data; discard the would-be crossing instruction.
+                pc = next_boundary;
+                continue;
             }
             block.is_ret = decoded.is_ret;
             decoded_addresses.insert(pc);
@@ -4394,20 +5832,14 @@ Translation translate_x86_entry(std::span<const uint8_t> target,
 
     std::vector<uint64_t> offsets =
         discover_function_offsets(info, blocks, decoded_addresses, ranges);
-    std::unordered_set<uint64_t> entry_addresses;
-    entry_addresses.reserve(offsets.size());
-    for (uint64_t offset : offsets) {
-        entry_addresses.insert(info.image_base + offset);
-    }
 
     std::string script;
     script.reserve(blocks.size() * 16);
 
     for (const X86Block& block : blocks) {
         script += branch_label(block.address) + ":\n";
-        if (entry_addresses.find(block.address) != entry_addresses.end()) {
-            script += "mov r" + std::to_string(X86_ZERO_REG) + ", 0\n";
-        }
+        // Any decoded instruction is a valid VM entry point after scrubbing.
+        script += "mov r" + std::to_string(X86_ZERO_REG) + ", 0\n";
         for (const std::string& line : block.lines) {
             script += line + "\n";
             size_t space = line.find(' ');
@@ -4432,6 +5864,8 @@ Translation translate_x86_entry(std::span<const uint8_t> target,
 
     vm::AssembledVm assembled = vm::assemble_script_labeled(script, seed);
     std::vector<BundleEntry> entries = make_bundle_entries(info, offsets, assembled);
+    std::vector<BundleEntry> instruction_map =
+        make_instruction_map(info, blocks, assembled);
 
     std::string entry_label = branch_label(info.entry_point);
     auto entry_it = assembled.labels.find(entry_label);
@@ -4442,11 +5876,13 @@ Translation translate_x86_entry(std::span<const uint8_t> target,
     Translation translation;
     translation.program = std::move(assembled.program);
     translation.program.entry = entry_it->second;
-    translation.blob = serialize_bundle(translation.program, entries);
+    translation.blob =
+        serialize_bundle(translation.program, entries, instruction_map);
     translation.entry_address = info.entry_point;
     translation.entry_instruction = entry_it->second;
     translation.architecture = "x86-64";
     translation.functions = std::move(entries);
+    translation.instruction_map = std::move(instruction_map);
     return translation;
 }
 

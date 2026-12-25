@@ -28,6 +28,9 @@ struct Section {
     uint64_t size = 0;
     uint64_t file_offset = 0;
     uint64_t file_size = 0;
+    // Byte offset of the on-disk section header when available (currently
+    // populated for Mach-O). Used to neutralize loader init metadata.
+    uint64_t header_offset = 0;
     uint32_t flags = 0;
     bool executable = false;
     bool readable = false;
@@ -46,6 +49,14 @@ struct Export {
     uint64_t address = 0;
 };
 
+// Image-relative byte range of a sensitive string (for example an imported
+// symbol name) recorded by the parser. `offset` is relative to image_base so
+// host_base + offset addresses the string in a loaded image.
+struct AddressRange {
+    uint64_t offset = 0;
+    uint64_t size = 0;
+};
+
 struct BinaryInfo {
     Format format = Format::Unknown;
     Architecture architecture = Architecture::Unknown;
@@ -60,6 +71,14 @@ struct BinaryInfo {
     std::vector<Section> sections;
     std::vector<Import> imports;
     std::vector<Export> exports;
+    // Function entry addresses discovered from symbol tables. Used by the
+    // x86-64 translator to resynchronize variable-length decoding at every
+    // known function start instead of trusting alignment padding bytes.
+    std::vector<uint64_t> function_addresses;
+    // Plaintext import library/symbol name strings. Used by import protection
+    // to erase imported names from the loaded target image once the dynamic
+    // linker has resolved them.
+    std::vector<AddressRange> import_name_ranges;
 };
 
 std::string format_name(Format format);

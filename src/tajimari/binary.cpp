@@ -231,6 +231,22 @@ void parse_pe(std::span<const uint8_t> data, BinaryInfo& info) {
 
     PEContext context(data, info);
 
+    auto file_offset_to_rva = [&](size_t file_offset, uint32_t& rva) -> bool {
+        for (const Section& section : info.sections) {
+            if (section.file_size == 0 || file_offset < section.file_offset ||
+                file_offset >= section.file_offset + section.file_size) {
+                continue;
+            }
+            uint64_t delta = (section.address - image_base) +
+                             (file_offset - section.file_offset);
+            if (delta <= 0xFFFFFFFFULL) {
+                rva = static_cast<uint32_t>(delta);
+                return true;
+            }
+        }
+        return false;
+    };
+
     // Imports -------------------------------------------------------------
     if (import_rva != 0 && import_size >= 20) {
         size_t descriptor_offset = context.rva_to_offset(import_rva, "PE import descriptor");
@@ -256,6 +272,12 @@ void parse_pe(std::span<const uint8_t> data, BinaryInfo& info) {
             if (name_rva != 0) {
                 size_t name_offset = context.rva_to_offset(name_rva, "PE import library name");
                 library = read_cstring(data, name_offset, "PE import library name", 512);
+                uint32_t range_rva = 0;
+                if (!library.empty() &&
+                    file_offset_to_rva(name_offset, range_rva)) {
+                    info.import_name_ranges.push_back(
+                        AddressRange{range_rva, library.size() + 1});
+                }
             }
 
             uint32_t thunk_rva = original_thunk != 0 ? original_thunk : first_thunk;
@@ -298,6 +320,11 @@ void parse_pe(std::span<const uint8_t> data, BinaryInfo& info) {
                         }
                         imported.name = read_cstring(data, name_offset + 2,
                                                      "PE imported function name", 512);
+                        uint32_t range_rva = 0;
+                        if (file_offset_to_rva(name_offset + 2, range_rva)) {
+                            info.import_name_ranges.push_back(
+                                AddressRange{range_rva, imported.name.size() + 1});
+                        }
                     }
                     info.imports.push_back(std::move(imported));
                 }
@@ -434,6 +461,7 @@ void parse_elf(std::span<const uint8_t> data, BinaryInfo& info) {
     std::vector<uint32_t> section_types;
     std::vector<uint32_t> section_links;
     std::vector<uint64_t> section_ent_sizes;
+    std::vector<uint64_t> section_addresses;
 
     if (shoff != 0 && shnum > 0) {
         if (shentsize < section_size) {
@@ -513,6 +541,7 @@ void parse_elf(std::span<const uint8_t> data, BinaryInfo& info) {
             section_types.push_back(type);
             section_links.push_back(link);
             section_ent_sizes.push_back(entsize);
+            section_addresses.push_back(address);
         }
     }
 
@@ -575,10 +604,23 @@ void parse_elf(std::span<const uint8_t> data, BinaryInfo& info) {
             uint8_t bind = static_cast<uint8_t>(info_byte >> 4);  // STB_LOCAL=0 etc.
             uint8_t type = static_cast<uint8_t>(info_byte & 0xF); // STT_*
 
+            if (section_index != 0 && value != 0 && type == 2) {  // STT_FUNC
+                info.function_addresses.push_back(value);
+            }
+
             if (section_index == 0 && is_dynsym) {
                 Import imported;
                 imported.library = "ELF";
                 imported.name = name;
+                if (section_links[s] < section_addresses.size()) {
+                    uint64_t str_address = section_addresses[section_links[s]];
+                    if (str_address >= info.image_base) {
+                        uint64_t range_offset =
+                            (str_address - info.image_base) + name_index;
+                        info.import_name_ranges.push_back(
+                            AddressRange{range_offset, name.size() + 1});
+                    }
+                }
                 info.imports.push_back(std::move(imported));
             } else if (section_index != 0 && (bind == 1 || bind == 2) &&
                        (type == 2 || type == 0)) {
@@ -604,7 +646,8 @@ void parse_elf(std::span<const uint8_t> data, BinaryInfo& info) {
 
 void parse_macho_symtab(std::span<const uint8_t> data, BinaryInfo& info,
                         bool is64, uint32_t symoff, uint32_t nsyms,
-                        uint32_t stroff, uint32_t strsize) {
+                        uint32_t stroff, uint32_t strsize,
+                        uint64_t string_table_address) {
     if (nsyms == 0 || stroff == 0) {
         return;
     }
@@ -639,10 +682,21 @@ void parse_macho_symtab(std::span<const uint8_t> data, BinaryInfo& info,
         uint8_t type_section = static_cast<uint8_t>(n_type & 0x0E);
         bool external = (n_type & 0x01) != 0;  // N_EXT
 
+        if (type_section == 0x0E && value != 0) {  // N_SECT
+            info.function_addresses.push_back(value);
+        }
+
         if (type_section == 0 && value == 0) {  // N_UNDF
             Import imported;
             imported.library = "Mach-O";
             imported.name = name;
+            if (string_table_address != 0 &&
+                string_table_address >= info.image_base) {
+                uint64_t range_offset =
+                    (string_table_address - info.image_base) + str_index;
+                info.import_name_ranges.push_back(
+                    AddressRange{range_offset, name.size() + 1});
+            }
             info.imports.push_back(std::move(imported));
         } else if (external && type_section == 0x0E) {  // N_SECT
             Export exported;
@@ -710,6 +764,9 @@ void parse_macho(std::span<const uint8_t> data, BinaryInfo& info) {
 
     uint32_t symoff = 0, nsyms = 0, stroff = 0, strsize = 0;
     bool has_symtab = false;
+    uint64_t linkedit_vmaddr = 0;
+    uint64_t linkedit_fileoff = 0;
+    bool has_linkedit = false;
 
     const uint64_t commands_end =
         static_cast<uint64_t>(header_size) + sizeofcmds;
@@ -742,6 +799,11 @@ void parse_macho(std::span<const uint8_t> data, BinaryInfo& info) {
             if (static_cast<uint64_t>(nsects) * 80 > cmdsize - 72) {
                 throw Error("Mach-O segment section list exceeds load command size");
             }
+            if (trim_macho_name(data, command_offset + 8) == "__LINKEDIT") {
+                linkedit_vmaddr = vmaddr;
+                linkedit_fileoff = fileoff;
+                has_linkedit = true;
+            }
             // __PAGEZERO has fileoff 0 and filesize 0; the executable image base
             // is the first segment that actually carries file-backed content.
             if (!base_found && fileoff == 0 && filesize > 0) {
@@ -751,6 +813,7 @@ void parse_macho(std::span<const uint8_t> data, BinaryInfo& info) {
             for (uint32_t s = 0; s < nsects; ++s) {
                 size_t sec = sections_offset + static_cast<size_t>(s) * 80;
                 Section section;
+                section.header_offset = sec;
                 section.name = trim_macho_name(data, sec);
                 section.address = read_u64(data, sec + 32, "Mach-O section address");
                 section.size = read_u64(data, sec + 40, "Mach-O section size");
@@ -786,6 +849,11 @@ void parse_macho(std::span<const uint8_t> data, BinaryInfo& info) {
             if (static_cast<uint64_t>(nsects) * 68 > cmdsize - 56) {
                 throw Error("Mach-O segment section list exceeds load command size");
             }
+            if (trim_macho_name(data, command_offset + 8) == "__LINKEDIT") {
+                linkedit_vmaddr = vmaddr;
+                linkedit_fileoff = fileoff;
+                has_linkedit = true;
+            }
             if (!base_found && fileoff == 0 && filesize > 0) {
                 base = vmaddr;
                 base_found = true;
@@ -793,6 +861,7 @@ void parse_macho(std::span<const uint8_t> data, BinaryInfo& info) {
             for (uint32_t s = 0; s < nsects; ++s) {
                 size_t sec = sections_offset + static_cast<size_t>(s) * 68;
                 Section section;
+                section.header_offset = sec;
                 section.name = trim_macho_name(data, sec);
                 section.address = read_u32(data, sec + 32, "Mach-O section address");
                 section.size = read_u32(data, sec + 36, "Mach-O section size");
@@ -844,7 +913,13 @@ void parse_macho(std::span<const uint8_t> data, BinaryInfo& info) {
     }
 
     if (has_symtab) {
-        parse_macho_symtab(data, info, is64, symoff, nsyms, stroff, strsize);
+        uint64_t string_table_address = 0;
+        if (has_linkedit && stroff >= linkedit_fileoff) {
+            string_table_address =
+                linkedit_vmaddr + (stroff - linkedit_fileoff);
+        }
+        parse_macho_symtab(data, info, is64, symoff, nsyms, stroff, strsize,
+                           string_table_address);
     }
 }
 

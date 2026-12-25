@@ -43,6 +43,56 @@ bool regions_overlap(uint64_t lhs_offset, uint64_t lhs_size,
            rhs_offset < lhs_offset + lhs_size;
 }
 
+// Bind the archive key to the shell image contents: the footer stores only
+// key XOR mask where mask = SHA256(label || SHA256(shell) || nonce). The raw
+// ChaCha20 master key never appears in the protected file.
+crypto::Key derive_key_mask(const crypto::Key& shell_digest,
+                            const crypto::Nonce& nonce) {
+    const char* label = "TJMR-v3/key-mask";
+    std::vector<uint8_t> input;
+    input.reserve(18 + shell_digest.size() + nonce.size());
+    for (const char* p = label; *p != '\0'; ++p) {
+        input.push_back(static_cast<uint8_t>(*p));
+    }
+    input.insert(input.end(), shell_digest.begin(), shell_digest.end());
+    input.insert(input.end(), nonce.begin(), nonce.end());
+    return crypto::sha256(input);
+}
+
+// Each encrypted archive region gets an independent ChaCha20 key derived from
+// the unwrapped master key, nonce and region index.
+crypto::Key derive_region_key(const crypto::Key& master_key,
+                              const crypto::Nonce& nonce, uint32_t region) {
+    const char* label = "TJMR-v3/region-key";
+    std::vector<uint8_t> input;
+    input.reserve(18 + master_key.size() + nonce.size() + 4);
+    for (const char* p = label; *p != '\0'; ++p) {
+        input.push_back(static_cast<uint8_t>(*p));
+    }
+    input.insert(input.end(), master_key.begin(), master_key.end());
+    input.insert(input.end(), nonce.begin(), nonce.end());
+    input.push_back(static_cast<uint8_t>(region & 0xFF));
+    input.push_back(static_cast<uint8_t>((region >> 8) & 0xFF));
+    input.push_back(static_cast<uint8_t>((region >> 16) & 0xFF));
+    input.push_back(static_cast<uint8_t>((region >> 24) & 0xFF));
+    return crypto::sha256(input);
+}
+
+crypto::Key unwrap_master_key(std::span<const uint8_t> file,
+                              const Footer& footer) {
+    if (footer.payload_offset > file.size()) {
+        throw Error("archive payload offset exceeds file data");
+    }
+    crypto::Key shell_digest =
+        crypto::sha256(file.first(static_cast<size_t>(footer.payload_offset)));
+    crypto::Key mask = derive_key_mask(shell_digest, footer.nonce);
+    crypto::Key master_key;
+    for (size_t i = 0; i < master_key.size(); ++i) {
+        master_key[i] = static_cast<uint8_t>(footer.key[i] ^ mask[i]);
+    }
+    return master_key;
+}
+
 // This routine is virtualized into bytecode and executed by the shell before
 // the payload is launched. Inputs: r0 = payload address, r1 = payload size,
 // r5 = expected FNV-1a hash. Result: 0 when intact, 1 when tampered.
@@ -148,6 +198,8 @@ std::vector<uint8_t> create_pack(std::span<const uint8_t> shell,
     }
 
     uint64_t hash = fnv1a64(target);
+    crypto::Key shell_digest = crypto::sha256(shell);
+    crypto::Key key_mask = derive_key_mask(shell_digest, nonce);
 
     std::vector<uint8_t> compressed;
     bool compressed_flag = false;
@@ -162,13 +214,15 @@ std::vector<uint8_t> create_pack(std::span<const uint8_t> shell,
         compressed.assign(target.begin(), target.end());
     }
 
-    crypto::encrypt_bytes(compressed, key, region_nonce(nonce, 0));
+    crypto::Key payload_key = derive_region_key(key, nonce, 0);
+    crypto::encrypt_bytes(compressed, payload_key, region_nonce(nonce, 0));
 
     std::vector<uint8_t> vm_encrypted;
     bool vm_flag = false;
     if (options.virtualize) {
         std::vector<uint8_t> vm_blob = vm::assemble_script(guard_script(), vm_seed);
-        crypto::encrypt_bytes(vm_blob, key, region_nonce(nonce, 1));
+        crypto::Key vm_key = derive_region_key(key, nonce, 1);
+        crypto::encrypt_bytes(vm_blob, vm_key, region_nonce(nonce, 1));
         vm_encrypted = std::move(vm_blob);
         vm_flag = true;
     }
@@ -177,7 +231,8 @@ std::vector<uint8_t> create_pack(std::span<const uint8_t> shell,
     bool target_vm_flag = false;
     if (options.target_vm_blob.has_value() && !options.target_vm_blob->empty()) {
         std::vector<uint8_t> blob = options.target_vm_blob.value();
-        crypto::encrypt_bytes(blob, key, region_nonce(nonce, 2));
+        crypto::Key target_key = derive_region_key(key, nonce, 2);
+        crypto::encrypt_bytes(blob, target_key, region_nonce(nonce, 2));
         target_vm_encrypted = std::move(blob);
         target_vm_flag = true;
     }
@@ -186,8 +241,16 @@ std::vector<uint8_t> create_pack(std::span<const uint8_t> shell,
     footer.flags = 0;
     if (compressed_flag) footer.flags |= FLAG_COMPRESSED;
     if (options.anti_debug) footer.flags |= FLAG_ANTI_DEBUG;
+    if (options.anti_vm) footer.flags |= FLAG_ANTI_VM;
+    if (options.memory_protection) footer.flags |= FLAG_MEMORY_PROTECTED;
+    if (options.import_protection) footer.flags |= FLAG_IMPORT_PROTECTED;
+    if (options.licensing) footer.flags |= FLAG_LICENSING;
+    if (options.virtual_files) footer.flags |= FLAG_VIRTUAL_FILES;
+    if (options.string_protection) footer.flags |= FLAG_STRING_PROTECTED;
+    if (options.resource_protection) footer.flags |= FLAG_RESOURCE_PROTECTED;
     if (vm_flag) footer.flags |= FLAG_VM;
     if (target_vm_flag) footer.flags |= FLAG_TARGET_VM;
+    if (options.code_scrubbed) footer.flags |= FLAG_SCRUBBED;
 
     footer.payload_offset = shell.size();
     footer.payload_size = compressed.size();
@@ -197,7 +260,9 @@ std::vector<uint8_t> create_pack(std::span<const uint8_t> shell,
     footer.target_vm_offset = footer.vm_offset + footer.vm_size;
     footer.target_vm_size = target_vm_encrypted.size();
     footer.fnv_hash = hash;
-    footer.key = key;
+    for (size_t i = 0; i < footer.key.size(); ++i) {
+        footer.key[i] = static_cast<uint8_t>(key[i] ^ key_mask[i]);
+    }
     footer.nonce = nonce;
 
     std::vector<uint8_t> result;
@@ -233,7 +298,11 @@ Unpacked unpack(std::span<const uint8_t> file) {
     }
 
     constexpr uint16_t known_flags = FLAG_COMPRESSED | FLAG_ANTI_DEBUG |
-                                     FLAG_VM | FLAG_TARGET_VM;
+                                     FLAG_VM | FLAG_TARGET_VM | FLAG_SCRUBBED |
+                                     FLAG_ANTI_VM | FLAG_MEMORY_PROTECTED |
+                                     FLAG_IMPORT_PROTECTED | FLAG_LICENSING |
+                                     FLAG_VIRTUAL_FILES | FLAG_STRING_PROTECTED |
+                                     FLAG_RESOURCE_PROTECTED;
     if ((footer.flags & static_cast<uint16_t>(~known_flags)) != 0) {
         throw Error("archive footer contains unknown flags");
     }
@@ -262,7 +331,9 @@ Unpacked unpack(std::span<const uint8_t> file) {
         throw Error("archive VM guard and target VM blobs overlap");
     }
 
-    crypto::ChaCha20 payload_cipher(footer.key, region_nonce(footer.nonce, 0));
+    crypto::Key master_key = unwrap_master_key(file, footer);
+    crypto::Key payload_key = derive_region_key(master_key, footer.nonce, 0);
+    crypto::ChaCha20 payload_cipher(payload_key, region_nonce(footer.nonce, 0));
 
     std::vector<uint8_t> payload(
         file.begin() + static_cast<size_t>(footer.payload_offset),
@@ -286,7 +357,8 @@ Unpacked unpack(std::span<const uint8_t> file) {
         std::vector<uint8_t> vm_blob(
             file.begin() + static_cast<size_t>(footer.vm_offset),
             file.begin() + static_cast<size_t>(footer.vm_offset + footer.vm_size));
-        crypto::ChaCha20 vm_cipher(footer.key, region_nonce(footer.nonce, 1));
+        crypto::Key vm_key = derive_region_key(master_key, footer.nonce, 1);
+        crypto::ChaCha20 vm_cipher(vm_key, region_nonce(footer.nonce, 1));
         vm_cipher.xor_stream(vm_blob);
 
         vm::Program program = vm::parse_blob(vm_blob);
@@ -319,8 +391,9 @@ Unpacked unpack(std::span<const uint8_t> file) {
             file.begin() + static_cast<size_t>(footer.target_vm_offset),
             file.begin() + static_cast<size_t>(footer.target_vm_offset +
                                                 footer.target_vm_size));
+        crypto::Key target_key = derive_region_key(master_key, footer.nonce, 2);
         crypto::ChaCha20 target_cipher(
-            footer.key, region_nonce(footer.nonce, 2));
+            target_key, region_nonce(footer.nonce, 2));
         target_cipher.xor_stream(target_vm_blob);
         // Validate the serialized target function VM bundle during unpack.
         targetvm::parse_bundle(target_vm_blob);

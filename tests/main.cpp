@@ -10,6 +10,9 @@
 #include "tajimari/binary.hpp"
 #include "tajimari/compress.hpp"
 #include "tajimari/crypto.hpp"
+#include "tajimari/license.hpp"
+#include "tajimari/platform.hpp"
+#include "tajimari/runtime_config.hpp"
 #include "tajimari/targetvm.hpp"
 #include "tajimari/vm.hpp"
 
@@ -324,6 +327,200 @@ std::vector<uint8_t> make_pe64_import_fixture() {
     return data;
 }
 
+
+std::vector<uint8_t> make_elf_import_fixture() {
+    const std::string shstr = std::string("\0.text\0.dynsym\0.dynstr\0.shstrtab\0", 33);
+    const size_t shstr_offset = 0x480;
+    const size_t text_offset = 0x400;
+    const size_t dynsym_offset = 0x420;
+    const size_t dynstr_offset = 0x460;
+    std::vector<uint8_t> data(0x4C0, 0);
+
+    data[0] = 0x7F;
+    data[1] = 'E';
+    data[2] = 'L';
+    data[3] = 'F';
+    data[4] = 2;  // ELF64
+    data[5] = 1;  // little-endian
+    set_u16(data, 16, 3);            // ET_DYN
+    set_u16(data, 18, 62);           // EM_X86_64
+    set_u64(data, 24, 0x1000);       // entry
+    set_u64(data, 40, 64);           // section header offset
+    set_u16(data, 54, 56);           // program header entry size
+    set_u16(data, 56, 0);            // no program headers
+    set_u16(data, 58, 64);           // section header entry size
+    set_u16(data, 60, 5);            // five sections
+    set_u16(data, 62, 4);            // shstrtab index
+
+    auto section = [&](size_t index, uint32_t name, uint32_t type,
+                       uint64_t flags, uint64_t address, uint64_t offset,
+                       uint64_t size, uint32_t link, uint64_t entsize) {
+        size_t at = 64 + index * 64;
+        set_u32(data, at, name);
+        set_u32(data, at + 4, type);
+        set_u64(data, at + 8, flags);
+        set_u64(data, at + 16, address);
+        set_u64(data, at + 24, offset);
+        set_u64(data, at + 32, size);
+        set_u32(data, at + 40, link);
+        set_u64(data, at + 56, entsize);
+    };
+    section(1, 1, 1, 6, 0x1000, text_offset, 16, 0, 0);       // .text
+    section(2, 7, 11, 2, 0x1100, dynsym_offset, 48, 3, 24);   // .dynsym
+    section(3, 15, 3, 2, 0x1200, dynstr_offset, 16, 0, 0);    // .dynstr
+    section(4, 23, 3, 0, 0, shstr_offset, shstr.size(), 0, 0); // .shstrtab
+
+    // dynsym[1]: undefined global function "printf".
+    set_u32(data, dynsym_offset + 24, 1);
+    data[dynsym_offset + 24 + 4] = 0x12;  // STB_GLOBAL | STT_FUNC
+    // .dynstr: "\0printf\0puts\0"
+    write_bytes(data, dynstr_offset, std::string("\0printf\0puts\0", 13));
+    write_bytes(data, shstr_offset, shstr);
+    return data;
+}
+
+std::vector<uint8_t> make_macho_import_fixture() {
+    std::vector<uint8_t> data(0x400, 0);
+    set_u32(data, 0, 0xFEEDFACF);  // MH_MAGIC_64
+    set_u32(data, 4, 0x0100000C);  // CPU_TYPE_ARM64
+    set_u32(data, 8, 0);
+    set_u32(data, 12, 2);          // MH_EXECUTE
+    set_u32(data, 16, 3);          // three load commands
+    set_u32(data, 20, 152 + 72 + 24);
+
+    const size_t text_segment = 32;
+    set_u32(data, text_segment, 0x19);  // LC_SEGMENT_64
+    set_u32(data, text_segment + 4, 152);
+    write_bytes(data, text_segment + 8, "__TEXT");
+    set_u64(data, text_segment + 24, 0x100000000);
+    set_u64(data, text_segment + 32, 0x2000);
+    set_u64(data, text_segment + 40, 0);
+    set_u64(data, text_segment + 48, 0x400);
+    set_u32(data, text_segment + 56, 7);
+    set_u32(data, text_segment + 60, 5);
+    set_u32(data, text_segment + 64, 1);
+    set_u32(data, text_segment + 68, 0);
+
+    const size_t text_section = text_segment + 72;
+    write_bytes(data, text_section, ".text");
+    write_bytes(data, text_section + 16, "__TEXT");
+    set_u64(data, text_section + 32, 0x100000100);
+    set_u64(data, text_section + 40, 0x100);
+    set_u32(data, text_section + 48, 0x100);
+    set_u32(data, text_section + 64, 0x80000000U);
+
+    const size_t linkedit_segment = 184;
+    set_u32(data, linkedit_segment, 0x19);  // LC_SEGMENT_64
+    set_u32(data, linkedit_segment + 4, 72);
+    write_bytes(data, linkedit_segment + 8, "__LINKEDIT");
+    set_u64(data, linkedit_segment + 24, 0x100001000);
+    set_u64(data, linkedit_segment + 32, 0x1000);
+    set_u64(data, linkedit_segment + 40, 0x200);
+    set_u64(data, linkedit_segment + 48, 0x200);
+    set_u32(data, linkedit_segment + 56, 7);
+    set_u32(data, linkedit_segment + 60, 1);
+    set_u32(data, linkedit_segment + 64, 0);
+    set_u32(data, linkedit_segment + 68, 0);
+
+    const size_t symtab_command = 256;
+    set_u32(data, symtab_command, 0x2);  // LC_SYMTAB
+    set_u32(data, symtab_command + 4, 24);
+    set_u32(data, symtab_command + 8, 0x300);   // symoff
+    set_u32(data, symtab_command + 12, 2);      // nsyms
+    set_u32(data, symtab_command + 16, 0x200);  // stroff
+    set_u32(data, symtab_command + 20, 0x20);   // strsize
+
+    // String table: index 1 = "_printf", index 16 = "_main".
+    write_bytes(data, 0x201, "_printf");
+    write_bytes(data, 0x210, "_main");
+
+    // Symbol 0: undefined external "_printf".
+    set_u32(data, 0x300, 1);
+    data[0x304] = 0x01;  // N_EXT | N_UNDF
+    // Symbol 1: defined external "_main" in section 1.
+    set_u32(data, 0x310, 16);
+    data[0x314] = 0x0F;  // N_EXT | N_SECT
+    data[0x315] = 1;
+    set_u64(data, 0x318, 0x100000100);
+    return data;
+}
+
+void test_import_name_metadata_and_wiping() {
+    {
+        auto pe = make_pe_fixture();
+        auto info = tajimari::binary::parse_binary(pe);
+        check(info.import_name_ranges.size() == 2, "PE records import name ranges");
+        check(info.import_name_ranges[0].offset == 0x1240 &&
+                  info.import_name_ranges[0].size == 13,
+              "PE library name range");
+        check(info.import_name_ranges[1].offset == 0x1282 &&
+                  info.import_name_ranges[1].size == 12,
+              "PE function name range");
+
+        std::vector<uint8_t> loaded(0x1400, 0xCC);
+        write_bytes(loaded, 0x1240, "KERNEL32.dll");
+        write_bytes(loaded, 0x1282, "ExitProcess");
+        tajimari::targetvm::wipe_import_names(
+            info, reinterpret_cast<uint64_t>(loaded.data()));
+        bool cleared = true;
+        for (size_t i = 0; i < 13; ++i) cleared = cleared && loaded[0x1240 + i] == 0;
+        for (size_t i = 0; i < 12; ++i) cleared = cleared && loaded[0x1282 + i] == 0;
+        check(cleared, "PE import names wiped in memory");
+        check(loaded[0x1240 - 1] == 0xCC && loaded[0x1282 + 12] == 0xCC,
+              "PE wipe stays inside recorded ranges");
+    }
+    {
+        auto pe64 = make_pe64_import_fixture();
+        auto info = tajimari::binary::parse_binary(pe64);
+        check(info.import_name_ranges.size() == 3,
+              "PE64 records library and named import ranges");
+        check(info.import_name_ranges[0].offset == 0x1240,
+              "PE64 library range offset");
+        check(info.import_name_ranges[1].offset == 0x1282 &&
+                  info.import_name_ranges[1].size == 12,
+              "PE64 first function range");
+        check(info.import_name_ranges[2].offset == 0x1292 &&
+                  info.import_name_ranges[2].size == 6,
+              "PE64 second function range");
+    }
+    {
+        auto elf = make_elf_import_fixture();
+        auto info = tajimari::binary::parse_binary(elf);
+        check(info.imports.size() == 1 && info.imports[0].name == "printf",
+              "ELF import parsed from dynsym");
+        check(info.import_name_ranges.size() == 1,
+              "ELF records dynstr import range");
+        check(info.import_name_ranges[0].offset == 0x1201 &&
+                  info.import_name_ranges[0].size == 7,
+              "ELF dynstr range");
+        std::vector<uint8_t> loaded(0x1400, 0xAA);
+        write_bytes(loaded, 0x1201, "printf");
+        tajimari::targetvm::wipe_import_names(
+            info, reinterpret_cast<uint64_t>(loaded.data()));
+        bool cleared = loaded[0x1200] == 0xAA && loaded[0x1208] == 0xAA;
+        for (size_t i = 0; i < 7; ++i) cleared = cleared && loaded[0x1201 + i] == 0;
+        check(cleared, "ELF import name wiped in memory");
+    }
+    {
+        auto macho = make_macho_import_fixture();
+        auto info = tajimari::binary::parse_binary(macho);
+        check(info.imports.size() == 1 && info.imports[0].name == "_printf",
+              "Mach-O import parsed from symtab");
+        check(info.import_name_ranges.size() == 1,
+              "Mach-O records strtab import range");
+        check(info.import_name_ranges[0].offset == 0x1001 &&
+                  info.import_name_ranges[0].size == 8,
+              "Mach-O strtab range");
+        std::vector<uint8_t> loaded(0x2000, 0x55);
+        write_bytes(loaded, 0x1001, "_printf");
+        tajimari::targetvm::wipe_import_names(
+            info, reinterpret_cast<uint64_t>(loaded.data()));
+        bool cleared = loaded[0x1000] == 0x55 && loaded[0x1009] == 0x55;
+        for (size_t i = 0; i < 8; ++i) cleared = cleared && loaded[0x1001 + i] == 0;
+        check(cleared, "Mach-O import name wiped in memory");
+    }
+}
+
 void test_binary_parsers() {
     auto pe = make_pe_fixture();
     auto pe_info = tajimari::binary::parse_binary(pe);
@@ -531,6 +728,36 @@ void test_crypto() {
         actual.push_back(digits[byte & 0xF]);
     }
     check(actual == expected, "ChaCha20 RFC 8439 block vector");
+
+    // SHA-256 reference vector for "abc".
+    std::vector<uint8_t> abc = {'a', 'b', 'c'};
+    auto digest = tajimari::crypto::sha256(abc);
+    std::string digest_hex;
+    for (uint8_t byte : digest) {
+        digest_hex.push_back(digits[(byte >> 4) & 0xF]);
+        digest_hex.push_back(digits[byte & 0xF]);
+    }
+    check(digest_hex ==
+              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+          "SHA-256 reference vector");
+
+    {
+        const std::string key = "key";
+        const std::string message =
+            "The quick brown fox jumps over the lazy dog";
+        std::array<uint8_t, 32> mac = tajimari::crypto::hmac_sha256(
+            std::span<const uint8_t>(
+                reinterpret_cast<const uint8_t*>(key.data()), key.size()),
+            std::span<const uint8_t>(
+                reinterpret_cast<const uint8_t*>(message.data()),
+                message.size()));
+        const std::string expected_hex =
+            "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8";
+        check(tajimari::license::hex_encode(
+                  std::span<const uint8_t>(mac.data(), mac.size())) ==
+                  expected_hex,
+              "HMAC-SHA256 matches RFC 4231 test vector");
+    }
 }
 
 const char* GUARD_SCRIPT = R"(
@@ -592,6 +819,32 @@ ret r3
     auto other_program = tajimari::vm::parse_blob(other_blob);
     check(tajimari::vm::execute(other_program, {}) == 0,
           "randomized VM program still executes");
+
+    // Native semantic handler paths for bitwise/logical/rotate/sign-shift ops.
+    {
+        auto run_script = [](const char* script) -> uint64_t {
+            auto script_blob = tajimari::vm::assemble_script(script, 19);
+            auto script_program = tajimari::vm::parse_blob(script_blob);
+            return tajimari::vm::execute(script_program, {});
+        };
+        check(run_script(R"(
+mov r0, 0xF0
+and r0, 0x3C
+or r0, 0x0F
+nor r0, 0xF0
+ret r0
+)") == 0xFFFFFFFFFFFFFF00ULL, "native handler and/or/nor semantics");
+        check(run_script(R"(
+mov r0, 0xFF
+rol r0, 8
+ror r0, 4
+mov r1, 0x0F0F
+nand r0, r1
+sar r0, 4
+ret r0
+)") == 0xFFFFFFFFFFFFFF0FULL,
+              "native handler nand/rotate/sar semantics");
+    }
 
     // Call/return stack.
     const char* call_script = R"(
@@ -718,6 +971,84 @@ ret r6
         threw = true;
     }
     check(threw, "invalid VM magic rejected");
+
+    // VMP-style encoding: handler slots, rolling keys, randomized stream
+    // direction, split immediates, and full round-trip for every operand kind.
+    const char* coverage_script = R"(
+mov r0, 0x123456789abcdef0
+add r0, r1
+callnative 0x1234
+callnativereg r1
+extop 5
+load64 r2, r0, r3
+store16 r2, r3, r0
+loop:
+cmp r0, r1
+je loop
+call loop
+ret
+)";
+    bool saw_forward = false;
+    bool saw_backward = false;
+    for (uint64_t encoding_seed = 1; encoding_seed <= 24; ++encoding_seed) {
+        auto encoded = tajimari::vm::assemble_script(coverage_script, encoding_seed);
+        auto decoded = tajimari::vm::parse_blob(encoded);
+        check(tajimari::vm::serialize_program(decoded) == encoded,
+              "VMP-style blob round-trips for all operand kinds");
+        check(decoded.handlers.size() == 250,
+              "parsed program exposes the opaque handler slot registry");
+        if (decoded.backward_direction) {
+            saw_backward = true;
+        } else {
+            saw_forward = true;
+        }
+    }
+    check(saw_forward && saw_backward,
+          "randomized bytecode direction covers forward and backward streams");
+
+    // Every single-byte mutation of a VMP-style blob must be rejected.
+    std::vector<uint8_t> tamper_blob =
+        tajimari::vm::assemble_script("mov r0, 1\nret r0\n", 31);
+    bool all_rejected = true;
+    for (size_t offset = 0; offset < tamper_blob.size(); ++offset) {
+        std::vector<uint8_t> mutated = tamper_blob;
+        mutated[offset] ^= 0x5A;
+        bool rejected = false;
+        try {
+            (void)tajimari::vm::parse_blob(mutated);
+        } catch (const Error&) {
+            rejected = true;
+        }
+        if (!rejected) {
+            all_rejected = false;
+            break;
+        }
+    }
+    check(all_rejected, "tampered VMP-style blobs are rejected");
+
+    // Memory sealing keeps execution semantics while obfuscating the decoded
+    // instruction array and handler descriptor table in memory.
+    auto seal_source = tajimari::vm::parse_blob(
+        tajimari::vm::assemble_script("mov r0, 40\nadd r0, 2\nret r0\n", 47));
+    check(tajimari::vm::execute(seal_source, {}) == 42,
+          "unsealed program executes before sealing");
+    auto sealed = seal_source;
+    tajimari::vm::seal_program(sealed, 0x123456789ABCDEF1ULL);
+    check(sealed.instruction_key != 0, "sealed program records its key state");
+    check(sealed.instructions[0].immediate !=
+              seal_source.instructions[0].immediate ||
+              static_cast<uint8_t>(sealed.instructions[0].kind) !=
+                  static_cast<uint8_t>(seal_source.instructions[0].kind),
+          "sealing obfuscates decoded instruction fields");
+    check(tajimari::vm::execute(sealed, {}) == 42,
+          "sealed program executes transparently");
+    bool serialize_sealed_rejected = false;
+    try {
+        (void)tajimari::vm::serialize_program(sealed);
+    } catch (const Error&) {
+        serialize_sealed_rejected = true;
+    }
+    check(serialize_sealed_rejected, "serializing a sealed program is rejected");
 }
 
 void test_archive() {
@@ -747,10 +1078,26 @@ void test_archive() {
     check(footer.flags & tajimari::pack::FLAG_COMPRESSED, "compressed flag");
     check(footer.flags & tajimari::pack::FLAG_VM, "VM flag");
     check(!(footer.flags & tajimari::pack::FLAG_ANTI_DEBUG), "anti-debug flag");
+    check(footer.key != tajimari::seeded_bytes<32>(12345),
+          "archive key is wrapped rather than stored raw");
 
     auto unpacked = tajimari::pack::unpack(packed);
     check(unpacked.payload == target, "archive payload round-trip");
     check(unpacked.footer.fnv_hash == tajimari::fnv1a64(target), "archive hash");
+
+    // The key is bound to the shell image: mutating a shell byte while keeping
+    // a valid footer must break key unwrapping.
+    {
+        std::vector<uint8_t> shell_changed = packed;
+        shell_changed[0] ^= 0x5A;
+        bool threw = false;
+        try {
+            (void)tajimari::pack::unpack(shell_changed);
+        } catch (const Error&) {
+            threw = true;
+        }
+        check(threw, "shell-bound archive key rejects shell tampering");
+    }
 
     // Determinism with an explicit seed.
     auto packed2 = tajimari::pack::create_pack(shell, target, options);
@@ -799,7 +1146,7 @@ void test_archive() {
     {
         std::vector<uint8_t> unknown_flags = packed;
         size_t base = unknown_flags.size() - tajimari::pack::FOOTER_SIZE;
-        unknown_flags[base + 6] |= 0x80;
+        unknown_flags[base + 7] |= 0x80;
         threw = false;
         try {
             (void)tajimari::pack::unpack(unknown_flags);
@@ -1061,6 +1408,20 @@ void test_target_machine_translation() {
     check(arm_bundle.entries.size() == 1, "single-function ARM64 bundle entry");
     check(arm_bundle.program.instructions.size() == arm_translation.program.instructions.size(),
           "ARM64 bundle program size");
+    check(!arm_translation.instruction_map.empty(),
+          "ARM64 instruction map is populated");
+    check(arm_bundle.instruction_map.size() == arm_translation.instruction_map.size(),
+          "instruction map survives bundle round-trip");
+
+    // Scrubbing destroys the original user code while the translated program
+    // continues to execute the same semantics.
+    {
+        std::vector<uint8_t> scrubbed = arm_code;
+        tajimari::targetvm::scrub_user_code(scrubbed, arm_info, 1234);
+        check(scrubbed != arm_code, "scrub_user_code rewrites user code bytes");
+        check(tajimari::vm::execute(arm_translation.program, {}, nullptr, 100) == 8,
+              "translated program still runs after code scrub");
+    }
 
     // x86-64 arithmetic entry function.
     std::vector<uint8_t> x86_code = make_x86_arithmetic();
@@ -1703,6 +2064,58 @@ ret r0
         0x1E622820,  // fadd d0, d1, d2
         0x9E780000,  // fcvtzs x0, d0
         RET}), arm_fp_regs) == 3, "ARM64 scalar FP add/convert");
+    check(run_translated_code(Arch::ARM_64, arm64_words({
+        0x1E6F1000,  // fmov d0, #1.5
+        0x1E601001,  // fmov d1, #2.0
+        0x1E612800,  // fadd d0, d0, d1
+        0x9E780000,  // fcvtzs x0, d0
+        RET})) == 3, "ARM64 FMOV immediate double");
+    check(run_translated_code(Arch::ARM_64, arm64_words({
+        0x1E2F1000,  // fmov s0, #1.5
+        0x1E205001,  // fmov s1, #2.25
+        0x1E212800,  // fadd s0, s0, s1
+        0x1E380000,  // fcvtzs w0, s0
+        RET})) == 3, "ARM64 FMOV immediate single");
+
+    // ARM64 ADD shifted register (LSL #1) and downstream LSL.
+    check(run_translated_code(Arch::ARM_64, arm64_words({
+        0x0B000408,  // add w8, w0, w0, lsl #1
+        0x0B080500,  // add w0, w8, w8, lsl #1
+        RET}), {5}) == 45, "ARM64 shifted ADD");
+
+    // ARM64 SIMD&FP pair store/load (STP/LDP D) round-trip through memory.
+    {
+        std::vector<uint64_t> pair_regs(48, 0);
+        uint64_t pair_memory[8] = {};
+        pair_regs[31] =
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pair_memory)) + 64;
+        pair_regs[40] = 0x3FF0000000000000ULL;  // v0 low = 1.0
+        pair_regs[42] = 0x4000000000000000ULL;  // v1 low = 2.0
+        check(run_translated_code(Arch::ARM_64, arm64_words({
+            0xD10043FF,  // sub sp, sp, #16
+            0x6D0007E0,  // stp d0, d1, [sp]
+            0x6D400FE2,  // ldp d2, d3, [sp]
+            0x1E632840,  // fadd d0, d2, d3
+            0x9E780000,  // fcvtzs x0, d0
+            RET}), pair_regs) == 3, "ARM64 STP/LDP D pair");
+    }
+
+    // ARM64 CCMP conditional compare (both condition-taken and nzcv paths).
+    check(run_translated_code(Arch::ARM_64, arm64_words({
+        0xF100001F,  // cmp x0, #0
+        0xFA401824,  // ccmp x1, #0, #4, ne
+        0x1A9F17E0,  // cset w0, eq
+        RET}), {5, 0}) == 1, "ARM64 CCMP condition true");
+    check(run_translated_code(Arch::ARM_64, arm64_words({
+        0xF100001F,  // cmp x0, #0
+        0xFA401824,  // ccmp x1, #0, #4, ne
+        0x1A9F17E0,  // cset w0, eq
+        RET}), {0, 5}) == 1, "ARM64 CCMP nzcv true path");
+    check(run_translated_code(Arch::ARM_64, arm64_words({
+        0xF100001F,  // cmp x0, #0
+        0xFA401820,  // ccmp x1, #0, #0, ne
+        0x1A9F17E0,  // cset w0, eq
+        RET}), {0, 5}) == 0, "ARM64 CCMP nzcv false path");
     std::vector<uint64_t> arm_fcmp_regs(43, 0);
     arm_fcmp_regs[40] = 0x4000000000000000ULL;  // v0 low = 2.0
     arm_fcmp_regs[42] = 0x4000000000000000ULL;  // v1 low = 2.0
@@ -1738,6 +2151,32 @@ ret r0
         0xF3, 0x0F, 0x2C, 0xC0,              // cvttss2si eax, xmm0
         0xC3}) == 2, "x86-64 SSE addss conversion round-trip");
 
+    // Scalar single-precision SSE with memory sources: loading the source must
+    // not be clobbered by the scratch register that preserves dest[63:32].
+    {
+        uint32_t floats[2] = {0x41100000U, 0x40800000U};  // 9.0f, 4.0f
+        std::vector<uint64_t> fregs(7, 0);
+        fregs[6] = reinterpret_cast<uint64_t>(floats);
+        check(run_translated_code(Arch::X86_64, {
+            0xF3, 0x0F, 0x10, 0x06,              // movss xmm0, [rsi]
+            0xF3, 0x0F, 0x5C, 0x46, 0x04,        // subss xmm0, [rsi+4]
+            0xF3, 0x0F, 0x2C, 0xC0,              // cvttss2si eax, xmm0
+            0xC3}, fregs) == 5, "x86-64 SSE subss memory source");
+        check(run_translated_code(Arch::X86_64, {
+            0xF3, 0x0F, 0x51, 0x06,              // sqrtss xmm0, [rsi]
+            0xF3, 0x0F, 0x2C, 0xC0,              // cvttss2si eax, xmm0
+            0xC3}, fregs) == 3, "x86-64 SSE sqrtss memory source");
+        uint64_t doubles[2] = {0x4059000000000000ULL,
+                               0x4010000000000000ULL};  // 100.0, 4.0
+        std::vector<uint64_t> dregs(7, 0);
+        dregs[6] = reinterpret_cast<uint64_t>(doubles);
+        check(run_translated_code(Arch::X86_64, {
+            0xF2, 0x0F, 0x10, 0x06,              // movsd xmm0, [rsi]
+            0xF2, 0x0F, 0x5A, 0x46, 0x08,        // cvtsd2ss xmm0, [rsi+8]
+            0xF3, 0x0F, 0x2C, 0xC0,              // cvttss2si eax, xmm0
+            0xC3}, dregs) == 4, "x86-64 SSE cvtsd2ss memory source");
+    }
+
     // x86 8-bit high-byte registers (AH/CH/DH/BH).
     check(run_translated_code(Arch::X86_64, {
         0xB8, 0xFF, 0xFF, 0xFF, 0xFF,  // mov eax, -1
@@ -1764,9 +2203,268 @@ ret r0
         0xC3}) == 0xFFFFFFFCULL, "x86-64 INC preserves CF");
 }
 
+void test_license_and_runtime_config() {
+    std::array<uint8_t, 32> secret{};
+    for (size_t i = 0; i < secret.size(); ++i) {
+        secret[i] = static_cast<uint8_t>(i * 7 + 3);
+    }
+    const std::string hwid = tajimari::license::current_hwid();
+    check(!hwid.empty(), "hardware identifier is non-empty");
+
+    tajimari::license::SerialSpec spec;
+    spec.user_name = "alice";
+    spec.email = "a@example.com";
+    spec.required_hwid = hwid;
+    spec.user_data = {0x01, 0x02, 0xFE};
+    const std::string serial = tajimari::license::create_serial(spec, secret);
+    check(serial.rfind("TJ1.", 0) == 0, "serial has Tajimari prefix");
+
+    tajimari::license::Date build_date{2026, 6, 1};
+    tajimari::license::SerialData data;
+    check(tajimari::license::verify_serial(serial, secret, hwid, build_date, 0,
+                                           data),
+          "valid serial verifies");
+    check(data.state == tajimari::license::SERIAL_STATE_SUCCESS,
+          "valid serial state is success");
+    check(data.user_name == "alice" && data.email == "a@example.com",
+          "serial user fields preserved");
+    check(data.user_data == spec.user_data, "serial user data preserved");
+
+    check(!tajimari::license::verify_serial(serial, secret, "other-hwid",
+                                            build_date, 0, data),
+          "wrong hwid rejects serial");
+    check((data.state & tajimari::license::SERIAL_STATE_FLAG_BAD_HWID) != 0,
+          "wrong hwid sets BAD_HWID");
+
+    std::array<uint8_t, 32> wrong_secret = secret;
+    wrong_secret[0] ^= 0x80;
+    check(!tajimari::license::verify_serial(serial, wrong_secret, hwid,
+                                            build_date, 0, data),
+          "wrong secret rejects serial");
+    check((data.state & tajimari::license::SERIAL_STATE_FLAG_INVALID) != 0,
+          "wrong secret reports INVALID");
+
+    std::string tampered = serial;
+    tampered[tampered.size() - 5] =
+        tampered[tampered.size() - 5] == 'A' ? 'B' : 'A';
+    check(!tajimari::license::verify_serial(tampered, secret, hwid, build_date,
+                                            0, data),
+          "tampered serial rejected");
+
+    tajimari::license::SerialSpec expired_spec = spec;
+    expired_spec.expire = {2000, 1, 1};
+    expired_spec.max_build = {2000, 1, 1};
+    expired_spec.running_time = 1;
+    const std::string restricted =
+        tajimari::license::create_serial(expired_spec, secret);
+    check(!tajimari::license::verify_serial(restricted, secret, hwid,
+                                            build_date, 10, data),
+          "restricted serial rejected");
+    check((data.state & tajimari::license::SERIAL_STATE_FLAG_DATE_EXPIRED) != 0,
+          "expired serial reports DATE_EXPIRED");
+    check((data.state &
+           tajimari::license::SERIAL_STATE_FLAG_MAX_BUILD_EXPIRED) != 0,
+          "max-build expired serial reports MAX_BUILD_EXPIRED");
+    check((data.state &
+           tajimari::license::SERIAL_STATE_FLAG_RUNNING_TIME_OVER) != 0,
+          "running-time serial reports RUNNING_TIME_OVER");
+
+    tajimari::runtime::Config config;
+    config.has_license_secret = true;
+    config.license_secret = secret;
+    config.has_license_public_key = true;
+    config.license_public_key.fill(0x5A);
+    config.build_date = build_date;
+    tajimari::runtime::VirtualFile file;
+    file.name = "greeting.txt";
+    file.data = {'h', 'e', 'l', 'l', 'o', '\n'};
+    config.virtual_files.push_back(file);
+    std::vector<uint8_t> payload = {0x7F, 'E', 'L', 'F', 1, 2, 3};
+    std::vector<uint8_t> combined = tajimari::runtime::append_config(
+        payload, config);
+    check(combined.size() > payload.size(), "runtime trailer appended");
+    tajimari::runtime::Extracted extracted =
+        tajimari::runtime::extract_config(combined);
+    check(extracted.payload == payload, "runtime trailer strips cleanly");
+    check(extracted.config.has_license_secret &&
+              extracted.config.license_secret == secret,
+          "runtime trailer preserves license secret");
+    check(extracted.config.has_license_public_key &&
+              extracted.config.license_public_key == config.license_public_key,
+          "runtime trailer preserves license public key");
+    check(extracted.config.virtual_files.size() == 1 &&
+              extracted.config.virtual_files[0].name == "greeting.txt" &&
+              extracted.config.virtual_files[0].data == file.data,
+          "runtime trailer preserving virtual file content");
+
+    {
+        // RFC 8032 Ed25519 test vector 1 (empty message) and public-key
+        // serial round-trip.
+        std::vector<uint8_t> seed_bytes;
+        check(tajimari::license::hex_decode(
+                  "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+                  seed_bytes) &&
+                  seed_bytes.size() == 32,
+              "Ed25519 RFC seed decodes");
+        tajimari::ed25519::Seed seed{};
+        std::memcpy(seed.data(), seed_bytes.data(), seed.size());
+        tajimari::ed25519::PublicKey public_key =
+            tajimari::ed25519::public_key_from_seed(seed);
+        check(tajimari::license::hex_encode(std::span<const uint8_t>(
+                  public_key.data(), public_key.size())) ==
+                  "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+              "Ed25519 public key matches RFC 8032 vector");
+        tajimari::ed25519::Signature empty_sig =
+            tajimari::ed25519::sign({}, seed, public_key);
+        check(tajimari::license::hex_encode(std::span<const uint8_t>(
+                  empty_sig.data(), empty_sig.size())) ==
+                  "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+                  "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+              "Ed25519 signature matches RFC 8032 vector");
+        check(tajimari::ed25519::verify({}, empty_sig, public_key),
+              "Ed25519 signature verifies");
+        std::vector<uint8_t> wrong_message = {1};
+        check(!tajimari::ed25519::verify(wrong_message, empty_sig, public_key),
+              "Ed25519 rejects modified message");
+
+        tajimari::license::SerialSpec ed_spec = spec;
+        ed_spec.required_hwid = hwid;
+        std::string ed_serial =
+            tajimari::license::create_serial_ed25519(ed_spec, seed);
+        check(ed_serial.rfind("TJE1.", 0) == 0,
+              "Ed25519 serial has TJE1 prefix");
+        check(tajimari::license::verify_serial_ed25519(
+                  ed_serial, public_key, hwid, build_date, 0, data),
+              "Ed25519 serial verifies");
+        check(data.user_name == "alice" && data.user_data == spec.user_data,
+              "Ed25519 serial fields preserved");
+        tajimari::ed25519::PublicKey other_public = public_key;
+        other_public[0] ^= 1;
+        check(!tajimari::license::verify_serial_ed25519(
+                  ed_serial, other_public, hwid, build_date, 0, data),
+              "Ed25519 serial rejects wrong public key");
+        std::string wrong_ed = ed_serial;
+        wrong_ed[wrong_ed.size() - 3] =
+            wrong_ed[wrong_ed.size() - 3] == 'A' ? 'B' : 'A';
+        check(!tajimari::license::verify_serial_ed25519(
+                  wrong_ed, public_key, hwid, build_date, 0, data),
+              "Ed25519 serial rejects tampering");
+    }
+
+    {
+        std::vector<uint8_t> image = {
+            0x7F, 'E', 'L', 'F', 0, 0, 0, 0,
+            'h', 'e', 'l', 'l', 'o', ' ', 'w', 'o', 'r', 'l', 'd', 0,
+            0x01, 0x02, 'a', 'b', 'c', 0,
+            'z', 'z', 'z', 'z', 0};
+        tajimari::binary::BinaryInfo image_info;
+        image_info.format = tajimari::binary::Format::ELF;
+        tajimari::binary::Section rodata;
+        rodata.name = ".rodata";
+        rodata.file_offset = 8;
+        rodata.file_size = image.size() - 8;
+        rodata.size = rodata.file_size;
+        rodata.readable = true;
+        image_info.sections.push_back(rodata);
+        std::vector<tajimari::runtime::ByteRange> string_ranges =
+            tajimari::runtime::find_string_ranges(image, image_info);
+        check(string_ranges.size() == 2, "string scanner finds long literals");
+        check(string_ranges[0].offset == 8 && string_ranges[0].size == 12,
+              "string scanner records first literal range");
+        check(string_ranges[1].offset == 26 && string_ranges[1].size == 5,
+              "string scanner records second literal range");
+        tajimari::runtime::Config string_config;
+        string_config.has_payload_key = true;
+        string_config.payload_key.fill(0x41);
+        string_config.string_ranges = string_ranges;
+        std::vector<uint8_t> protected_image = image;
+        tajimari::runtime::apply_payload_protection(protected_image,
+                                                    string_config);
+        check(protected_image != image, "string protection changes payload");
+        check(std::string(protected_image.begin() + 8,
+                          protected_image.begin() + 26) !=
+                  std::string(image.begin() + 8, image.begin() + 26),
+              "protected payload hides literal bytes");
+        tajimari::runtime::apply_payload_protection(protected_image,
+                                                    string_config);
+        check(protected_image == image, "string protection round-trips");
+    }
+
+    {
+        std::vector<uint8_t> pe(64, 0xAB);
+        tajimari::binary::BinaryInfo pe_info;
+        pe_info.format = tajimari::binary::Format::PE;
+        tajimari::binary::Section rsrc;
+        rsrc.name = ".rsrc";
+        rsrc.file_offset = 16;
+        rsrc.file_size = 32;
+        pe_info.sections.push_back(rsrc);
+        auto resource_ranges =
+            tajimari::runtime::find_resource_ranges(pe, pe_info);
+        check(resource_ranges.size() == 1 && resource_ranges[0].offset == 16 &&
+                  resource_ranges[0].size == 32,
+              "resource scanner finds PE .rsrc section");
+        tajimari::runtime::Config resource_config;
+        resource_config.has_payload_key = true;
+        resource_config.payload_key.fill(0x22);
+        resource_config.resource_ranges = resource_ranges;
+        std::vector<uint8_t> protected_pe = pe;
+        tajimari::runtime::apply_payload_protection(protected_pe, resource_config);
+        check(protected_pe[16] != 0xAB || protected_pe[17] != 0xAB,
+              "resource protection encrypts .rsrc contents");
+        tajimari::runtime::apply_payload_protection(protected_pe, resource_config);
+        check(protected_pe == pe, "resource protection round-trips");
+    }
+
+    {
+        std::vector<uint8_t> pe(0x200, 0);
+        tajimari::binary::BinaryInfo pe_info;
+        pe_info.format = tajimari::binary::Format::PE;
+        pe_info.is_64 = true;
+        pe_info.image_base = 0x140000000ULL;
+        tajimari::binary::Section crt;
+        crt.name = ".CRT$XCU";
+        crt.file_offset = 0x100;
+        crt.file_size = 0x20;
+        crt.size = crt.file_size;
+        pe_info.sections.push_back(crt);
+        set_u64(pe, 0x100, 0x140001000ULL);  // first initializer
+        set_u64(pe, 0x108, 0);               // sentinel
+        set_u64(pe, 0x110, 0x140001200ULL);  // second initializer
+        auto init_offsets =
+            tajimari::targetvm::init_function_offsets(pe, pe_info);
+        check(init_offsets.size() == 2 && init_offsets[0] == 0x1000 &&
+                  init_offsets[1] == 0x1200,
+              "PE CRT initializer pointers discovered");
+        tajimari::targetvm::neutralize_init_arrays(pe, pe_info);
+        bool zeroed = true;
+        for (size_t i = 0x100; i < 0x120; ++i) {
+            zeroed = zeroed && pe[i] == 0;
+        }
+        check(zeroed, "PE CRT initializer sections neutralized");
+    }
+}
+
+void test_platform_memory_query() {
+    uint64_t local = 7;
+    tajimari::platform::MemoryRegionInfo info;
+    check(tajimari::platform::query_memory_region(&local, &info),
+          "stack variable lies in a mapped region");
+    uint64_t address = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&local));
+    check(info.readable, "stack region is readable");
+    check(info.writable, "stack region is writable");
+    check(address >= info.base && address - info.base < info.size,
+          "queried region contains the addressed variable");
+    check(!tajimari::platform::query_memory_region(nullptr, &info),
+          "null address is not mapped");
+    check(!tajimari::platform::query_memory_region(&local, nullptr),
+          "null region output is rejected");
+}
+
 int main() {
     const TestCase cases[] = {
         {"binary parsers", test_binary_parsers},
+        {"import name metadata and wiping", test_import_name_metadata_and_wiping},
         {"compression", test_compression},
         {"crypto", test_crypto},
         {"vm", test_vm},
@@ -1776,6 +2474,8 @@ int main() {
         {"flag semantics and translator fixes", test_flag_semantics_and_translator_fixes},
         {"target VM archive", test_target_vm_archive},
         {"footer corruption offsets", test_footer_corruption_offsets},
+        {"license and runtime config", test_license_and_runtime_config},
+        {"platform memory query", test_platform_memory_query},
     };
 
     int failures = 0;

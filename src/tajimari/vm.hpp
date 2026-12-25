@@ -194,6 +194,14 @@ enum class Kind : uint8_t {
     Count,
 };
 
+// Tracks the handler view of a program. Serialized TVM blobs (version 2) no
+// longer carry a handler table: handler semantics live in the runtime's opaque
+// slot registry and are reached through an encrypted relative dispatch chain,
+// mirroring VMProtect's native handler model. For programs produced by
+// assemble_script()/parse_blob(), Program::handlers is the opaque slot view
+// and Instruction::handler_index is the slot id. The rotation/xor_key/add_key
+// fields are retained only for source compatibility and are unused on the
+// wire.
 struct HandlerDescriptor {
     uint8_t encoded_id = 0;
     Kind kind = Kind::Nop;
@@ -215,6 +223,15 @@ struct Program {
     uint32_t entry = 0;
     std::vector<HandlerDescriptor> handlers;
     std::vector<Instruction> instructions;
+    // Per-program bytecode encoding metadata. parse_blob() preserves these so
+    // serialize_program(parse_blob(blob)) reproduces the original bytes. When
+    // encoding_salt is 0 (hand-built programs), serialize_program derives a
+    // deterministic non-zero salt from the program contents.
+    uint64_t encoding_salt = 0;
+    bool backward_direction = false;
+    // Non-zero after seal_program(): decoded instruction fields and handler
+    // descriptors are obfuscated in memory and decoded per-step by execute().
+    uint64_t instruction_key = 0;
 };
 
 struct MemoryWindow {
@@ -258,6 +275,11 @@ Program parse_blob(std::span<const uint8_t> blob);
 
 // Serializes a Program back into the wire format. Useful for round-trip tooling.
 std::vector<uint8_t> serialize_program(const Program& program);
+
+// Obfuscates the decoded instruction array and handler descriptor table in
+// memory ("memory protection"). execute_from() transparently decodes each
+// instruction; a sealed program cannot be serialized again.
+void seal_program(Program& program, uint64_t key);
 
 // Executes the VM. Input registers initialize r0..rN; memory loads/stores use
 // virtual register addresses. When a MemoryWindow is supplied, accesses are

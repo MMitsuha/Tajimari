@@ -7,6 +7,8 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <string>
@@ -14,16 +16,35 @@
 #include <vector>
 
 #include "tajimari/base.hpp"
+#include "tajimari/platform.hpp"
 
 namespace tajimari::vm {
 
 namespace {
 
 constexpr uint32_t VM_MAGIC = 0x4D564A54U;  // little-endian bytes "TJVM"
-constexpr uint16_t VM_VERSION = 1;
+constexpr uint16_t VM_VERSION = 2;
 constexpr uint8_t VARIANT_COUNT = 2;
-constexpr size_t HEADER_WIRE_SIZE = 22;  // magic(4)+version(2)+regs(2)+handlers(2)+instrs(4)+entry(4)+stream(4)
-constexpr size_t HANDLER_WIRE_SIZE = 19;     // id(1) + kind(1) + rot(1) + xor(8) + add(8)
+constexpr size_t SLOT_COUNT = static_cast<size_t>(Kind::Count) * VARIANT_COUNT;
+constexpr uint32_t ENTRY_SLOT = static_cast<uint32_t>(SLOT_COUNT);
+constexpr uint32_t SLOT_MODULUS = ENTRY_SLOT + 1U;
+static_assert(SLOT_COUNT <= 255, "handler slots must fit in a byte");
+// magic(4) + version(2) + masked salt(8) + masked regs(2) + masked
+// instruction count(4) + masked entry(4) + masked flags(1).
+constexpr size_t HEADER_WIRE_SIZE = 25;
+constexpr size_t TAG_WIRE_SIZE = 8;
+constexpr uint32_t DISPATCH_FIELD = 0xFFU;
+constexpr uint8_t FLAG_BACKWARD = 0x01U;
+
+// Build-time secrets standing in for the constants VMP folds into its native
+// handler code and cryptors. None of them are stored in a serialized blob.
+constexpr uint64_t kSaltMask = 0x7E5A1C9D3B2F4E61ULL;
+constexpr uint64_t kHeaderSecret = 0xA4C2E18B76D3F509ULL;
+constexpr uint64_t kStreamSecret = 0x3F79B2D4C8A16E57ULL;
+constexpr uint64_t kChainSecret = 0xD1B54A32D192ED03ULL;
+constexpr uint64_t kTagSecret = 0x94D049BB133111EBULL;
+constexpr uint64_t kShareSecret = 0xBF58476D1CE4E5B9ULL;
+constexpr uint64_t kSlotSecret = 0x51A7C3E9D2B46F81ULL;
 
 uint64_t mask_bits(unsigned bits) {
     if (bits == 64) {
@@ -113,71 +134,452 @@ uint64_t rotate_right_masked(uint64_t value, unsigned bits, unsigned rotation) {
     return ((value >> rotation) | (value << (bits - rotation))) & mask;
 }
 
-uint64_t crypt_encode(const HandlerDescriptor& handler, uint64_t value, unsigned bits) {
-    uint64_t mask = mask_bits(bits);
-    uint64_t v = value & mask;
-    v = rotate_left_masked(v, bits, handler.rotation);
-    v = (v ^ handler.xor_key) & mask;
-    v = (v + handler.add_key) & mask;
-    return v;
+// ---------------------------------------------------------------------------
+// VMP-style handler slots, cryptor chains and rolling bytecode codec
+// ---------------------------------------------------------------------------
+
+uint64_t mix64(uint64_t value) {
+    value += 0x9e3779b97f4a7c15ULL;
+    value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
+    return value ^ (value >> 31);
 }
 
-uint64_t crypt_decode(const HandlerDescriptor& handler, uint64_t encoded, unsigned bits) {
-    uint64_t mask = mask_bits(bits);
-    uint64_t v = encoded & mask;
-    v = (v - handler.add_key) & mask;
-    v = (v ^ handler.xor_key) & mask;
-    v = rotate_right_masked(v, bits, handler.rotation);
-    return v & mask;
-}
+struct SlotInfo {
+    Kind kind = Kind::Nop;
+    uint8_t variant = 0;
+};
 
-size_t operand_bytes(Kind kind) {
-    switch (kind) {
-        case Kind::PushImm: return 8;
-        case Kind::PushReg:
-        case Kind::PopReg: return 1;
-        case Kind::Load8:
-        case Kind::Load16:
-        case Kind::Load32:
-        case Kind::Load64:
-        case Kind::Store8:
-        case Kind::Store16:
-        case Kind::Store32:
-        case Kind::Store64: return 3;
-        case Kind::Jmp:
-        case Kind::Je:
-        case Kind::Jne:
-        case Kind::Jlt:
-        case Kind::Jgt:
-        case Kind::Jle:
-        case Kind::Jge:
-        case Kind::JSlt:
-        case Kind::JSle:
-        case Kind::JSgt:
-        case Kind::JSge:
-        case Kind::Jcs:
-        case Kind::Jcc:
-        case Kind::Jhi:
-        case Kind::Jls:
-        case Kind::Jmi:
-        case Kind::Jpl:
-        case Kind::Jvs:
-        case Kind::Jvc:
-        case Kind::Call: return 4;
-        case Kind::CallNative:
-        case Kind::ExtOp: return 8;
-        case Kind::CallNativeReg: return 1;
-        default: return 0;
+using SlotRegistry = std::array<SlotInfo, SLOT_COUNT>;
+
+// Per-program opaque handler registry: the runtime's equivalent of VMP cloning
+// and reordering its native handlers for every VM instance. The slot -> kind
+// permutation is derived from the program salt and build-time secret, so every
+// blob has a different handler numbering and the blob itself never stores it.
+SlotRegistry build_slot_registry(uint64_t salt) {
+    std::array<uint16_t, SLOT_COUNT> order{};
+    for (size_t i = 0; i < SLOT_COUNT; ++i) {
+        order[i] = static_cast<uint16_t>(i);
     }
+    uint64_t state = mix64(kSlotSecret ^ salt ^ 0x51A7C3E9D2B46F81ULL);
+    for (size_t i = SLOT_COUNT; i > 1; --i) {
+        size_t j = static_cast<size_t>(splitmix64(state) % i);
+        std::swap(order[i - 1], order[j]);
+    }
+    SlotRegistry result{};
+    for (size_t slot = 0; slot < SLOT_COUNT; ++slot) {
+        uint16_t packed = order[slot];
+        result[slot].kind = static_cast<Kind>(packed / VARIANT_COUNT);
+        result[slot].variant = static_cast<uint8_t>(packed % VARIANT_COUNT);
+    }
+    return result;
 }
 
+const SlotInfo& slot_info(const SlotRegistry& registry, uint8_t slot) {
+    if (static_cast<size_t>(slot) >= SLOT_COUNT) {
+        throw Error("VM bytecode references an invalid handler slot");
+    }
+    return registry[slot];
+}
 
-
-Kind kind_from_index(size_t index) {
-    if (index >= static_cast<size_t>(Kind::Count)) {
+uint8_t slot_for(const SlotRegistry& registry, Kind kind, uint8_t variant) {
+    size_t kind_index = static_cast<size_t>(kind);
+    if (kind_index >= static_cast<size_t>(Kind::Count)) {
         throw Error("invalid VM handler kind");
     }
-    return static_cast<Kind>(index);
+    size_t packed = kind_index * VARIANT_COUNT + (variant % VARIANT_COUNT);
+    for (size_t slot = 0; slot < SLOT_COUNT; ++slot) {
+        size_t candidate =
+            static_cast<size_t>(registry[slot].kind) * VARIANT_COUNT +
+            registry[slot].variant;
+        if (candidate == packed) {
+            return static_cast<uint8_t>(slot);
+        }
+    }
+    throw Error("invalid VM handler kind");
+}
+
+std::vector<HandlerDescriptor> slot_handlers(const SlotRegistry& registry) {
+    std::vector<HandlerDescriptor> result(SLOT_COUNT);
+    for (size_t slot = 0; slot < SLOT_COUNT; ++slot) {
+        result[slot].encoded_id = static_cast<uint8_t>(slot);
+        result[slot].kind = registry[slot].kind;
+    }
+    return result;
+}
+
+// Random reversible operation chains modelled on VMP's ValueCryptor. Each
+// operand field gets its own chain derived from the program salt, handler slot
+// and field position; the chain is never serialized.
+enum class CryptOpType : uint8_t {
+    Add,
+    Sub,
+    Xor,
+    Inc,
+    Dec,
+    Bswap,
+    Rol,
+    Ror,
+    Not,
+    Neg,
+    Count,
+};
+
+struct CryptOp {
+    CryptOpType type = CryptOpType::Xor;
+    uint64_t value = 0;
+};
+
+constexpr size_t MAX_CHAIN_OPS = 12;
+
+struct CryptChain {
+    unsigned width = 8;
+    uint8_t count = 0;
+    std::array<CryptOp, MAX_CHAIN_OPS> ops{};
+};
+
+uint64_t byte_swap_width(uint64_t value, unsigned width) {
+    unsigned bytes = width / 8;
+    uint64_t result = 0;
+    for (unsigned i = 0; i < bytes; ++i) {
+        result = (result << 8) | ((value >> (i * 8)) & 0xFFULL);
+    }
+    return result;
+}
+
+CryptChain make_chain(uint64_t salt, unsigned width, uint8_t slot,
+                      uint32_t field_index) {
+    CryptChain chain;
+    chain.width = width;
+    uint64_t state = mix64(kChainSecret ^ salt ^
+        (static_cast<uint64_t>(slot) + 1) * 0x9E3779B97F4A7C15ULL ^
+        (static_cast<uint64_t>(field_index) + 1) * 0xC2B2AE3D27D4EB4FULL ^
+        static_cast<uint64_t>(width) * 0x165667B19E3779F9ULL);
+    auto next = [&]() -> uint64_t { return splitmix64(state); };
+
+    unsigned length = 3U + static_cast<unsigned>(next() % 6U);
+    if (length > MAX_CHAIN_OPS) {
+        length = MAX_CHAIN_OPS;
+    }
+    uint64_t mask = mask_bits(width);
+    bool have_last = false;
+    CryptOpType last = CryptOpType::Xor;
+    for (size_t guard = 0; chain.count < length && guard < 256; ++guard) {
+        CryptOpType type =
+            static_cast<CryptOpType>(next() % static_cast<uint64_t>(CryptOpType::Count));
+        if (type == CryptOpType::Bswap && width < 32) {
+            continue;
+        }
+        if (have_last) {
+            auto arithmetic = [](CryptOpType op) {
+                return op == CryptOpType::Add || op == CryptOpType::Sub ||
+                       op == CryptOpType::Inc || op == CryptOpType::Dec;
+            };
+            auto rotation = [](CryptOpType op) {
+                return op == CryptOpType::Rol || op == CryptOpType::Ror;
+            };
+            if (type == last) {
+                continue;
+            }
+            if (arithmetic(type) && arithmetic(last)) {
+                continue;
+            }
+            if (rotation(type) && rotation(last)) {
+                continue;
+            }
+        }
+        uint64_t operand = 0;
+        switch (type) {
+            case CryptOpType::Add:
+            case CryptOpType::Sub:
+            case CryptOpType::Xor:
+                operand = static_cast<uint32_t>(next()) & mask;
+                break;
+            case CryptOpType::Inc:
+            case CryptOpType::Dec:
+                operand = 1 & mask;
+                break;
+            case CryptOpType::Rol:
+            case CryptOpType::Ror:
+                operand = 1U + next() % (width - 1U);
+                break;
+            case CryptOpType::Bswap:
+            case CryptOpType::Not:
+            case CryptOpType::Neg:
+            case CryptOpType::Count:
+                break;
+        }
+        chain.ops[chain.count].type = type;
+        chain.ops[chain.count].value = operand;
+        ++chain.count;
+        last = type;
+        have_last = true;
+    }
+    if (chain.count == 0) {
+        chain.ops[0].type = CryptOpType::Xor;
+        chain.ops[0].value = static_cast<uint32_t>(next()) & mask;
+        chain.count = 1;
+    }
+    return chain;
+}
+
+uint64_t apply_crypt_op(uint64_t value, const CryptOp& op, unsigned width,
+                        bool decrypt) {
+    uint64_t mask = mask_bits(width);
+    value &= mask;
+    CryptOpType type = op.type;
+    if (decrypt) {
+        switch (type) {
+            case CryptOpType::Add: type = CryptOpType::Sub; break;
+            case CryptOpType::Sub: type = CryptOpType::Add; break;
+            case CryptOpType::Inc: type = CryptOpType::Dec; break;
+            case CryptOpType::Dec: type = CryptOpType::Inc; break;
+            case CryptOpType::Rol: type = CryptOpType::Ror; break;
+            case CryptOpType::Ror: type = CryptOpType::Rol; break;
+            default: break;
+        }
+    }
+    switch (type) {
+        case CryptOpType::Add:
+            value = (value + op.value) & mask;
+            break;
+        case CryptOpType::Sub:
+            value = (value - op.value) & mask;
+            break;
+        case CryptOpType::Xor:
+            value = (value ^ op.value) & mask;
+            break;
+        case CryptOpType::Inc:
+            value = (value + 1) & mask;
+            break;
+        case CryptOpType::Dec:
+            value = (value - 1) & mask;
+            break;
+        case CryptOpType::Bswap:
+            value = byte_swap_width(value, width);
+            break;
+        case CryptOpType::Rol:
+            value = rotate_left_masked(value, width, static_cast<unsigned>(op.value));
+            break;
+        case CryptOpType::Ror:
+            value = rotate_right_masked(value, width, static_cast<unsigned>(op.value));
+            break;
+        case CryptOpType::Not:
+            value = (~value) & mask;
+            break;
+        case CryptOpType::Neg:
+            value = (0ULL - value) & mask;
+            break;
+        case CryptOpType::Count:
+            break;
+    }
+    return value & mask;
+}
+
+uint64_t chain_encrypt(const CryptChain& chain, uint64_t value) {
+    uint64_t result = value;
+    for (uint8_t i = 0; i < chain.count; ++i) {
+        result = apply_crypt_op(result, chain.ops[i], chain.width, false);
+    }
+    return result;
+}
+
+uint64_t chain_decrypt(const CryptChain& chain, uint64_t value) {
+    uint64_t result = value;
+    for (uint8_t i = chain.count; i > 0; --i) {
+        result = apply_crypt_op(result, chain.ops[i - 1], chain.width, true);
+    }
+    return result;
+}
+
+uint64_t field_domain(uint8_t slot, uint32_t instruction, uint32_t field_index) {
+    uint64_t domain =
+        (static_cast<uint64_t>(slot) + 1) * 0x9E3779B97F4A7C15ULL;
+    domain ^= (static_cast<uint64_t>(instruction) + 1) * 0xC2B2AE3D27D4EB4FULL;
+    domain ^= (static_cast<uint64_t>(field_index) + 1) * 0x165667B19E3779F9ULL;
+    return domain;
+}
+
+// Writes encrypted fields in logical order. For backward streams every field
+// is emitted big-endian and the complete buffer is reversed, mirroring VMP's
+// backward_direction_ + bswap dump encoding.
+class FieldEncoder {
+public:
+    FieldEncoder(uint64_t salt, bool backward)
+        : salt_(salt),
+          backward_(backward),
+          state_(mix64(salt ^ kStreamSecret)) {}
+
+    void put(uint8_t slot, uint32_t instruction, uint32_t field_index,
+             unsigned width, uint64_t value) {
+        if (width != 8 && width != 32 && width != 64) {
+            throw Error("invalid VM operand field width");
+        }
+        uint64_t mask = mask_bits(width);
+        uint64_t domain = field_domain(slot, instruction, field_index);
+        CryptChain chain = make_chain(salt_, width, slot, field_index);
+        uint64_t scrambled = chain_encrypt(chain, value & mask);
+        uint64_t key = mix64(state_ ^ domain ^ kStreamSecret) & mask;
+        uint64_t cipher = (scrambled ^ key) & mask;
+        state_ = mix64(state_ ^ cipher ^ domain ^
+                       (static_cast<uint64_t>(width) << 56));
+        append_field(cipher, width);
+    }
+
+    std::vector<uint8_t> finish() && {
+        if (backward_) {
+            std::reverse(bytes_.begin(), bytes_.end());
+        }
+        return std::move(bytes_);
+    }
+
+private:
+    void append_field(uint64_t value, unsigned width) {
+        unsigned bytes = width / 8;
+        if (backward_) {
+            for (unsigned i = bytes; i > 0; --i) {
+                bytes_.push_back(
+                    static_cast<uint8_t>((value >> ((i - 1U) * 8U)) & 0xFFULL));
+            }
+        } else {
+            for (unsigned i = 0; i < bytes; ++i) {
+                bytes_.push_back(
+                    static_cast<uint8_t>((value >> (i * 8U)) & 0xFFULL));
+            }
+        }
+    }
+
+    uint64_t salt_;
+    bool backward_;
+    uint64_t state_;
+    std::vector<uint8_t> bytes_;
+};
+
+class FieldDecoder {
+public:
+    FieldDecoder(uint64_t salt, bool backward, std::span<const uint8_t> stream)
+        : salt_(salt),
+          backward_(backward),
+          stream_(stream),
+          cursor_(backward ? stream.size() : 0),
+          state_(mix64(salt ^ kStreamSecret)) {}
+
+    uint64_t get(uint8_t slot, uint32_t instruction, uint32_t field_index,
+                 unsigned width) {
+        if (width != 8 && width != 32 && width != 64) {
+            throw Error("invalid VM operand field width");
+        }
+        uint64_t cipher = read_field(width);
+        uint64_t mask = mask_bits(width);
+        uint64_t domain = field_domain(slot, instruction, field_index);
+        uint64_t key = mix64(state_ ^ domain ^ kStreamSecret) & mask;
+        uint64_t scrambled = (cipher ^ key) & mask;
+        CryptChain chain = make_chain(salt_, width, slot, field_index);
+        uint64_t value = chain_decrypt(chain, scrambled) & mask;
+        state_ = mix64(state_ ^ cipher ^ domain ^
+                       (static_cast<uint64_t>(width) << 56));
+        return value;
+    }
+
+    bool done() const {
+        return backward_ ? cursor_ == 0 : cursor_ == stream_.size();
+    }
+
+private:
+    uint64_t read_field(unsigned width) {
+        size_t bytes = width / 8;
+        if (backward_) {
+            if (cursor_ < bytes) {
+                throw Error("truncated VM bytecode stream");
+            }
+            cursor_ -= bytes;
+        } else if (cursor_ + bytes > stream_.size()) {
+            throw Error("truncated VM bytecode stream");
+        }
+        uint64_t value = 0;
+        for (size_t i = 0; i < bytes; ++i) {
+            value |= static_cast<uint64_t>(stream_[cursor_ + i]) << (i * 8U);
+        }
+        if (!backward_) {
+            cursor_ += bytes;
+        }
+        return value;
+    }
+
+    uint64_t salt_;
+    bool backward_;
+    std::span<const uint8_t> stream_;
+    size_t cursor_;
+    uint64_t state_;
+};
+
+struct HeaderMask {
+    uint16_t regs = 0;
+    uint32_t instructions = 0;
+    uint32_t entry = 0;
+    uint8_t flags = 0;
+};
+
+HeaderMask header_masks(uint64_t salt) {
+    HeaderMask mask;
+    mask.regs = static_cast<uint16_t>(
+        mix64(kHeaderSecret ^ salt ^ 0x1111111111111111ULL));
+    mask.instructions = static_cast<uint32_t>(
+        mix64(kHeaderSecret ^ salt ^ 0x2222222222222222ULL));
+    mask.entry = static_cast<uint32_t>(
+        mix64(kHeaderSecret ^ salt ^ 0x3333333333333333ULL));
+    mask.flags = static_cast<uint8_t>(
+        mix64(kHeaderSecret ^ salt ^ 0x4444444444444444ULL));
+    return mask;
+}
+
+uint64_t wire_tag(std::span<const uint8_t> prefix, uint64_t salt) {
+    return mix64(fnv1a64(prefix) ^ salt ^ kTagSecret);
+}
+
+uint64_t derive_salt(const Program& program) {
+    uint64_t state = 0x6A09E667F3BCC909ULL ^
+                     static_cast<uint64_t>(program.register_count) ^
+                     (static_cast<uint64_t>(program.entry) << 32) ^
+                     (program.backward_direction ? 0x10000ULL : 0ULL);
+    for (const Instruction& instruction : program.instructions) {
+        state = mix64(state ^ static_cast<uint64_t>(instruction.kind) ^
+                      instruction.immediate * 0x9E3779B97F4A7C15ULL ^
+                      static_cast<uint64_t>(instruction.registers[0]) ^
+                      (static_cast<uint64_t>(instruction.registers[1]) << 8) ^
+                      (static_cast<uint64_t>(instruction.registers[2]) << 16) ^
+                      (static_cast<uint64_t>(instruction.target) << 24) ^
+                      (static_cast<uint64_t>(instruction.handler_index) << 48));
+    }
+    return state == 0 ? 0x123456789ABCDEF1ULL : state;
+}
+
+uint32_t encode_delta(uint64_t salt, uint32_t current_slot,
+                      uint32_t target_slot, uint32_t instruction) {
+    uint64_t current_mod = static_cast<uint64_t>(current_slot) % SLOT_MODULUS;
+    uint64_t base = (static_cast<uint64_t>(target_slot) + SLOT_MODULUS -
+                     current_mod) %
+                    SLOT_MODULUS;
+    uint64_t noise = mix64(kShareSecret ^ salt ^
+        (static_cast<uint64_t>(instruction) + 1) * 0x9E3779B97F4A7C15ULL ^
+        (static_cast<uint64_t>(current_slot) + 1) * 0xC2B2AE3D27D4EB4FULL ^
+        (static_cast<uint64_t>(target_slot) + 1) * 0x165667B19E3779F9ULL);
+    uint64_t multiple = noise % 10000000ULL;
+    return static_cast<uint32_t>(base + multiple * SLOT_MODULUS);
+}
+
+uint32_t apply_delta(uint32_t current_slot, uint32_t delta) {
+    return static_cast<uint32_t>(
+        (static_cast<uint64_t>(current_slot) + delta) % SLOT_MODULUS);
+}
+
+uint32_t share_for_field(uint64_t salt, uint8_t slot, uint32_t instruction,
+                         uint32_t field_index) {
+    uint64_t r = mix64(kShareSecret ^ salt ^
+        (static_cast<uint64_t>(slot) + 1) * 0x9E3779B97F4A7C15ULL ^
+        (static_cast<uint64_t>(instruction) + 1) * 0xC2B2AE3D27D4EB4FULL ^
+        (static_cast<uint64_t>(field_index) + 1) * 0x165667B19E3779F9ULL);
+    return static_cast<uint32_t>(r ^ (r >> 32));
 }
 
 // ---------------------------------------------------------------------------
@@ -929,12 +1331,185 @@ std::string kind_name(Kind kind) {
     }
 }
 
+namespace {
+
+uint8_t resolve_slot(const Program& program, const Instruction& instruction,
+                     const SlotRegistry& registry) {
+    if (instruction.handler_index >= program.handlers.size()) {
+        throw Error("VM instruction references an invalid handler");
+    }
+    const HandlerDescriptor& handler =
+        program.handlers[instruction.handler_index];
+    if (handler.kind != instruction.kind) {
+        throw Error("VM instruction kind does not match its handler");
+    }
+    if (static_cast<size_t>(instruction.kind) >=
+        static_cast<size_t>(Kind::Count)) {
+        throw Error("invalid VM handler kind");
+    }
+    // Programs produced by assemble_script()/parse_blob() use the runtime
+    // slot registry directly: handler_index is the opaque slot id.
+    if (program.handlers.size() == SLOT_COUNT &&
+        instruction.handler_index < SLOT_COUNT &&
+        handler.encoded_id == static_cast<uint8_t>(instruction.handler_index) &&
+        registry[instruction.handler_index].kind == instruction.kind) {
+        return static_cast<uint8_t>(instruction.handler_index);
+    }
+    // Hand-built Program descriptors pick the variant from encoded_id.
+    return slot_for(registry, instruction.kind,
+                    static_cast<uint8_t>(handler.encoded_id % VARIANT_COUNT));
+}
+
+bool is_branch_kind(Kind kind) {
+    switch (kind) {
+        case Kind::Jmp:
+        case Kind::Je:
+        case Kind::Jne:
+        case Kind::Jlt:
+        case Kind::Jgt:
+        case Kind::Jle:
+        case Kind::Jge:
+        case Kind::JSlt:
+        case Kind::JSle:
+        case Kind::JSgt:
+        case Kind::JSge:
+        case Kind::Jcs:
+        case Kind::Jcc:
+        case Kind::Jhi:
+        case Kind::Jls:
+        case Kind::Jmi:
+        case Kind::Jpl:
+        case Kind::Jvs:
+        case Kind::Jvc:
+        case Kind::Call:
+            return true;
+        default:
+            return false;
+    }
+}
+
+void encode_operands(FieldEncoder& encoder, uint64_t salt, uint32_t index,
+                     uint8_t slot, const Program& program,
+                     const Instruction& instruction) {
+    uint32_t field = 0;
+    auto put = [&](unsigned width, uint64_t value) {
+        encoder.put(slot, index, field++, width, value);
+    };
+    auto put_imm64 = [&](uint64_t value) {
+        uint32_t lo = static_cast<uint32_t>(value & 0xFFFFFFFFULL);
+        uint32_t hi = static_cast<uint32_t>(value >> 32);
+        uint32_t r_lo = share_for_field(salt, slot, index, field);
+        put(32, r_lo);
+        put(32, static_cast<uint32_t>(lo - r_lo));
+        uint32_t r_hi = share_for_field(salt, slot, index, field);
+        put(32, r_hi);
+        put(32, static_cast<uint32_t>(hi - r_hi));
+    };
+    switch (instruction.kind) {
+        case Kind::PushImm:
+        case Kind::CallNative:
+        case Kind::ExtOp:
+            put_imm64(instruction.immediate);
+            break;
+        case Kind::PushReg:
+        case Kind::PopReg:
+        case Kind::CallNativeReg:
+            if (instruction.registers[0] >= program.register_count) {
+                throw Error("VM register operand is out of range");
+            }
+            put(8, instruction.registers[0]);
+            break;
+        case Kind::Load8:
+        case Kind::Load16:
+        case Kind::Load32:
+        case Kind::Load64:
+        case Kind::Store8:
+        case Kind::Store16:
+        case Kind::Store32:
+        case Kind::Store64:
+            for (uint8_t reg : instruction.registers) {
+                if (reg >= program.register_count) {
+                    throw Error("VM register operand is out of range");
+                }
+                put(8, reg);
+            }
+            break;
+        default:
+            if (is_branch_kind(instruction.kind)) {
+                if (instruction.target >= program.instructions.size()) {
+                    throw Error("VM branch target is out of range");
+                }
+                put(32, instruction.target);
+            }
+            break;
+    }
+}
+
+void decode_operands(FieldDecoder& decoder, uint32_t index, uint8_t slot,
+                     Program& program, Instruction& instruction,
+                     uint32_t instruction_count) {
+    uint32_t field = 0;
+    auto get = [&](unsigned width) -> uint64_t {
+        return decoder.get(slot, index, field++, width);
+    };
+    auto get_imm64 = [&]() -> uint64_t {
+        uint32_t a = static_cast<uint32_t>(get(32));
+        uint32_t b = static_cast<uint32_t>(get(32));
+        uint32_t lo = static_cast<uint32_t>(a + b);
+        uint32_t c = static_cast<uint32_t>(get(32));
+        uint32_t d = static_cast<uint32_t>(get(32));
+        uint32_t hi = static_cast<uint32_t>(c + d);
+        return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+    };
+    switch (instruction.kind) {
+        case Kind::PushImm:
+        case Kind::CallNative:
+        case Kind::ExtOp:
+            instruction.immediate = get_imm64();
+            break;
+        case Kind::PushReg:
+        case Kind::PopReg:
+        case Kind::CallNativeReg:
+            instruction.registers[0] = static_cast<uint8_t>(get(8));
+            if (instruction.registers[0] >= program.register_count) {
+                throw Error("VM register operand is out of range");
+            }
+            break;
+        case Kind::Load8:
+        case Kind::Load16:
+        case Kind::Load32:
+        case Kind::Load64:
+        case Kind::Store8:
+        case Kind::Store16:
+        case Kind::Store32:
+        case Kind::Store64:
+            for (int r = 0; r < 3; ++r) {
+                instruction.registers[r] = static_cast<uint8_t>(get(8));
+                if (instruction.registers[r] >= program.register_count) {
+                    throw Error("VM register operand is out of range");
+                }
+            }
+            break;
+        default:
+            if (is_branch_kind(instruction.kind)) {
+                uint32_t target = static_cast<uint32_t>(get(32));
+                if (target >= instruction_count) {
+                    throw Error("VM branch target is out of range");
+                }
+                instruction.target = target;
+            }
+            break;
+    }
+}
+
+}  // namespace
+
 std::vector<uint8_t> serialize_program(const Program& program) {
+    if (program.instruction_key != 0) {
+        throw Error("cannot serialize a memory-sealed VM program");
+    }
     if (program.register_count == 0 || program.register_count > 256) {
         throw Error("VM program register count must be in 1..256");
-    }
-    if (program.handlers.size() > 256) {
-        throw Error("VM program has more than 256 handlers");
     }
     if (program.instructions.size() > std::numeric_limits<uint32_t>::max()) {
         throw Error("VM program has too many instructions");
@@ -946,144 +1521,61 @@ std::vector<uint8_t> serialize_program(const Program& program) {
     } else if (program.entry >= program.instructions.size()) {
         throw Error("VM program entry index is out of range");
     }
-
-    std::array<int, 256> seen{};
-    seen.fill(-1);
-    for (size_t i = 0; i < program.handlers.size(); ++i) {
-        const HandlerDescriptor& handler = program.handlers[i];
+    for (const HandlerDescriptor& handler : program.handlers) {
         if (static_cast<size_t>(handler.kind) >= static_cast<size_t>(Kind::Count)) {
             throw Error("VM handler has an invalid kind");
         }
-        if (seen[handler.encoded_id] != -1) {
-            throw Error("VM handlers have duplicate encoded ids");
-        }
-        seen[handler.encoded_id] = static_cast<int>(i);
     }
+
+    uint64_t salt = program.encoding_salt != 0
+                        ? program.encoding_salt
+                        : derive_salt(program);
+    if (salt == 0) {
+        salt = 1;
+    }
+    uint8_t flags = program.backward_direction ? FLAG_BACKWARD : 0;
+    HeaderMask mask = header_masks(salt);
+    SlotRegistry registry = build_slot_registry(salt);
 
     std::vector<uint8_t> stream;
-    std::vector<uint32_t> offsets;
-    offsets.reserve(program.instructions.size());
-
-    for (const Instruction& instruction : program.instructions) {
-        if (instruction.handler_index >= program.handlers.size()) {
-            throw Error("VM instruction references an invalid handler");
+    if (!program.instructions.empty()) {
+        std::vector<uint8_t> slots(program.instructions.size());
+        for (size_t i = 0; i < program.instructions.size(); ++i) {
+            slots[i] = resolve_slot(program, program.instructions[i], registry);
         }
-        const HandlerDescriptor& handler = program.handlers[instruction.handler_index];
-        if (handler.kind != instruction.kind) {
-            throw Error("VM instruction kind does not match its handler");
+        FieldEncoder encoder(salt, program.backward_direction);
+        uint32_t current_slot = ENTRY_SLOT;
+        for (size_t i = 0; i < program.instructions.size(); ++i) {
+            uint32_t index = static_cast<uint32_t>(i);
+            uint8_t slot = slots[i];
+            uint32_t delta = encode_delta(salt, current_slot, slot, index);
+            encoder.put(static_cast<uint8_t>(current_slot), index,
+                        DISPATCH_FIELD, 32, delta);
+            encode_operands(encoder, salt, index, slot, program,
+                            program.instructions[i]);
+            current_slot = slot;
         }
-        if (stream.size() + 1 + operand_bytes(instruction.kind) >
-            std::numeric_limits<uint32_t>::max()) {
-            throw Error("VM bytecode stream is too large");
-        }
-        offsets.push_back(static_cast<uint32_t>(stream.size()));
-        stream.push_back(handler.encoded_id);
-
-        switch (instruction.kind) {
-            case Kind::PushImm: {
-                uint64_t encoded = crypt_encode(handler, instruction.immediate, 64);
-                append_u64(stream, encoded);
-                break;
-            }
-            case Kind::PushReg:
-            case Kind::PopReg: {
-                if (instruction.registers[0] >= program.register_count) {
-                    throw Error("VM register operand is out of range");
-                }
-                stream.push_back(static_cast<uint8_t>(
-                    crypt_encode(handler, instruction.registers[0], 8)));
-                break;
-            }
-            case Kind::Load8:
-            case Kind::Load16:
-            case Kind::Load32:
-            case Kind::Load64:
-            case Kind::Store8:
-            case Kind::Store16:
-            case Kind::Store32:
-            case Kind::Store64: {
-                for (uint8_t reg : instruction.registers) {
-                    if (reg >= program.register_count) {
-                        throw Error("VM register operand is out of range");
-                    }
-                    stream.push_back(static_cast<uint8_t>(
-                        crypt_encode(handler, reg, 8)));
-                }
-                break;
-            }
-            case Kind::Jmp:
-            case Kind::Je:
-            case Kind::Jne:
-            case Kind::Jlt:
-            case Kind::Jgt:
-            case Kind::Jle:
-            case Kind::Jge:
-            case Kind::JSlt:
-            case Kind::JSle:
-            case Kind::JSgt:
-            case Kind::JSge:
-            case Kind::Jcs:
-            case Kind::Jcc:
-            case Kind::Jhi:
-            case Kind::Jls:
-            case Kind::Jmi:
-            case Kind::Jpl:
-            case Kind::Jvs:
-            case Kind::Jvc:
-            case Kind::Call: {
-                if (instruction.target >= program.instructions.size()) {
-                    throw Error("VM branch target is out of range");
-                }
-                append_u32(stream,
-                           static_cast<uint32_t>(
-                               crypt_encode(handler, instruction.target, 32)));
-                break;
-            }
-            case Kind::CallNative:
-            case Kind::ExtOp: {
-                uint64_t encoded = crypt_encode(handler, instruction.immediate, 64);
-                append_u64(stream, encoded);
-                break;
-            }
-            case Kind::CallNativeReg: {
-                if (instruction.registers[0] >= program.register_count) {
-                    throw Error("VM register operand is out of range");
-                }
-                stream.push_back(static_cast<uint8_t>(
-                    crypt_encode(handler, instruction.registers[0], 8)));
-                break;
-            }
-            default:
-                break;
-        }
-    }
-
-    if (stream.size() > std::numeric_limits<uint32_t>::max()) {
-        throw Error("VM bytecode stream is too large");
+        uint32_t terminal_index =
+            static_cast<uint32_t>(program.instructions.size());
+        uint32_t terminal_delta =
+            encode_delta(salt, current_slot, ENTRY_SLOT, terminal_index);
+        encoder.put(static_cast<uint8_t>(current_slot), terminal_index,
+                    DISPATCH_FIELD, 32, terminal_delta);
+        stream = std::move(encoder).finish();
     }
 
     std::vector<uint8_t> blob;
-    blob.reserve(HEADER_WIRE_SIZE + program.handlers.size() * HANDLER_WIRE_SIZE +
-                 offsets.size() * 4 + stream.size());
+    blob.reserve(HEADER_WIRE_SIZE + stream.size() + TAG_WIRE_SIZE);
     append_u32(blob, VM_MAGIC);
     append_u16(blob, VM_VERSION);
-    append_u16(blob, program.register_count);
-    append_u16(blob, static_cast<uint16_t>(program.handlers.size()));
-    append_u32(blob, static_cast<uint32_t>(program.instructions.size()));
-    append_u32(blob, program.entry);
-    append_u32(blob, static_cast<uint32_t>(stream.size()));
-
-    for (const HandlerDescriptor& handler : program.handlers) {
-        append_u8(blob, handler.encoded_id);
-        append_u8(blob, static_cast<uint8_t>(handler.kind));
-        append_u8(blob, handler.rotation);
-        append_u64(blob, handler.xor_key);
-        append_u64(blob, handler.add_key);
-    }
-    for (uint32_t offset : offsets) {
-        append_u32(blob, offset);
-    }
+    append_u64(blob, salt ^ kSaltMask);
+    append_u16(blob, static_cast<uint16_t>(program.register_count ^ mask.regs));
+    append_u32(blob, static_cast<uint32_t>(program.instructions.size()) ^
+                         mask.instructions);
+    append_u32(blob, program.entry ^ mask.entry);
+    append_u8(blob, static_cast<uint8_t>(flags ^ mask.flags));
     append_bytes(blob, stream);
+    append_u64(blob, wire_tag(blob, salt));
     return blob;
 }
 
@@ -1121,23 +1613,12 @@ AssembledVm assemble_script_labeled(const std::string& script, uint64_t seed) {
     uint64_t entropy = seed != 0 ? seed : random_u64();
     std::mt19937_64 rng(entropy);
 
-    std::array<uint8_t, 256> encoded_ids{};
-    std::iota(encoded_ids.begin(), encoded_ids.end(), static_cast<uint8_t>(0));
-    std::shuffle(encoded_ids.begin(), encoded_ids.end(), rng);
-
-    const size_t handler_count = static_cast<size_t>(Kind::Count) * VARIANT_COUNT;
-    program.handlers.reserve(handler_count);
-    for (size_t kind_index = 0; kind_index < static_cast<size_t>(Kind::Count); ++kind_index) {
-        for (uint8_t variant = 0; variant < VARIANT_COUNT; ++variant) {
-            HandlerDescriptor handler;
-            handler.encoded_id = encoded_ids[kind_index * VARIANT_COUNT + variant];
-            handler.kind = kind_from_index(kind_index);
-            handler.rotation = static_cast<uint8_t>(rng() % 64);
-            handler.xor_key = rng();
-            handler.add_key = rng();
-            program.handlers.push_back(handler);
-        }
-    }
+    // Per-program encoding material: random rolling-key salt and stream
+    // direction, analogous to VMP's per-instance VM initialization.
+    program.encoding_salt = rng() | 1ULL;
+    program.backward_direction = (rng() & 1ULL) != 0;
+    SlotRegistry registry = build_slot_registry(program.encoding_salt);
+    program.handlers = slot_handlers(registry);
 
     program.instructions.reserve(parsed.instructions.size());
     for (const RawInstruction& raw : parsed.instructions) {
@@ -1147,8 +1628,8 @@ AssembledVm assemble_script_labeled(const std::string& script, uint64_t seed) {
         instruction.registers = raw.registers;
         instruction.target = raw.target;
         uint8_t variant = static_cast<uint8_t>(rng() % VARIANT_COUNT);
-        instruction.handler_index =
-            static_cast<uint16_t>(static_cast<size_t>(raw.kind) * VARIANT_COUNT + variant);
+        // Opaque runtime slot id: the blob never names the handler kind.
+        instruction.handler_index = slot_for(registry, raw.kind, variant);
         program.instructions.push_back(instruction);
     }
 
@@ -1164,7 +1645,8 @@ std::vector<uint8_t> assemble_script(const std::string& script, uint64_t seed) {
 }
 
 Program parse_blob(std::span<const uint8_t> blob) {
-    require_range(blob, 0, HEADER_WIRE_SIZE, "VM program header");
+    require_range(blob, 0, HEADER_WIRE_SIZE + TAG_WIRE_SIZE,
+                  "VM program header");
     if (read_u32(blob, 0, "VM magic") != VM_MAGIC) {
         throw Error("invalid VM program magic");
     }
@@ -1173,17 +1655,32 @@ Program parse_blob(std::span<const uint8_t> blob) {
         throw Error("unsupported VM program version");
     }
 
-    uint16_t register_count = read_u16(blob, 6, "VM register count");
-    uint16_t handler_count = read_u16(blob, 8, "VM handler count");
-    uint32_t instruction_count = read_u32(blob, 10, "VM instruction count");
-    uint32_t entry = read_u32(blob, 14, "VM entry");
-    uint32_t stream_size = read_u32(blob, 18, "VM stream size");
+    const size_t payload_size = blob.size() - TAG_WIRE_SIZE;
+    uint64_t salt = read_u64(blob, 6, "VM program salt") ^ kSaltMask;
+    if (salt == 0) {
+        throw Error("VM program has an invalid salt");
+    }
+    if (wire_tag(blob.first(payload_size), salt) !=
+        read_u64(blob, payload_size, "VM program tag")) {
+        throw Error("VM bytecode integrity check failed");
+    }
+
+    HeaderMask mask = header_masks(salt);
+    uint16_t register_count =
+        static_cast<uint16_t>(read_u16(blob, 14, "VM register count") ^ mask.regs);
+    uint32_t instruction_count =
+        read_u32(blob, 16, "VM instruction count") ^ mask.instructions;
+    uint32_t entry = read_u32(blob, 20, "VM entry") ^ mask.entry;
+    uint8_t flags =
+        static_cast<uint8_t>(read_u8(blob, 24, "VM flags") ^ mask.flags);
+
+    if ((flags & ~FLAG_BACKWARD) != 0) {
+        throw Error("VM program has unsupported flags");
+    }
+    bool backward = (flags & FLAG_BACKWARD) != 0;
 
     if (register_count == 0 || register_count > 256) {
         throw Error("VM program register count must be in 1..256");
-    }
-    if (handler_count > 256) {
-        throw Error("VM program has more than 256 handlers");
     }
     if (instruction_count > 2'000'000) {
         throw Error("VM program has an unreasonable instruction count");
@@ -1191,186 +1688,817 @@ Program parse_blob(std::span<const uint8_t> blob) {
     if (instruction_count == 0 && entry != 0) {
         throw Error("empty VM program must have entry 0");
     }
-    if (instruction_count == 0 && stream_size != 0) {
-        throw Error("empty VM program has unconsumed bytecode stream");
-    }
     if (instruction_count != 0 && entry >= instruction_count) {
         throw Error("VM entry index is out of range");
     }
 
-    size_t cursor = HEADER_WIRE_SIZE;
+    std::span<const uint8_t> stream =
+        blob.subspan(HEADER_WIRE_SIZE, payload_size - HEADER_WIRE_SIZE);
+
     Program program;
     program.register_count = register_count;
     program.entry = entry;
+    program.encoding_salt = salt;
+    program.backward_direction = backward;
+    SlotRegistry registry = build_slot_registry(salt);
+    program.handlers = slot_handlers(registry);
 
-    require_range(blob, cursor,
-                  static_cast<size_t>(handler_count) * HANDLER_WIRE_SIZE,
-                  "VM handler table");
-    program.handlers.reserve(handler_count);
-    for (uint16_t i = 0; i < handler_count; ++i) {
-        HandlerDescriptor handler;
-        handler.encoded_id = read_u8(blob, cursor, "VM handler encoded id");
-        uint8_t kind_index = read_u8(blob, cursor + 1, "VM handler kind");
-        handler.rotation = read_u8(blob, cursor + 2, "VM handler rotation");
-        handler.xor_key = read_u64(blob, cursor + 3, "VM handler xor key");
-        handler.add_key = read_u64(blob, cursor + 11, "VM handler add key");
-        handler.kind = kind_from_index(kind_index);
-        program.handlers.push_back(handler);
-        cursor += HANDLER_WIRE_SIZE;
-    }
-
-    std::array<int, 256> dispatch{};
-    dispatch.fill(-1);
-    for (size_t i = 0; i < program.handlers.size(); ++i) {
-        uint8_t id = program.handlers[i].encoded_id;
-        if (dispatch[id] != -1) {
-            throw Error("VM handler table contains duplicate encoded ids");
+    if (instruction_count == 0) {
+        if (!stream.empty()) {
+            throw Error("empty VM program has unexpected bytecode data");
         }
-        dispatch[id] = static_cast<int>(i);
+        return program;
     }
 
-    require_range(blob, cursor, static_cast<size_t>(instruction_count) * 4,
-                  "VM instruction offsets");
-    std::vector<uint32_t> offsets(instruction_count);
-    for (uint32_t i = 0; i < instruction_count; ++i) {
-        offsets[i] = read_u32(blob, cursor, "VM instruction offset");
-        cursor += 4;
-        if (offsets[i] > stream_size) {
-            throw Error("VM instruction offset exceeds stream size");
-        }
-    }
-    if (instruction_count != 0 && offsets[0] != 0) {
-        throw Error("VM first instruction offset must be zero");
-    }
-
-    require_range(blob, cursor, stream_size, "VM bytecode stream");
-    std::span<const uint8_t> stream = blob.subspan(cursor, stream_size);
-    cursor += stream_size;
-    if (cursor != blob.size()) {
-        throw Error("VM program blob has trailing bytes");
-    }
-
+    FieldDecoder decoder(salt, backward, stream);
     program.instructions.reserve(instruction_count);
+    uint32_t current_slot = ENTRY_SLOT;
     for (uint32_t i = 0; i < instruction_count; ++i) {
-        size_t position = offsets[i];
-        if (position >= stream.size()) {
-            throw Error("VM instruction points outside bytecode stream");
+        uint32_t delta = static_cast<uint32_t>(
+            decoder.get(static_cast<uint8_t>(current_slot), i,
+                        DISPATCH_FIELD, 32));
+        uint32_t slot = apply_delta(current_slot, delta);
+        if (slot >= SLOT_COUNT) {
+            throw Error("VM bytecode dispatch chain is invalid");
         }
-        uint8_t encoded_opcode = read_u8(stream, position, "VM encoded opcode");
-        ++position;
-        int handler_index = dispatch[encoded_opcode];
-        if (handler_index < 0) {
-            throw Error("VM bytecode uses an unknown handler id");
-        }
-        const HandlerDescriptor& handler =
-            program.handlers[static_cast<size_t>(handler_index)];
-
         Instruction instruction;
-        instruction.kind = handler.kind;
-        instruction.handler_index = static_cast<uint16_t>(handler_index);
-
-        auto decode_byte = [&](const std::string& context) -> uint8_t {
-            return static_cast<uint8_t>(
-                crypt_decode(handler, read_u8(stream, position, context), 8));
-        };
-
-        switch (instruction.kind) {
-            case Kind::PushImm: {
-                uint64_t encoded = read_u64(stream, position, "VM immediate");
-                instruction.immediate = crypt_decode(handler, encoded, 64);
-                position += 8;
-                break;
-            }
-            case Kind::PushReg:
-            case Kind::PopReg: {
-                instruction.registers[0] = decode_byte("VM register operand");
-                position += 1;
-                if (instruction.registers[0] >= program.register_count) {
-                    throw Error("VM register operand is out of range");
-                }
-                break;
-            }
-            case Kind::Load8:
-            case Kind::Load16:
-            case Kind::Load32:
-            case Kind::Load64:
-            case Kind::Store8:
-            case Kind::Store16:
-            case Kind::Store32:
-            case Kind::Store64: {
-                for (int r = 0; r < 3; ++r) {
-                    instruction.registers[r] = decode_byte("VM register operand");
-                    ++position;
-                    if (instruction.registers[r] >= program.register_count) {
-                        throw Error("VM register operand is out of range");
-                    }
-                }
-                break;
-            }
-            case Kind::Jmp:
-            case Kind::Je:
-            case Kind::Jne:
-            case Kind::Jlt:
-            case Kind::Jgt:
-            case Kind::Jle:
-            case Kind::Jge:
-            case Kind::JSlt:
-            case Kind::JSle:
-            case Kind::JSgt:
-            case Kind::JSge:
-            case Kind::Jcs:
-            case Kind::Jcc:
-            case Kind::Jhi:
-            case Kind::Jls:
-            case Kind::Jmi:
-            case Kind::Jpl:
-            case Kind::Jvs:
-            case Kind::Jvc:
-            case Kind::Call: {
-                uint32_t encoded = read_u32(stream, position, "VM branch target");
-                instruction.target = static_cast<uint32_t>(
-                    crypt_decode(handler, encoded, 32));
-                position += 4;
-                if (instruction.target >= instruction_count) {
-                    throw Error("VM branch target is out of range");
-                }
-                break;
-            }
-            case Kind::CallNative:
-            case Kind::ExtOp: {
-                uint64_t encoded = read_u64(stream, position, "VM extended immediate");
-                instruction.immediate = crypt_decode(handler, encoded, 64);
-                position += 8;
-                break;
-            }
-            case Kind::CallNativeReg: {
-                instruction.registers[0] = decode_byte("VM register operand");
-                position += 1;
-                if (instruction.registers[0] >= program.register_count) {
-                    throw Error("VM register operand is out of range");
-                }
-                break;
-            }
-            default:
-                break;
-        }
-
-        size_t expected_bytes = operand_bytes(instruction.kind);
-        if (position != offsets[i] + 1 + expected_bytes) {
-            throw Error("VM instruction length mismatch");
-        }
-        if (i + 1 < instruction_count) {
-            if (offsets[i + 1] != position) {
-                throw Error("VM instruction offsets are not contiguous");
-            }
-        } else if (position != stream.size()) {
-            throw Error("VM bytecode stream has unconsumed bytes");
-        }
-
+        const SlotInfo& info = slot_info(registry, static_cast<uint8_t>(slot));
+        instruction.kind = info.kind;
+        instruction.handler_index = static_cast<uint16_t>(slot);
+        decode_operands(decoder, i, static_cast<uint8_t>(slot), program,
+                        instruction, instruction_count);
         program.instructions.push_back(instruction);
+        current_slot = slot;
     }
 
+    uint32_t terminal_delta = static_cast<uint32_t>(
+        decoder.get(static_cast<uint8_t>(current_slot), instruction_count,
+                    DISPATCH_FIELD, 32));
+    if (apply_delta(current_slot, terminal_delta) != ENTRY_SLOT) {
+        throw Error("VM bytecode dispatch chain is invalid");
+    }
+    if (!decoder.done()) {
+        throw Error("VM bytecode stream has unconsumed bytes");
+    }
     return program;
+}
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Per-protection native handler stubs (VMP-style handler code generation)
+// ---------------------------------------------------------------------------
+//
+// VMProtect clones and mutates every handler as native machine code for each
+// protected binary. Tajimari keeps the interpreter engine portable, but emits
+// a unique native dispatch stub for every opaque handler slot from the
+// program's encoding salt. Each stub materializes the slot's semantic handler
+// id through a randomly chosen arithmetic decryption sequence surrounded by
+// randomized junk instructions; the interpreter queries the stub on every VM
+// instruction instead of reading a fixed kind table from the program.
+
+#if defined(__aarch64__) || defined(_M_ARM64) || \
+    defined(__x86_64__) || defined(_M_X64)
+
+constexpr uint64_t kHandlerCodeSecret = 0xE7D4B9F21A6C5307ULL;
+constexpr uint64_t kHandlerTokenSecret = 0x2C9F5B7E4A1D8033ULL;
+constexpr size_t THUNK_STRIDE = 512;
+
+// Operand/state view passed to generated native semantic handler stubs. The
+// offsets are read directly by the JIT-emitted ARM64/x86-64 handler code.
+struct NativeHandlerArgs {
+    uint64_t* registers;   // offset 0
+    uint64_t* stack_data;  // offset 8
+    uint64_t* stack_size;  // offset 16
+    uint64_t* flags;       // offset 24
+    uint64_t immediate;    // offset 32
+    uint64_t target;       // offset 40
+    uint64_t r0;           // offset 48
+    uint64_t r1;           // offset 56
+    uint64_t r2;           // offset 64
+};
+
+bool is_native_semantic_kind(Kind kind) {
+    switch (kind) {
+        case Kind::PushImm:
+        case Kind::PushReg:
+        case Kind::PopReg:
+        case Kind::Nop:
+        case Kind::Add:
+        case Kind::Sub:
+        case Kind::Xor:
+        case Kind::And:
+        case Kind::Or:
+        case Kind::Nor:
+        case Kind::Nand:
+        case Kind::Shl:
+        case Kind::Shr:
+        case Kind::Sar:
+        case Kind::Rol:
+        case Kind::Ror:
+        case Kind::Mul:
+            return true;
+        default:
+            return false;
+    }
+}
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+void arm64_append_word(std::vector<uint8_t>& code, uint32_t word) {
+    for (int i = 0; i < 4; ++i) {
+        code.push_back(static_cast<uint8_t>((word >> (i * 8)) & 0xFF));
+    }
+}
+
+void arm64_emit_mov_imm(std::vector<uint8_t>& code, uint8_t rd, uint64_t value) {
+    uint16_t chunk0 = static_cast<uint16_t>(value & 0xFFFFULL);
+    arm64_append_word(code, 0xD2800000U |
+                                (static_cast<uint32_t>(chunk0) << 5) | rd);
+    for (uint32_t hw = 1; hw < 4; ++hw) {
+        uint16_t chunk =
+            static_cast<uint16_t>((value >> (hw * 16U)) & 0xFFFFULL);
+        if (chunk == 0) {
+            continue;
+        }
+        arm64_append_word(code, 0xF2800000U | (hw << 21) |
+                                    (static_cast<uint32_t>(chunk) << 5) | rd);
+    }
+}
+
+void arm64_emit_junk(std::vector<uint8_t>& code, uint64_t& rng) {
+    unsigned count = 2U + static_cast<unsigned>(splitmix64(rng) % 6U);
+    for (unsigned i = 0; i < count; ++i) {
+        uint64_t r = splitmix64(rng);
+        unsigned kind = static_cast<unsigned>(r % 5U);
+        uint8_t rd = static_cast<uint8_t>(1U + ((r >> 8) % 7U));
+        uint8_t rn = static_cast<uint8_t>(1U + ((r >> 12) % 7U));
+        uint8_t rm = static_cast<uint8_t>(1U + ((r >> 16) % 7U));
+        if (kind == 0) {
+            uint16_t imm = static_cast<uint16_t>(r >> 20);
+            arm64_append_word(code, 0xD2800000U |
+                                        (static_cast<uint32_t>(imm) << 5) | rd);
+        } else if (kind == 1) {
+            arm64_append_word(code, 0x8B000000U |
+                                        (static_cast<uint32_t>(rm) << 16) |
+                                        (static_cast<uint32_t>(rn) << 5) | rd);
+        } else if (kind == 2) {
+            arm64_append_word(code, 0xCB000000U |
+                                        (static_cast<uint32_t>(rm) << 16) |
+                                        (static_cast<uint32_t>(rn) << 5) | rd);
+        } else if (kind == 3) {
+            arm64_append_word(code, 0xCA000000U |
+                                        (static_cast<uint32_t>(rm) << 16) |
+                                        (static_cast<uint32_t>(rn) << 5) | rd);
+        } else {
+            arm64_append_word(code, 0xD503201FU);
+        }
+    }
+}
+
+void emit_native_handler_thunk(std::vector<uint8_t>& code, uint64_t value,
+                               uint64_t& rng) {
+    arm64_emit_junk(code, rng);
+    uint64_t r = splitmix64(rng);
+    unsigned mode = static_cast<unsigned>(r % 4U);
+    uint64_t operand_a = value;
+    uint64_t operand_b = 0;
+    uint32_t op_base = 0;
+    if (mode == 0) {
+        operand_a = value ^ r;
+        operand_b = r;
+        op_base = 0xCA000000U;  // EOR
+    } else if (mode == 1) {
+        operand_a = value - r;
+        operand_b = r;
+        op_base = 0x8B000000U;  // ADD
+    } else if (mode == 2) {
+        operand_a = value + r;
+        operand_b = r;
+        op_base = 0xCB000000U;  // SUB
+    }
+    arm64_emit_mov_imm(code, 0, operand_a);
+    if (mode != 3U) {
+        arm64_emit_mov_imm(code, 1, operand_b);
+        arm64_append_word(code, op_base | (1U << 16));
+    }
+    arm64_append_word(code, 0xD65F03C0U);  // RET
+}
+
+void emit_native_semantic_thunk_arm64(std::vector<uint8_t>& code, Kind kind,
+                                      uint64_t token, uint64_t& rng) {
+    arm64_emit_junk(code, rng);
+    auto ldr = [&](uint8_t rt, uint8_t rn, uint32_t offset) {
+        arm64_append_word(code, 0xF9400000U |
+                                    ((offset / 8U) << 10) |
+                                    (static_cast<uint32_t>(rn) << 5) | rt);
+    };
+    auto str = [&](uint8_t rt, uint8_t rn, uint32_t offset) {
+        arm64_append_word(code, 0xF9000000U |
+                                    ((offset / 8U) << 10) |
+                                    (static_cast<uint32_t>(rn) << 5) | rt);
+    };
+    auto ldr_index = [&](uint8_t rt, uint8_t rn, uint8_t rm) {
+        arm64_append_word(code, 0xF8607800U |
+                                    (static_cast<uint32_t>(rm) << 16) |
+                                    (static_cast<uint32_t>(rn) << 5) | rt);
+    };
+    auto str_index = [&](uint8_t rt, uint8_t rn, uint8_t rm) {
+        arm64_append_word(code, 0xF8207800U |
+                                    (static_cast<uint32_t>(rm) << 16) |
+                                    (static_cast<uint32_t>(rn) << 5) | rt);
+    };
+    auto add_shifted = [&](uint8_t rd, uint8_t rn, uint8_t rm,
+                           uint32_t shift) {
+        arm64_append_word(code, 0x8B000000U | (shift << 10) |
+                                    (static_cast<uint32_t>(rm) << 16) |
+                                    (static_cast<uint32_t>(rn) << 5) | rd);
+    };
+    auto add_imm = [&](uint8_t rd, uint8_t rn, uint32_t imm) {
+        arm64_append_word(code, 0x91000000U | (imm << 10) |
+                                    (static_cast<uint32_t>(rn) << 5) | rd);
+    };
+    auto sub_imm = [&](uint8_t rd, uint8_t rn, uint32_t imm) {
+        arm64_append_word(code, 0xD1000000U | (imm << 10) |
+                                    (static_cast<uint32_t>(rn) << 5) | rd);
+    };
+    auto alu = [&](uint32_t base, uint8_t rd, uint8_t rn, uint8_t rm) {
+        arm64_append_word(code, base | (static_cast<uint32_t>(rm) << 16) |
+                                    (static_cast<uint32_t>(rn) << 5) | rd);
+    };
+    constexpr uint8_t args = 0;
+    constexpr uint8_t regs = 1;
+    constexpr uint8_t stack_data = 2;
+    constexpr uint8_t stack_size_ptr = 3;
+    constexpr uint8_t index = 4;
+    constexpr uint8_t value = 5;
+    constexpr uint8_t other = 6;
+    constexpr uint8_t temp = 7;
+
+    switch (kind) {
+        case Kind::PushImm:
+            ldr(stack_data, args, 8);
+            ldr(stack_size_ptr, args, 16);
+            ldr(index, stack_size_ptr, 0);
+            ldr(value, args, 32);
+            add_shifted(temp, stack_data, index, 3);
+            str(value, temp, 0);
+            add_imm(index, index, 1);
+            str(index, stack_size_ptr, 0);
+            break;
+        case Kind::PushReg:
+            ldr(regs, args, 0);
+            ldr(stack_data, args, 8);
+            ldr(stack_size_ptr, args, 16);
+            ldr(index, stack_size_ptr, 0);
+            ldr(value, args, 48);
+            ldr_index(value, regs, value);
+            add_shifted(temp, stack_data, index, 3);
+            str(value, temp, 0);
+            add_imm(index, index, 1);
+            str(index, stack_size_ptr, 0);
+            break;
+        case Kind::PopReg:
+            ldr(regs, args, 0);
+            ldr(stack_data, args, 8);
+            ldr(stack_size_ptr, args, 16);
+            ldr(index, stack_size_ptr, 0);
+            sub_imm(index, index, 1);
+            str(index, stack_size_ptr, 0);
+            ldr_index(value, stack_data, index);
+            ldr(other, args, 48);
+            str_index(value, regs, other);
+            break;
+        case Kind::Nop:
+            break;
+        default: {
+            if (!is_native_semantic_kind(kind) ||
+                kind == Kind::PushImm || kind == Kind::PushReg ||
+                kind == Kind::PopReg) {
+                break;
+            }
+            ldr(stack_data, args, 8);
+            ldr(stack_size_ptr, args, 16);
+            ldr(index, stack_size_ptr, 0);
+            sub_imm(index, index, 2);
+            ldr_index(value, stack_data, index);
+            add_imm(temp, index, 1);
+            ldr_index(other, stack_data, temp);
+            switch (kind) {
+                case Kind::Add:
+                    alu(0x8B000000U, value, value, other);
+                    break;
+                case Kind::Sub:
+                    alu(0xCB000000U, value, value, other);
+                    break;
+                case Kind::Xor:
+                    alu(0xCA000000U, value, value, other);
+                    break;
+                case Kind::And:
+                    alu(0x8A000000U, value, value, other);
+                    break;
+                case Kind::Or:
+                    alu(0xAA000000U, value, value, other);
+                    break;
+                case Kind::Nor:
+                    alu(0xAA000000U, value, value, other);
+                    arm64_append_word(code, 0xAA2003E0U |
+                                                (static_cast<uint32_t>(value) << 16) |
+                                                value);
+                    break;
+                case Kind::Nand:
+                    alu(0x8A000000U, value, value, other);
+                    arm64_append_word(code, 0xAA2003E0U |
+                                                (static_cast<uint32_t>(value) << 16) |
+                                                value);
+                    break;
+                case Kind::Shl:
+                    alu(0x9AC02000U, value, value, other);
+                    break;
+                case Kind::Shr:
+                    alu(0x9AC02400U, value, value, other);
+                    break;
+                case Kind::Sar:
+                    alu(0x9AC02800U, value, value, other);
+                    break;
+                case Kind::Ror:
+                    alu(0x9AC02C00U, value, value, other);
+                    break;
+                case Kind::Rol:
+                    alu(0xCB000000U, temp, 31, other);  // neg temp, other
+                    alu(0x9AC02C00U, value, value, temp);
+                    break;
+                case Kind::Mul:
+                    alu(0x9B007C00U, value, value, other);
+                    break;
+                default:
+                    break;
+            }
+            str_index(value, stack_data, index);
+            add_imm(index, index, 1);
+            str(index, stack_size_ptr, 0);
+            break;
+        }
+    }
+    arm64_emit_mov_imm(code, 0, token);
+    arm64_append_word(code, 0xD65F03C0U);  // RET
+}
+#else
+void x86_emit_mov_imm64(std::vector<uint8_t>& code, uint8_t reg,
+                        uint64_t value) {
+    code.push_back(static_cast<uint8_t>(0x48U | ((reg >= 8) ? 0x01U : 0U)));
+    code.push_back(static_cast<uint8_t>(0xB8U + (reg & 7U)));
+    for (int i = 0; i < 8; ++i) {
+        code.push_back(static_cast<uint8_t>((value >> (i * 8)) & 0xFFULL));
+    }
+}
+
+void x86_emit_rr_op(std::vector<uint8_t>& code, uint8_t opcode, uint8_t dst,
+                    uint8_t src) {
+    uint8_t rex = static_cast<uint8_t>(0x48U | ((src >= 8) ? 0x04U : 0U) |
+                                       ((dst >= 8) ? 0x01U : 0U));
+    code.push_back(rex);
+    code.push_back(opcode);
+    code.push_back(static_cast<uint8_t>(0xC0U | ((src & 7U) << 3) |
+                                       (dst & 7U)));
+}
+
+void x86_emit_junk(std::vector<uint8_t>& code, uint64_t& rng) {
+    static constexpr uint8_t dead_regs[] = {1, 2, 8, 9, 10, 11};
+    unsigned count = 2U + static_cast<unsigned>(splitmix64(rng) % 6U);
+    for (unsigned i = 0; i < count; ++i) {
+        uint64_t r = splitmix64(rng);
+        unsigned kind = static_cast<unsigned>(r % 4U);
+        size_t a = static_cast<size_t>((r >> 8) % 6U);
+        size_t b = static_cast<size_t>((r >> 12) % 6U);
+        if (kind == 0) {
+            x86_emit_mov_imm64(code, dead_regs[a], r);
+        } else if (kind == 1) {
+            static constexpr uint8_t ops[] = {0x31, 0x01, 0x29, 0x21, 0x09};
+            x86_emit_rr_op(code, ops[(r >> 16) % 5U], dead_regs[a],
+                           dead_regs[b]);
+        } else if (kind == 2) {
+            x86_emit_rr_op(code, 0x31, dead_regs[a], dead_regs[a]);
+        } else {
+            code.push_back(0x90);
+        }
+    }
+}
+
+void emit_native_handler_thunk(std::vector<uint8_t>& code, uint64_t value,
+                               uint64_t& rng) {
+    x86_emit_junk(code, rng);
+    uint64_t r = splitmix64(rng);
+    unsigned mode = static_cast<unsigned>(r % 5U);
+    if (mode == 0) {
+        x86_emit_mov_imm64(code, 0, value);
+    } else if (mode == 1) {
+        x86_emit_mov_imm64(code, 0, value ^ r);
+        x86_emit_mov_imm64(code, 1, r);
+        x86_emit_rr_op(code, 0x31, 0, 1);
+    } else if (mode == 2) {
+        x86_emit_mov_imm64(code, 0, value - r);
+        x86_emit_mov_imm64(code, 1, r);
+        x86_emit_rr_op(code, 0x01, 0, 1);
+    } else if (mode == 3) {
+        x86_emit_mov_imm64(code, 0, value + r);
+        x86_emit_mov_imm64(code, 1, r);
+        x86_emit_rr_op(code, 0x29, 0, 1);
+    } else {
+        x86_emit_mov_imm64(code, 0, ~value);
+        code.push_back(0x48);
+        code.push_back(0xF7);
+        code.push_back(0xD0);  // NOT RAX
+    }
+    code.push_back(0xC3);  // RET
+}
+
+void x86_emit_rex(std::vector<uint8_t>& code, uint8_t reg, uint8_t index,
+                  uint8_t base) {
+    code.push_back(static_cast<uint8_t>(
+        0x48U | ((reg >= 8) ? 0x04U : 0U) | ((index >= 8) ? 0x02U : 0U) |
+        ((base >= 8) ? 0x01U : 0U)));
+}
+
+void x86_emit_disp32(std::vector<uint8_t>& code, int32_t value) {
+    for (int i = 0; i < 4; ++i) {
+        code.push_back(static_cast<uint8_t>((static_cast<uint32_t>(value) >>
+                                             (i * 8)) & 0xFFU));
+    }
+}
+
+void x86_emit_mov_load_disp(std::vector<uint8_t>& code, uint8_t dst,
+                            uint8_t base, int32_t disp) {
+    x86_emit_rex(code, dst, 0, base);
+    code.push_back(0x8B);
+    uint8_t mod = 0;
+    if (disp == 0) mod = 0;
+    else if (disp >= -128 && disp <= 127) mod = 1;
+    else mod = 2;
+    code.push_back(static_cast<uint8_t>((mod << 6) | ((dst & 7U) << 3) |
+                                        (base & 7U)));
+    if (mod == 1) code.push_back(static_cast<uint8_t>(static_cast<int8_t>(disp)));
+    else if (mod == 2) x86_emit_disp32(code, disp);
+}
+
+void x86_emit_mov_store_disp(std::vector<uint8_t>& code, uint8_t base,
+                             int32_t disp, uint8_t src) {
+    x86_emit_rex(code, src, 0, base);
+    code.push_back(0x89);
+    uint8_t mod = 0;
+    if (disp == 0) mod = 0;
+    else if (disp >= -128 && disp <= 127) mod = 1;
+    else mod = 2;
+    code.push_back(static_cast<uint8_t>((mod << 6) | ((src & 7U) << 3) |
+                                        (base & 7U)));
+    if (mod == 1) code.push_back(static_cast<uint8_t>(static_cast<int8_t>(disp)));
+    else if (mod == 2) x86_emit_disp32(code, disp);
+}
+
+void x86_emit_mov_sib(std::vector<uint8_t>& code, bool load, uint8_t reg,
+                      uint8_t base, uint8_t index, int32_t disp) {
+    x86_emit_rex(code, reg, index, base);
+    code.push_back(load ? 0x8B : 0x89);
+    bool base_no_disp = (base & 7U) != 5U;
+    uint8_t mod = 0;
+    if (disp == 0 && base_no_disp) mod = 0;
+    else if (disp >= -128 && disp <= 127) mod = 1;
+    else mod = 2;
+    code.push_back(static_cast<uint8_t>((mod << 6) | ((reg & 7U) << 3) | 4U));
+    code.push_back(static_cast<uint8_t>((3U << 6) | ((index & 7U) << 3) |
+                                        (base & 7U)));
+    if (mod == 1) code.push_back(static_cast<uint8_t>(static_cast<int8_t>(disp)));
+    else if (mod == 2) x86_emit_disp32(code, disp);
+}
+
+void x86_emit_alu_imm8(std::vector<uint8_t>& code, uint8_t extension,
+                       uint8_t reg, uint8_t value) {
+    x86_emit_rex(code, 0, 0, reg);
+    code.push_back(0x83);
+    code.push_back(static_cast<uint8_t>(0xC0U | ((extension & 7U) << 3) |
+                                        (reg & 7U)));
+    code.push_back(value);
+}
+
+void x86_emit_incdec(std::vector<uint8_t>& code, uint8_t extension,
+                     uint8_t reg) {
+    x86_emit_rex(code, 0, 0, reg);
+    code.push_back(0xFF);
+    code.push_back(static_cast<uint8_t>(0xC0U | ((extension & 7U) << 3) |
+                                        (reg & 7U)));
+}
+
+void x86_emit_shift_cl(std::vector<uint8_t>& code, uint8_t extension,
+                       uint8_t reg) {
+    x86_emit_rex(code, 0, 0, reg);
+    code.push_back(0xD3);
+    code.push_back(static_cast<uint8_t>(0xC0U | ((extension & 7U) << 3) |
+                                        (reg & 7U)));
+}
+
+void x86_emit_unary_f7(std::vector<uint8_t>& code, uint8_t extension,
+                       uint8_t reg) {
+    x86_emit_rex(code, 0, 0, reg);
+    code.push_back(0xF7);
+    code.push_back(static_cast<uint8_t>(0xC0U | ((extension & 7U) << 3) |
+                                        (reg & 7U)));
+}
+
+void x86_emit_mov_rr(std::vector<uint8_t>& code, uint8_t dst, uint8_t src) {
+    x86_emit_rr_op(code, 0x89, dst, src);
+}
+
+void emit_native_semantic_thunk_x86(std::vector<uint8_t>& code, Kind kind,
+                                    uint64_t token, uint64_t& rng) {
+#ifdef _WIN32
+    constexpr uint8_t args_register = 1;  // RCX
+#else
+    constexpr uint8_t args_register = 7;  // RDI
+#endif
+    constexpr uint8_t args = 11;
+    x86_emit_mov_rr(code, args, args_register);
+
+    switch (kind) {
+        case Kind::PushImm: {
+            constexpr uint8_t stack_data = 8;
+            constexpr uint8_t size_ptr = 9;
+            x86_emit_mov_load_disp(code, stack_data, args, 8);
+            x86_emit_mov_load_disp(code, size_ptr, args, 16);
+            x86_emit_mov_load_disp(code, 0, size_ptr, 0);       // RAX=count
+            x86_emit_mov_load_disp(code, 2, args, 32);          // RDX=immediate
+            x86_emit_mov_sib(code, false, 2, stack_data, 0, 0);
+            x86_emit_incdec(code, 0, 0);                        // inc RAX
+            x86_emit_mov_store_disp(code, size_ptr, 0, 0);
+            break;
+        }
+        case Kind::PushReg: {
+            constexpr uint8_t regs = 8;
+            constexpr uint8_t stack_data = 9;
+            constexpr uint8_t size_ptr = 10;
+            x86_emit_mov_load_disp(code, regs, args, 0);
+            x86_emit_mov_load_disp(code, stack_data, args, 8);
+            x86_emit_mov_load_disp(code, size_ptr, args, 16);
+            x86_emit_mov_load_disp(code, 0, size_ptr, 0);       // RAX=count
+            x86_emit_mov_load_disp(code, 1, args, 48);          // RCX=r0
+            x86_emit_mov_sib(code, true, 1, regs, 1, 0);        // RCX=regs[r0]
+            x86_emit_mov_sib(code, false, 1, stack_data, 0, 0);
+            x86_emit_incdec(code, 0, 0);
+            x86_emit_mov_store_disp(code, size_ptr, 0, 0);
+            break;
+        }
+        case Kind::PopReg: {
+            constexpr uint8_t regs = 8;
+            constexpr uint8_t stack_data = 9;
+            constexpr uint8_t size_ptr = 10;
+            x86_emit_mov_load_disp(code, regs, args, 0);
+            x86_emit_mov_load_disp(code, stack_data, args, 8);
+            x86_emit_mov_load_disp(code, size_ptr, args, 16);
+            x86_emit_mov_load_disp(code, 0, size_ptr, 0);       // RAX=count
+            x86_emit_incdec(code, 1, 0);                        // dec RAX
+            x86_emit_mov_store_disp(code, size_ptr, 0, 0);
+            x86_emit_mov_sib(code, true, 1, stack_data, 0, 0);  // RCX=stack[count]
+            x86_emit_mov_load_disp(code, 2, args, 48);          // RDX=r0
+            x86_emit_mov_sib(code, false, 1, regs, 2, 0);       // regs[r0]=RCX
+            break;
+        }
+        case Kind::Nop:
+            break;
+        default: {
+            if (!is_native_semantic_kind(kind) || kind == Kind::PushImm ||
+                kind == Kind::PushReg || kind == Kind::PopReg) {
+                break;
+            }
+            constexpr uint8_t stack_data = 8;
+            constexpr uint8_t size_ptr = 9;
+            constexpr uint8_t index = 10;
+            x86_emit_mov_load_disp(code, stack_data, args, 8);
+            x86_emit_mov_load_disp(code, size_ptr, args, 16);
+            x86_emit_mov_load_disp(code, 0, size_ptr, 0);       // RAX=count
+            x86_emit_alu_imm8(code, 5, 0, 2);                   // sub RAX,2
+            x86_emit_mov_rr(code, index, 0);                    // R10=index a
+            x86_emit_mov_sib(code, true, 0, stack_data, index, 0);
+            x86_emit_mov_sib(code, true, 1, stack_data, index, 8);
+            switch (kind) {
+                case Kind::Add: x86_emit_rr_op(code, 0x01, 0, 1); break;
+                case Kind::Sub: x86_emit_rr_op(code, 0x29, 0, 1); break;
+                case Kind::Xor: x86_emit_rr_op(code, 0x31, 0, 1); break;
+                case Kind::And: x86_emit_rr_op(code, 0x21, 0, 1); break;
+                case Kind::Or: x86_emit_rr_op(code, 0x09, 0, 1); break;
+                case Kind::Nor:
+                    x86_emit_rr_op(code, 0x09, 0, 1);
+                    x86_emit_unary_f7(code, 2, 0);
+                    break;
+                case Kind::Nand:
+                    x86_emit_rr_op(code, 0x21, 0, 1);
+                    x86_emit_unary_f7(code, 2, 0);
+                    break;
+                case Kind::Shl: x86_emit_shift_cl(code, 4, 0); break;
+                case Kind::Shr: x86_emit_shift_cl(code, 5, 0); break;
+                case Kind::Sar: x86_emit_shift_cl(code, 7, 0); break;
+                case Kind::Rol: x86_emit_shift_cl(code, 0, 0); break;
+                case Kind::Ror: x86_emit_shift_cl(code, 1, 0); break;
+                case Kind::Mul: x86_emit_unary_f7(code, 4, 1); break;
+                default: break;
+            }
+            x86_emit_mov_sib(code, false, 0, stack_data, index, 0);
+            x86_emit_incdec(code, 0, index);  // inc R10
+            x86_emit_mov_store_disp(code, size_ptr, 0, index);
+            break;
+        }
+    }
+    x86_emit_mov_imm64(code, 0, token);
+    x86_emit_junk(code, rng);
+    code.push_back(0xC3);  // RET
+}
+#endif
+
+using NativeHandlerFunction = uint64_t (*)(NativeHandlerArgs*);
+
+struct NativeHandlerTable {
+    void* code = nullptr;
+    size_t code_size = 0;
+    std::array<NativeHandlerFunction, SLOT_COUNT> thunks{};
+    std::array<NativeHandlerFunction, SLOT_COUNT> check_thunks{};
+    std::array<uint64_t, SLOT_COUNT> tokens{};
+    std::array<Kind, SLOT_COUNT> kinds{};
+    std::array<bool, SLOT_COUNT> native_semantics{};
+
+    ~NativeHandlerTable() {
+        if (code != nullptr) {
+            platform::free_executable_code(code, code_size);
+        }
+    }
+};
+
+std::shared_ptr<NativeHandlerTable> build_native_handler_table(uint64_t salt) {
+    constexpr size_t total_size = SLOT_COUNT * 2 * THUNK_STRIDE;
+    void* memory = platform::allocate_executable_code(total_size);
+    if (memory == nullptr) {
+        return nullptr;
+    }
+    std::shared_ptr<NativeHandlerTable> table =
+        std::make_shared<NativeHandlerTable>();
+    table->code = memory;
+    table->code_size = total_size;
+
+    SlotRegistry registry = build_slot_registry(salt);
+    for (size_t slot = 0; slot < SLOT_COUNT; ++slot) {
+        // Each native stub returns an opaque per-program token; the mapping
+        // token -> semantic handler kind exists only in the runtime table,
+        // never as a literal kind id inside the generated native code.
+        uint64_t token = mix64(
+            kHandlerTokenSecret ^ salt ^
+            (static_cast<uint64_t>(slot) + 1) * 0xC2B2AE3D27D4EB4FULL);
+        table->tokens[slot] = token;
+        Kind kind = registry[slot].kind;
+        table->kinds[slot] = kind;
+        bool semantic = is_native_semantic_kind(kind);
+        table->native_semantics[slot] = semantic;
+
+        uint64_t check_rng = mix64(
+            kHandlerCodeSecret ^ salt ^
+            (static_cast<uint64_t>(slot) + 1) * 0x9E3779B97F4A7C15ULL);
+        std::vector<uint8_t> check_code;
+        check_code.reserve(THUNK_STRIDE);
+        emit_native_handler_thunk(check_code, token, check_rng);
+        if (check_code.size() > THUNK_STRIDE) {
+            throw Error("native VM handler stub exceeds slot stride");
+        }
+        uint8_t* check_destination =
+            static_cast<uint8_t*>(memory) +
+            (SLOT_COUNT + slot) * THUNK_STRIDE;
+        for (size_t i = 0; i < check_code.size(); ++i) {
+            check_destination[i] = check_code[i];
+        }
+        table->check_thunks[slot] =
+            reinterpret_cast<NativeHandlerFunction>(check_destination);
+
+        uint64_t semantic_rng = mix64(
+            kHandlerCodeSecret ^ salt ^
+            (static_cast<uint64_t>(slot) + 1) * 0xD6E8FEB86659FD93ULL);
+        std::vector<uint8_t> code;
+        code.reserve(THUNK_STRIDE);
+        if (semantic) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+            emit_native_semantic_thunk_arm64(code, kind, token, semantic_rng);
+#else
+            emit_native_semantic_thunk_x86(code, kind, token, semantic_rng);
+#endif
+        } else {
+            emit_native_handler_thunk(code, token, semantic_rng);
+        }
+        if (code.size() > THUNK_STRIDE) {
+            throw Error("native VM semantic handler stub exceeds slot stride");
+        }
+        uint8_t* destination =
+            static_cast<uint8_t*>(memory) + slot * THUNK_STRIDE;
+        for (size_t i = 0; i < code.size(); ++i) {
+            destination[i] = code[i];
+        }
+        table->thunks[slot] =
+            reinterpret_cast<NativeHandlerFunction>(destination);
+    }
+    platform::seal_executable_code(memory, total_size);
+    return table;
+}
+
+std::shared_ptr<NativeHandlerTable> native_handler_table_for(uint64_t salt) {
+    // Fast thread-local cache avoids taking the global cache mutex on every
+    // VM execution, which also keeps re-entrant signal-handler callbacks from
+    // contending with a mutex held by the interrupted interpreter.
+    static thread_local uint64_t last_salt = 0;
+    static thread_local std::shared_ptr<NativeHandlerTable> last_table;
+    if (salt == last_salt && last_table != nullptr) {
+        return last_table;
+    }
+    static std::mutex mutex;
+    static std::unordered_map<uint64_t, std::shared_ptr<NativeHandlerTable>>
+        cache;
+    std::lock_guard<std::mutex> lock(mutex);
+    std::shared_ptr<NativeHandlerTable> table;
+    auto it = cache.find(salt);
+    if (it != cache.end()) {
+        table = it->second;
+    } else {
+        if (cache.size() >= 64) {
+            cache.clear();
+        }
+        table = build_native_handler_table(salt);
+        cache.emplace(salt, table);
+    }
+    last_salt = salt;
+    last_table = table;
+    return table;
+}
+
+#else
+
+struct NativeHandlerTable {
+    std::array<NativeHandlerFunction, SLOT_COUNT> thunks{};
+    std::array<NativeHandlerFunction, SLOT_COUNT> check_thunks{};
+    std::array<uint64_t, SLOT_COUNT> tokens{};
+    std::array<Kind, SLOT_COUNT> kinds{};
+    std::array<bool, SLOT_COUNT> native_semantics{};
+};
+
+inline std::shared_ptr<NativeHandlerTable> native_handler_table_for(uint64_t) {
+    return nullptr;
+}
+
+#endif
+
+uint64_t instruction_field_mask(uint64_t key, uint32_t index,
+                                uint32_t lane) {
+    uint64_t value =
+        key ^
+        (static_cast<uint64_t>(index) + 1U) * 0x9E3779B97F4A7C15ULL ^
+        (static_cast<uint64_t>(lane) + 1U) * 0xD1B54A32D192ED03ULL;
+    return splitmix64(value);
+}
+
+void transform_instruction_fields(uint64_t key, uint32_t index,
+                                  Instruction& instruction) {
+    uint64_t first = instruction_field_mask(key, index, 0);
+    instruction.immediate ^= first;
+    uint64_t second = instruction_field_mask(key, index, 1);
+    instruction.target ^= static_cast<uint32_t>(second);
+    instruction.handler_index ^= static_cast<uint16_t>(second >> 32);
+    instruction.registers[0] ^= static_cast<uint8_t>(second >> 48);
+    instruction.registers[1] ^= static_cast<uint8_t>(second >> 56);
+    uint64_t third = instruction_field_mask(key, index, 2);
+    instruction.registers[2] ^= static_cast<uint8_t>(third);
+    instruction.kind = static_cast<Kind>(
+        static_cast<uint8_t>(instruction.kind) ^
+        static_cast<uint8_t>(third >> 8));
+}
+
+}  // namespace
+
+void seal_program(Program& program, uint64_t key) {
+    if (key == 0) {
+        throw Error("VM memory sealing key must be non-zero");
+    }
+    if (program.instruction_key != 0) {
+        throw Error("VM program is already memory-sealed");
+    }
+    for (size_t i = 0; i < program.instructions.size(); ++i) {
+        transform_instruction_fields(key, static_cast<uint32_t>(i),
+                                     program.instructions[i]);
+    }
+    for (size_t i = 0; i < program.handlers.size(); ++i) {
+        HandlerDescriptor& handler = program.handlers[i];
+        uint64_t mask = instruction_field_mask(
+            key, static_cast<uint32_t>(i), 3);
+        handler.encoded_id ^= static_cast<uint8_t>(mask);
+        handler.kind = static_cast<Kind>(
+            static_cast<uint8_t>(handler.kind) ^
+            static_cast<uint8_t>(mask >> 8));
+        handler.rotation ^= static_cast<uint8_t>(mask >> 16);
+        uint64_t xor_state = mask ^ 0xA5A5A5A5A5A5A5A5ULL;
+        handler.xor_key ^= splitmix64(xor_state);
+        uint64_t add_state = mask ^ 0x5A5A5A5A5A5A5A5AULL;
+        handler.add_key ^= splitmix64(add_state);
+    }
+    program.instruction_key = key;
 }
 
 uint64_t execute_from(const Program& program,
@@ -1420,6 +2548,13 @@ uint64_t execute_from(const Program& program,
     bool flag_arm_carry = false;
 
     uint64_t ip = entry_instruction;
+
+    // Per-protection native handler stubs: produced from the program's
+    // encoding salt, cached per salt, and consulted on every VM instruction.
+    std::shared_ptr<NativeHandlerTable> native_handlers;
+    if (program.handlers.size() == SLOT_COUNT && program.encoding_salt != 0) {
+        native_handlers = native_handler_table_for(program.encoding_salt);
+    }
 
     auto pop_stack = [&]() -> uint64_t {
         if (stack.empty()) {
@@ -1565,8 +2700,74 @@ uint64_t execute_from(const Program& program,
         if (ip >= program.instructions.size()) {
             throw Error("VM instruction pointer ran off the program");
         }
-        const Instruction& instruction = program.instructions[static_cast<size_t>(ip)];
+        Instruction instruction = program.instructions[static_cast<size_t>(ip)];
+        if (program.instruction_key != 0) {
+            transform_instruction_fields(program.instruction_key,
+                                         static_cast<uint32_t>(ip),
+                                         instruction);
+        }
+        bool handled_native = false;
+        if (native_handlers) {
+            if (instruction.handler_index >= SLOT_COUNT) {
+                throw Error("VM instruction references an invalid native handler slot");
+            }
+            uint16_t slot = instruction.handler_index;
+            Kind slot_kind = native_handlers->kinds[slot];
+            bool run_native = native_handlers->native_semantics[slot];
+            if (run_native) {
+                switch (slot_kind) {
+                    case Kind::PushImm:
+                    case Kind::PushReg:
+                        run_native = stack.size() < stack.capacity();
+                        break;
+                    case Kind::PopReg:
+                        run_native = !stack.empty();
+                        break;
+                    case Kind::Nop:
+                        break;
+                    default:
+                        run_native = stack.size() >= 2;
+                        break;
+                }
+            }
+            bool native_push =
+                run_native &&
+                (slot_kind == Kind::PushImm || slot_kind == Kind::PushReg);
+            size_t original_stack_size = stack.size();
+            if (native_push) {
+                // Pre-grow within reserved capacity so the stub can write the
+                // new slot directly; resizing afterwards would zero it.
+                stack.resize(original_stack_size + 1);
+            }
+            NativeHandlerArgs native_args{};
+            native_args.registers = registers.data();
+            native_args.stack_data = stack.data();
+            uint64_t native_stack_size = original_stack_size;
+            native_args.stack_size = &native_stack_size;
+            native_args.flags = nullptr;
+            native_args.immediate = instruction.immediate;
+            native_args.target = instruction.target;
+            native_args.r0 = instruction.registers[0];
+            native_args.r1 = instruction.registers[1];
+            native_args.r2 = instruction.registers[2];
+            uint64_t token =
+                run_native
+                    ? native_handlers->thunks[slot](&native_args)
+                    : native_handlers->check_thunks[slot](&native_args);
+            if (token != native_handlers->tokens[slot]) {
+                throw Error("VM native handler token mismatch");
+            }
+            instruction.kind = slot_kind;
+            if (run_native) {
+                stack.resize(static_cast<size_t>(native_stack_size));
+                handled_native = true;
+            }
+        }
         ++steps;
+        if (handled_native) {
+            ++ip;
+            continue;
+        }
 
         switch (instruction.kind) {
             case Kind::PushImm:

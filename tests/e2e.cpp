@@ -15,6 +15,7 @@
 #include "tajimari/base.hpp"
 #include "tajimari/binary.hpp"
 #include "tajimari/platform.hpp"
+#include "tajimari/runtime_config.hpp"
 #include "tajimari/targetvm.hpp"
 #include "tajimari/vm.hpp"
 
@@ -148,6 +149,29 @@ public:
             throw Error("required built binary is missing: " + path.string());
         }
         return path.string();
+    }
+
+    std::string callback_library() const {
+        std::vector<std::string> candidates;
+#ifdef _WIN32
+        candidates = {"tajimari_callback_native.dll",
+                      "libtajimari_callback_native.dll"};
+#elif defined(__APPLE__)
+        candidates = {"libtajimari_callback_native.dylib",
+                      "tajimari_callback_native.dylib"};
+#else
+        candidates = {"libtajimari_callback_native.so",
+                      "tajimari_callback_native.so"};
+#endif
+        for (const std::string& candidate : candidates) {
+            std::filesystem::path path =
+                std::filesystem::path(self_dir_) / candidate;
+            if (std::filesystem::exists(path)) {
+                return path.string();
+            }
+        }
+        throw Error("required native callback library is missing from " +
+                    self_dir_);
     }
 
     RunResult run(const std::string& executable,
@@ -403,6 +427,32 @@ std::vector<SampleSpec> sample_specs() {
                                  "usage: exit_status <code>\n"});
     specs.push_back(std::move(exit_status));
 
+    SampleSpec callback;
+    callback.name = "callback";
+    callback.cases.push_back(
+        {{}, false, "", 0, "6 14 22 30 38 46 54 62\n", ""});
+    specs.push_back(std::move(callback));
+
+    SampleSpec callback_fp;
+    callback_fp.name = "callback_fp";
+    callback_fp.cases.push_back(
+        {{"{CALLBACK_LIB}"}, false, "", 0,
+         "465678 77655 75000 50000 3001\n"
+#if defined(_WIN32)
+         "stack 55 55 55\nwide 3240\nthread 42\ndeferred callback\n",
+#else
+         "stack 55 55 55\nwide 3240\nthread 42\nsignal 42\n"
+         "deferred callback\n",
+#endif
+         ""});
+    specs.push_back(std::move(callback_fp));
+
+    SampleSpec global_order;
+    global_order.name = "global_order";
+    global_order.cases.push_back(
+        {{}, false, "", 0, "init 42\nmain 7\nfini 7\n", ""});
+    specs.push_back(std::move(global_order));
+
     return specs;
 }
 
@@ -610,15 +660,22 @@ void test_vm_tools(TestContext& context) {
 
 void test_pack_and_run_samples(TestContext& context) {
     const std::string tajimari = context.binary("tajimari");
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__linux__)
     const bool expect_target_vm = true;
     const std::vector<std::string> base_flags = {};
 #else
-    // ELF/PE entry points are CRT startup code rather than a Mach-O-style
-    // main(argc, argv); exercise the shell fallback outside Mach-O.
+    // Windows PE entry points are CRT startup code rather than a
+    // Mach-O/ELF-style main(argc, argv); exercise the shell fallback there.
     const bool expect_target_vm = false;
     const std::vector<std::string> base_flags = {"--no-target-vm"};
 #endif
+    const std::string callback_library = context.callback_library();
+    auto expand_arguments = [&](std::vector<std::string> arguments) {
+        for (std::string& argument : arguments) {
+            argument = replace_all(argument, "{CALLBACK_LIB}", callback_library);
+        }
+        return arguments;
+    };
 
     for (const SampleSpec& spec : sample_specs()) {
         std::string name = "tajimari_" + spec.name;
@@ -632,7 +689,7 @@ void test_pack_and_run_samples(TestContext& context) {
             // The protected executable sees itself as argv[0]; native runs see
             // their own path. Both use the {PROGRAM} placeholder.
             RunResult native = context.run(
-                native_path, sample_case.args,
+                native_path, expand_arguments(sample_case.args),
                 sample_case.has_stdin ? sample_case.stdin_data : "");
             std::string expected_native_out =
                 expand_program(sample_case.expected_out, native_path);
@@ -664,7 +721,7 @@ void test_pack_and_run_samples(TestContext& context) {
             const SampleCase& sample_case = spec.cases[i];
             std::string label = spec.name + " protected case " + std::to_string(i);
             RunResult protected_run = context.run(
-                protected_path, sample_case.args,
+                protected_path, expand_arguments(sample_case.args),
                 sample_case.has_stdin ? sample_case.stdin_data : "");
             std::string expected_out =
                 expand_program(sample_case.expected_out, protected_path);
@@ -689,27 +746,43 @@ void test_pack_modes_and_inspect(TestContext& context) {
         std::vector<std::string> forbidden_out;
     };
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__linux__)
     std::vector<ModeCase> mode_cases = {
         {"no-target-vm",
          {"--no-target-vm"},
          {"virtualized-guard"},
-         {"target-virtualization"}},
+         {"target-virtualization", "code-scrubbed"}},
         {"no-compress",
          {"--no-compress"},
-         {"virtualized-guard", "target-virtualization"},
+         {"virtualized-guard", "target-virtualization", "code-scrubbed"},
          {"compressed"}},
         {"no-vm",
          {"--no-vm"},
-         {"compressed", "target-virtualization"},
+         {"compressed", "target-virtualization", "code-scrubbed"},
          {"virtualized-guard"}},
         {"plain",
          {"--no-vm", "--no-target-vm"},
          {"compressed"},
-         {"virtualized-guard", "target-virtualization"}},
+         {"virtualized-guard", "target-virtualization", "code-scrubbed"}},
         {"anti-debug",
          {"--anti-debug"},
-         {"anti-debug", "virtualized-guard", "target-virtualization"},
+         {"anti-debug", "virtualized-guard", "target-virtualization",
+          "code-scrubbed"},
+         {}},
+        {"memory-protection",
+         {"--memory-protection"},
+         {"memory-protected", "virtualized-guard", "target-virtualization",
+          "code-scrubbed"},
+         {}},
+        {"import-protection",
+         {"--import-protection"},
+         {"import-protected", "virtualized-guard", "target-virtualization",
+          "code-scrubbed"},
+         {}},
+        {"string-protection",
+         {"--string-protection"},
+         {"string-protected", "virtualized-guard", "target-virtualization",
+          "code-scrubbed"},
          {}},
     };
 #else
@@ -729,6 +802,14 @@ void test_pack_modes_and_inspect(TestContext& context) {
         {"anti-debug",
          {"--anti-debug", "--no-target-vm"},
          {"anti-debug", "compressed", "virtualized-guard"},
+         {}},
+        {"memory-protection",
+         {"--memory-protection", "--no-target-vm"},
+         {"memory-protected", "compressed", "virtualized-guard"},
+         {}},
+        {"string-protection",
+         {"--string-protection", "--no-target-vm"},
+         {"string-protected", "compressed", "virtualized-guard"},
          {}},
     };
 #endif
@@ -766,6 +847,30 @@ void test_pack_modes_and_inspect(TestContext& context) {
         expect_result(run, 0, expected_out, "", "mode " + mode.name + " run");
     }
 
+    // Virtual-machine detection flag: expected runtime behavior depends on
+    // whether the test host itself reports a hypervisor.
+    {
+        std::string anti_vm_path =
+            context.scratch("mode_anti_vm" + context.exe_suffix());
+        std::vector<std::string> args = {"pack", sample, "-o", anti_vm_path,
+                                         "--seed", "99", "--anti-vm"};
+#if defined(_WIN32)
+        args.push_back("--no-target-vm");
+#endif
+        RunResult pack = context.run(tajimari, args);
+        check(pack.exit_code == 0, "pack anti-vm exits 0");
+        RunResult inspect = context.run(tajimari, {"inspect", anti_vm_path});
+        check(inspect.exit_code == 0 && contains(inspect.out, "anti-vm"),
+              "inspect anti-vm flag");
+        RunResult run = context.run(anti_vm_path, {"10"});
+        if (tajimari::platform::virtual_machine_present()) {
+            expect_result(run, 1, "", "Tajimari: virtual machine detected\n",
+                          "anti-vm mode under hypervisor");
+        } else {
+            expect_result(run, 0, expected_out, "", "anti-vm mode on host");
+        }
+    }
+
     // Inspect the original unprotected sample as well.
     RunResult inspect_native = context.run(tajimari, {"inspect", sample});
     check(inspect_native.exit_code == 0, "inspect native executable exits 0");
@@ -781,7 +886,7 @@ void test_pack_modes_and_inspect(TestContext& context) {
         context.scratch("shell_image" + context.exe_suffix());
     std::vector<std::string> shell_pack_args = {
         "pack", sample, "-o", shell_output, "--seed", "11", "--shell", tajimari};
-#if !defined(__APPLE__)
+#if defined(_WIN32)
     shell_pack_args.push_back("--no-target-vm");
 #endif
     RunResult shell_pack = context.run(tajimari, shell_pack_args);
@@ -794,7 +899,7 @@ void test_pack_modes_and_inspect(TestContext& context) {
     std::string seed_b = context.scratch("seed_b" + context.exe_suffix());
     std::string seed_c = context.scratch("seed_c" + context.exe_suffix());
     std::vector<std::string> seed_base = {"pack", sample};
-#if !defined(__APPLE__)
+#if defined(_WIN32)
     seed_base.push_back("--no-target-vm");
 #endif
     auto pack_seed = [&](const std::string& output, const std::string& seed) {
@@ -819,7 +924,7 @@ void test_pack_modes_and_inspect(TestContext& context) {
                                    tajimari::platform::read_file(sample));
     tajimari::platform::make_executable(input_copy);
     std::vector<std::string> default_name_args = {"pack", input_copy};
-#if !defined(__APPLE__)
+#if defined(_WIN32)
     default_name_args.push_back("--no-target-vm");
 #endif
     RunResult default_name_pack = context.run(tajimari, default_name_args);
@@ -836,7 +941,7 @@ void test_pack_modes_and_inspect(TestContext& context) {
         context.scratch("tampered_payload" + context.exe_suffix());
     std::vector<std::string> pack_args = {"pack", sample, "-o", protected_path,
                                           "--seed", "31337"};
-#if !defined(__APPLE__)
+#if defined(_WIN32)
     pack_args.push_back("--no-target-vm");
 #endif
     RunResult pack = context.run(tajimari, pack_args);
@@ -870,6 +975,196 @@ void test_pack_modes_and_inspect(TestContext& context) {
     check(bad_hash_run.exit_code != 0, "corrupted footer hash fails to launch");
     check(contains(bad_hash_run.err, "Tajimari error"),
           "corrupted footer hash reports error");
+}
+
+void test_sdk_licensing_and_virtual_files(TestContext& context) {
+    const std::string tajimari = context.binary("tajimari");
+    const std::string sample = context.binary("tajimari_sdk_sample");
+    const std::string secret =
+        "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    RunResult hwid = context.run(tajimari, {"license", "hwid"});
+    check(hwid.exit_code == 0 &&
+              !normalize_newlines(hwid.out).empty() &&
+              normalize_newlines(hwid.out).find('\n') != 0,
+          "license hwid prints a hardware identifier");
+
+    RunResult generate = context.run(
+        tajimari, {"license", "generate", "--secret", secret, "--user",
+                   "alice", "--email", "a@example.com", "--data", "0102"});
+    check(generate.exit_code == 0, "license generate exits 0");
+    std::string serial = normalize_newlines(generate.out);
+    while (!serial.empty() && (serial.back() == '\n' || serial.back() == '\r')) {
+        serial.pop_back();
+    }
+    check(serial.rfind("TJ1.", 0) == 0, "license generate prints a serial");
+
+    std::string greeting_path = context.scratch("greeting.txt");
+    const std::string greeting = "virtual-content\n";
+    tajimari::platform::write_file(
+        greeting_path,
+        std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(greeting.data()),
+            greeting.size()));
+
+    std::string protected_path =
+        context.scratch("sdk_protected" + context.exe_suffix());
+    RunResult pack = context.run(
+        tajimari, {"pack", sample, "-o", protected_path, "--seed", "7",
+                   "--license-secret", secret, "--virtual-file",
+                   "greeting.txt=" + greeting_path});
+    if (pack.exit_code != 0) {
+        throw Error("pack SDK sample failed: " + pack.err);
+    }
+    check(contains(pack.out, "licensing"), "SDK pack enables licensing");
+    check(contains(pack.out, "virtual-files"),
+          "SDK pack enables virtual files");
+
+    RunResult inspect = context.run(tajimari, {"inspect", protected_path});
+    check(inspect.exit_code == 0 && contains(inspect.out, "licensing") &&
+              contains(inspect.out, "virtual-files"),
+          "SDK inspect reports licensing and virtual files");
+
+    std::vector<uint8_t> protected_bytes =
+        tajimari::platform::read_file(protected_path);
+    std::string protected_text(protected_bytes.begin(), protected_bytes.end());
+    check(protected_text.find("tajimari-sdk-secret") == std::string::npos,
+          "protected executable hides plaintext string literals");
+    check(protected_text.find("wide-secret") == std::string::npos,
+          "protected executable hides plaintext wide literals");
+    check(protected_text.find("virtual-content") == std::string::npos,
+          "protected executable hides virtual file contents");
+
+    RunResult run = context.run(protected_path, {serial});
+    if (run.exit_code != 0) {
+        throw Error("protected SDK sample failed: exit=" +
+                    std::to_string(run.exit_code) + " stderr=" + run.err);
+    }
+#if defined(__APPLE__) || defined(__linux__)
+    const std::string expected =
+        "protected 1\n"
+        "secret tajimari-sdk-secret\n"
+        "wide wide-secret\n"
+        "hwid 1 1\n"
+        "serial 0 1\n"
+        "user alice a@example.com\n"
+        "data 0102\n"
+        "vfiles 1\n"
+        "vfile greeting.txt 16 7669727475616c2d636f6e74656e740a\n"
+        "offline 1\n";
+    expect_result(run, 0, expected, "", "protected SDK sample with serial");
+#else
+    check(contains(run.out, "secret tajimari-sdk-secret") &&
+              contains(run.out, "wide wide-secret"),
+          "SDK sample decrypts compile-time literals in fallback mode");
+#endif
+
+    RunResult bad = context.run(protected_path, {"NOT-A-VALID-SERIAL"});
+    check(bad.exit_code == 0 && contains(bad.out, "serial 2 1") &&
+              !contains(bad.out, "user alice"),
+          "invalid serial reports INVALID state");
+
+    RunResult no_serial = context.run(protected_path, {});
+    check(no_serial.exit_code == 0 && contains(no_serial.out, "serial 2 1"),
+          "missing serial reports INVALID state");
+
+    // Ed25519 public-key licensing path.
+    RunResult keygen = context.run(
+        tajimari, {"license", "keygen", "--seed",
+                   "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"});
+    check(keygen.exit_code == 0, "license keygen exits 0");
+    std::string keygen_text = normalize_newlines(keygen.out);
+    std::string private_key;
+    std::string public_key;
+    size_t line_start = 0;
+    while (line_start < keygen_text.size()) {
+        size_t line_end = keygen_text.find('\n', line_start);
+        if (line_end == std::string::npos) line_end = keygen_text.size();
+        std::string line = keygen_text.substr(line_start, line_end - line_start);
+        if (line.rfind("private ", 0) == 0) private_key = line.substr(8);
+        if (line.rfind("public ", 0) == 0) public_key = line.substr(7);
+        line_start = line_end + 1;
+    }
+    check(private_key.size() == 64 && public_key.size() == 64 &&
+              public_key ==
+                  "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+          "license keygen derives expected Ed25519 key pair");
+    RunResult ed_generate = context.run(
+        tajimari, {"license", "generate", "--private-key", private_key,
+                   "--user", "bob", "--email", "b@example.com", "--data",
+                   "beef"});
+    check(ed_generate.exit_code == 0, "Ed25519 license generate exits 0");
+    std::string ed_serial = normalize_newlines(ed_generate.out);
+    while (!ed_serial.empty() &&
+           (ed_serial.back() == '\n' || ed_serial.back() == '\r')) {
+        ed_serial.pop_back();
+    }
+    check(ed_serial.rfind("TJE1.", 0) == 0,
+          "Ed25519 license generate prints TJE1 serial");
+
+    std::string ed_path =
+        context.scratch("sdk_protected_ed25519" + context.exe_suffix());
+    RunResult ed_pack = context.run(
+        tajimari, {"pack", sample, "-o", ed_path, "--seed", "8",
+                   "--license-public-key", public_key, "--virtual-file",
+                   "greeting.txt=" + greeting_path});
+    if (ed_pack.exit_code != 0) {
+        throw Error("pack Ed25519 SDK sample failed: " + ed_pack.err);
+    }
+    RunResult ed_run = context.run(ed_path, {ed_serial});
+    if (ed_run.exit_code != 0) {
+        throw Error("protected Ed25519 SDK sample failed: exit=" +
+                    std::to_string(ed_run.exit_code) + " stderr=" + ed_run.err);
+    }
+#if defined(__APPLE__) || defined(__linux__)
+    const std::string ed_expected =
+        "protected 1\n"
+        "secret tajimari-sdk-secret\n"
+        "wide wide-secret\n"
+        "hwid 1 1\n"
+        "serial 0 1\n"
+        "user bob b@example.com\n"
+        "data beef\n"
+        "vfiles 1\n"
+        "vfile greeting.txt 16 7669727475616c2d636f6e74656e740a\n"
+        "offline 1\n";
+    expect_result(ed_run, 0, ed_expected, "", "protected SDK sample with Ed25519 serial");
+#else
+    check(contains(ed_run.out, "secret tajimari-sdk-secret"),
+          "Ed25519 SDK sample runs in fallback mode");
+#endif
+    RunResult ed_bad = context.run(ed_path, {"TJE1.invalid.invalid"});
+    check(ed_bad.exit_code == 0 && contains(ed_bad.out, "serial 2 1"),
+          "invalid Ed25519 serial reports INVALID state");
+}
+
+void test_payload_string_protection(TestContext& context) {
+    const std::string tajimari = context.binary("tajimari");
+    const std::string sample = context.binary("tajimari_fibonacci");
+    std::string protected_path =
+        context.scratch("string_protected" + context.exe_suffix());
+    RunResult pack = context.run(
+        tajimari, {"pack", sample, "-o", protected_path, "--seed", "5",
+                   "--string-protection"});
+    check(pack.exit_code == 0 && contains(pack.out, "string-protected"),
+          "pack enables string protection");
+
+    std::vector<uint8_t> protected_bytes =
+        tajimari::platform::read_file(protected_path);
+    tajimari::pack::Unpacked unpacked = tajimari::pack::unpack(protected_bytes);
+    std::string stored(unpacked.payload.begin(), unpacked.payload.end());
+    check(stored.find("fib_iterative(") == std::string::npos,
+          "stored payload does not contain plaintext string literals");
+
+    tajimari::runtime::Extracted extracted =
+        tajimari::runtime::extract_config(unpacked.payload);
+    check(!extracted.config.string_ranges.empty(),
+          "string protection stores protected ranges in runtime config");
+    tajimari::runtime::apply_payload_protection(extracted.payload,
+                                                extracted.config);
+    std::string restored(extracted.payload.begin(), extracted.payload.end());
+    check(restored.find("fib_iterative(") != std::string::npos,
+          "runtime config restores protected string literals");
 }
 
 void test_crafted_bundle_rejection(TestContext& context) {
@@ -948,6 +1243,9 @@ int main(int argc, char** argv) {
             {"vm tools", test_vm_tools},
             {"pack and run samples", test_pack_and_run_samples},
             {"pack modes and inspect", test_pack_modes_and_inspect},
+            {"sdk licensing and virtual files",
+             test_sdk_licensing_and_virtual_files},
+            {"payload string protection", test_payload_string_protection},
             {"crafted bundle rejection", test_crafted_bundle_rejection},
         };
         for (const TestCase& test_case : cases) {
