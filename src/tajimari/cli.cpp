@@ -362,7 +362,8 @@ int command_pack(const std::vector<std::string>& args,
             // decrypted payload cannot be disassembled back to the source.
             uint64_t scrub_seed = target_seed != 0 ? target_seed : random_u64();
             try {
-                targetvm::scrub_user_code(payload_target, info, scrub_seed);
+                targetvm::scrub_user_code(payload_target, info, scrub_seed,
+                                          translation.preserved_ranges);
                 // The original initializer code has just been erased; stop the
                 // OS loader from calling it and let the VM run initializers.
                 targetvm::neutralize_init_arrays(payload_target, info);

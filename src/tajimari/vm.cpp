@@ -2,16 +2,19 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <numeric>
 #include <random>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -2471,6 +2474,250 @@ void transform_instruction_fields(uint64_t key, uint32_t index,
         static_cast<uint8_t>(third >> 8));
 }
 
+std::mutex atomic_fallback_mutex;
+
+template <typename T>
+bool atomic_is_aligned(const void* pointer) {
+    return (reinterpret_cast<uintptr_t>(pointer) %
+            std::atomic_ref<T>::required_alignment) == 0;
+}
+
+template <typename T>
+uint64_t atomic_load_value(uint8_t* raw_pointer) {
+    if (atomic_is_aligned<T>(raw_pointer)) {
+        std::atomic_ref<T> ref(*reinterpret_cast<T*>(raw_pointer));
+        return static_cast<uint64_t>(ref.load(std::memory_order_seq_cst));
+    }
+    std::lock_guard<std::mutex> lock(atomic_fallback_mutex);
+    T value{};
+    std::memcpy(&value, raw_pointer, sizeof(T));
+    return static_cast<uint64_t>(value);
+}
+
+template <typename T>
+void atomic_store_value(uint8_t* raw_pointer, uint64_t value) {
+    T typed = static_cast<T>(value);
+    if (atomic_is_aligned<T>(raw_pointer)) {
+        std::atomic_ref<T> ref(*reinterpret_cast<T*>(raw_pointer));
+        ref.store(typed, std::memory_order_seq_cst);
+        return;
+    }
+    std::lock_guard<std::mutex> lock(atomic_fallback_mutex);
+    std::memcpy(raw_pointer, &typed, sizeof(T));
+}
+
+template <typename T>
+uint64_t atomic_clr_value(T* pointer, uint64_t argument) {
+    std::atomic_ref<T> ref(*pointer);
+    T operand = static_cast<T>(argument);
+    while (true) {
+        T current = ref.load(std::memory_order_seq_cst);
+        T desired = static_cast<T>(current & ~operand);
+        if (desired == current) {
+            return static_cast<uint64_t>(current);
+        }
+        if (ref.compare_exchange_weak(current, desired,
+                                      std::memory_order_seq_cst)) {
+            return static_cast<uint64_t>(current);
+        }
+    }
+}
+
+template <typename T>
+uint64_t atomic_maxmin_value(T* pointer, uint64_t argument, bool is_max,
+                             bool signed_compare) {
+    using Signed = std::conditional_t<
+        sizeof(T) == 1, int8_t,
+        std::conditional_t<sizeof(T) == 2, int16_t,
+            std::conditional_t<sizeof(T) == 4, int32_t, int64_t>>>;
+    std::atomic_ref<T> ref(*pointer);
+    T operand = static_cast<T>(argument);
+    while (true) {
+        T current = ref.load(std::memory_order_seq_cst);
+        bool take = false;
+        if (signed_compare) {
+            Signed current_signed = static_cast<Signed>(current);
+            Signed operand_signed = static_cast<Signed>(operand);
+            take = is_max ? operand_signed > current_signed
+                          : operand_signed < current_signed;
+        } else {
+            take = is_max ? operand > current : operand < current;
+        }
+        T desired = take ? operand : current;
+        if (desired == current) {
+            return static_cast<uint64_t>(current);
+        }
+        if (ref.compare_exchange_weak(current, desired,
+                                      std::memory_order_seq_cst)) {
+            return static_cast<uint64_t>(current);
+        }
+    }
+}
+
+template <typename T>
+uint64_t atomic_rmw_value(uint8_t* raw_pointer, uint64_t argument,
+                          uint64_t operation) {
+    T operand = static_cast<T>(argument);
+    if (!atomic_is_aligned<T>(raw_pointer)) {
+        using Signed = std::conditional_t<
+            sizeof(T) == 1, int8_t,
+            std::conditional_t<sizeof(T) == 2, int16_t,
+                std::conditional_t<sizeof(T) == 4, int32_t, int64_t>>>;
+        std::lock_guard<std::mutex> lock(atomic_fallback_mutex);
+        T current{};
+        std::memcpy(&current, raw_pointer, sizeof(T));
+        T next = current;
+        switch (operation) {
+            case ext::AtomicLoad: return static_cast<uint64_t>(current);
+            case ext::AtomicStore:
+                std::memcpy(raw_pointer, &operand, sizeof(T));
+                return 0;
+            case ext::AtomicAdd: next = static_cast<T>(current + operand); break;
+            case ext::AtomicSub: next = static_cast<T>(current - operand); break;
+            case ext::AtomicAnd: next = static_cast<T>(current & operand); break;
+            case ext::AtomicOr:  next = static_cast<T>(current | operand); break;
+            case ext::AtomicXor: next = static_cast<T>(current ^ operand); break;
+            case ext::AtomicClr: next = static_cast<T>(current & ~operand); break;
+            case ext::AtomicMaxS:
+                next = static_cast<Signed>(operand) > static_cast<Signed>(current)
+                    ? operand : current;
+                break;
+            case ext::AtomicMinS:
+                next = static_cast<Signed>(operand) < static_cast<Signed>(current)
+                    ? operand : current;
+                break;
+            case ext::AtomicMinU: next = operand < current ? operand : current; break;
+            case ext::AtomicMaxU: next = operand > current ? operand : current; break;
+            case ext::AtomicSwap: next = operand; break;
+            default:
+                throw Error("invalid atomic read-modify-write operation");
+        }
+        std::memcpy(raw_pointer, &next, sizeof(T));
+        return static_cast<uint64_t>(current);
+    }
+    T* pointer = reinterpret_cast<T*>(raw_pointer);
+    std::atomic_ref<T> ref(*pointer);
+    switch (operation) {
+        case ext::AtomicLoad:
+            return static_cast<uint64_t>(ref.load(std::memory_order_seq_cst));
+        case ext::AtomicStore:
+            ref.store(operand, std::memory_order_seq_cst);
+            return 0;
+        case ext::AtomicAdd:
+            return static_cast<uint64_t>(
+                ref.fetch_add(operand, std::memory_order_seq_cst));
+        case ext::AtomicSub:
+            return static_cast<uint64_t>(
+                ref.fetch_sub(operand, std::memory_order_seq_cst));
+        case ext::AtomicAnd:
+            return static_cast<uint64_t>(
+                ref.fetch_and(operand, std::memory_order_seq_cst));
+        case ext::AtomicOr:
+            return static_cast<uint64_t>(
+                ref.fetch_or(operand, std::memory_order_seq_cst));
+        case ext::AtomicXor:
+            return static_cast<uint64_t>(
+                ref.fetch_xor(operand, std::memory_order_seq_cst));
+        case ext::AtomicClr:
+            return atomic_clr_value(pointer, argument);
+        case ext::AtomicMaxS:
+            return atomic_maxmin_value(pointer, argument, true, true);
+        case ext::AtomicMinS:
+            return atomic_maxmin_value(pointer, argument, false, true);
+        case ext::AtomicMinU:
+            return atomic_maxmin_value(pointer, argument, false, false);
+        case ext::AtomicMaxU:
+            return atomic_maxmin_value(pointer, argument, true, false);
+        case ext::AtomicSwap:
+            return static_cast<uint64_t>(
+                ref.exchange(operand, std::memory_order_seq_cst));
+        default:
+            throw Error("invalid atomic read-modify-write operation");
+    }
+}
+
+template <typename T>
+uint64_t atomic_cas_value(uint8_t* raw_pointer, uint64_t expected,
+                          uint64_t desired) {
+    T expected_value = static_cast<T>(expected);
+    T desired_value = static_cast<T>(desired);
+    if (!atomic_is_aligned<T>(raw_pointer)) {
+        std::lock_guard<std::mutex> lock(atomic_fallback_mutex);
+        T current{};
+        std::memcpy(&current, raw_pointer, sizeof(T));
+        if (current == expected_value) {
+            std::memcpy(raw_pointer, &desired_value, sizeof(T));
+        }
+        return static_cast<uint64_t>(current);
+    }
+    std::atomic_ref<T> ref(*reinterpret_cast<T*>(raw_pointer));
+    ref.compare_exchange_strong(expected_value, desired_value,
+                                std::memory_order_seq_cst);
+    // On success expected_value retains the compared value (which equals the
+    // old memory value); on failure compare_exchange updates it to the actual
+    // old value. Either way it is the pre-operation memory value.
+    return static_cast<uint64_t>(expected_value);
+}
+
+std::mutex atomic_pair_mutex;
+
+template <typename T>
+void atomic_pair_load(uint8_t* raw_pointer,
+                      uint64_t& low_value, uint64_t& high_value) {
+    std::lock_guard<std::mutex> lock(atomic_pair_mutex);
+    if (atomic_is_aligned<T>(raw_pointer)) {
+        T* typed = reinterpret_cast<T*>(raw_pointer);
+        std::atomic_ref<T> low_ref(typed[0]);
+        std::atomic_ref<T> high_ref(typed[1]);
+        low_value = static_cast<uint64_t>(low_ref.load(std::memory_order_seq_cst));
+        high_value = static_cast<uint64_t>(high_ref.load(std::memory_order_seq_cst));
+    } else {
+        T lo{}, hi{};
+        std::memcpy(&lo, raw_pointer, sizeof(T));
+        std::memcpy(&hi, raw_pointer + sizeof(T), sizeof(T));
+        low_value = static_cast<uint64_t>(lo);
+        high_value = static_cast<uint64_t>(hi);
+    }
+}
+
+template <typename T>
+bool atomic_pair_cas(uint8_t* raw_pointer,
+                     uint64_t expected_low, uint64_t expected_high,
+                     uint64_t desired_low, uint64_t desired_high,
+                     uint64_t& actual_low, uint64_t& actual_high) {
+    std::lock_guard<std::mutex> lock(atomic_pair_mutex);
+    if (atomic_is_aligned<T>(raw_pointer)) {
+        T* typed = reinterpret_cast<T*>(raw_pointer);
+        std::atomic_ref<T> low_ref(typed[0]);
+        std::atomic_ref<T> high_ref(typed[1]);
+        T current_low = low_ref.load(std::memory_order_seq_cst);
+        T current_high = high_ref.load(std::memory_order_seq_cst);
+        actual_low = static_cast<uint64_t>(current_low);
+        actual_high = static_cast<uint64_t>(current_high);
+        if (current_low != static_cast<T>(expected_low) ||
+            current_high != static_cast<T>(expected_high)) {
+            return false;
+        }
+        low_ref.store(static_cast<T>(desired_low), std::memory_order_seq_cst);
+        high_ref.store(static_cast<T>(desired_high), std::memory_order_seq_cst);
+        return true;
+    }
+    T current_low{}, current_high{};
+    std::memcpy(&current_low, raw_pointer, sizeof(T));
+    std::memcpy(&current_high, raw_pointer + sizeof(T), sizeof(T));
+    actual_low = static_cast<uint64_t>(current_low);
+    actual_high = static_cast<uint64_t>(current_high);
+    if (current_low != static_cast<T>(expected_low) ||
+        current_high != static_cast<T>(expected_high)) {
+        return false;
+    }
+    T new_low = static_cast<T>(desired_low);
+    T new_high = static_cast<T>(desired_high);
+    std::memcpy(raw_pointer, &new_low, sizeof(T));
+    std::memcpy(raw_pointer + sizeof(T), &new_high, sizeof(T));
+    return true;
+}
+
 }  // namespace
 
 void seal_program(Program& program, uint64_t key) {
@@ -3490,7 +3737,226 @@ uint64_t execute_from(const Program& program,
                     }
                 };
                 uint64_t sel = instruction.immediate;
-                if (sel == ext::AddSS || sel == ext::SubSS ||
+                if (sel >= ext::AtomicBase &&
+                    sel < ext::AtomicBase +
+                          ext::AtomicOpCount * ext::AtomicWidthCount) {
+                    uint64_t relative = sel - ext::AtomicBase;
+                    uint64_t operation = relative / ext::AtomicWidthCount;
+                    unsigned width_index =
+                        static_cast<unsigned>(relative % ext::AtomicWidthCount);
+                    uint64_t width_bytes = uint64_t{1} << width_index;
+                    uint64_t width_mask =
+                        width_bytes * 8ULL == 64ULL ? ~0ULL
+                        : ((uint64_t{1} << (width_bytes * 8ULL)) - 1ULL);
+
+                    auto atomic_pointer = [&](uint64_t address,
+                                              uint64_t bytes) -> uint8_t* {
+                        uint64_t offset = checked_memory_address(address, bytes);
+                        return memory != nullptr
+                            ? memory->data + offset
+                            : reinterpret_cast<uint8_t*>(
+                                static_cast<uintptr_t>(address));
+                    };
+                    auto atomic_load_for = [&](uint64_t address,
+                                               uint64_t bytes) -> uint64_t {
+                        uint8_t* pointer = atomic_pointer(address, bytes);
+                        switch (bytes) {
+                            case 1: return atomic_load_value<uint8_t>(pointer);
+                            case 2: return atomic_load_value<uint16_t>(pointer);
+                            case 4: return atomic_load_value<uint32_t>(pointer);
+                            default: return atomic_load_value<uint64_t>(pointer);
+                        }
+                    };
+                    auto atomic_store_for = [&](uint64_t address, uint64_t bytes,
+                                                uint64_t value) {
+                        uint8_t* pointer = atomic_pointer(address, bytes);
+                        switch (bytes) {
+                            case 1: atomic_store_value<uint8_t>(pointer, value); break;
+                            case 2: atomic_store_value<uint16_t>(pointer, value); break;
+                            case 4: atomic_store_value<uint32_t>(pointer, value); break;
+                            default: atomic_store_value<uint64_t>(pointer, value); break;
+                        }
+                    };
+                    auto atomic_rmw_for = [&](uint64_t address, uint64_t bytes,
+                                              uint64_t argument,
+                                              uint64_t op) -> uint64_t {
+                        uint8_t* pointer = atomic_pointer(address, bytes);
+                        switch (bytes) {
+                            case 1: return atomic_rmw_value<uint8_t>(pointer, argument, op);
+                            case 2: return atomic_rmw_value<uint16_t>(pointer, argument, op);
+                            case 4: return atomic_rmw_value<uint32_t>(pointer, argument, op);
+                            default: return atomic_rmw_value<uint64_t>(pointer, argument, op);
+                        }
+                    };
+                    auto atomic_cas_for = [&](uint64_t address, uint64_t bytes,
+                                              uint64_t expected,
+                                              uint64_t desired) -> uint64_t {
+                        uint8_t* pointer = atomic_pointer(address, bytes);
+                        switch (bytes) {
+                            case 1: return atomic_cas_value<uint8_t>(
+                                pointer, expected, desired);
+                            case 2: return atomic_cas_value<uint16_t>(
+                                pointer, expected, desired);
+                            case 4: return atomic_cas_value<uint32_t>(
+                                pointer, expected, desired);
+                            default: return atomic_cas_value<uint64_t>(
+                                pointer, expected, desired);
+                        }
+                    };
+                    auto atomic_pair_load_for = [&](uint64_t address,
+                                                    uint64_t bytes,
+                                                    uint64_t& low_value,
+                                                    uint64_t& high_value) {
+                        uint8_t* pointer = atomic_pointer(address, bytes * 2ULL);
+                        switch (bytes) {
+                            case 1: atomic_pair_load<uint8_t>(
+                                pointer, low_value, high_value); break;
+                            case 2: atomic_pair_load<uint16_t>(
+                                pointer, low_value, high_value); break;
+                            case 4: atomic_pair_load<uint32_t>(
+                                pointer, low_value, high_value); break;
+                            default: atomic_pair_load<uint64_t>(
+                                pointer, low_value, high_value); break;
+                        }
+                    };
+                    auto atomic_pair_cas_for = [&](uint64_t address,
+                                                   uint64_t bytes,
+                                                   uint64_t expected_low,
+                                                   uint64_t expected_high,
+                                                   uint64_t desired_low,
+                                                   uint64_t desired_high,
+                                                   uint64_t& actual_low,
+                                                   uint64_t& actual_high) -> bool {
+                        uint8_t* pointer = atomic_pointer(address, bytes * 2ULL);
+                        switch (bytes) {
+                            case 1: return atomic_pair_cas<uint8_t>(
+                                pointer, expected_low, expected_high,
+                                desired_low, desired_high,
+                                actual_low, actual_high);
+                            case 2: return atomic_pair_cas<uint16_t>(
+                                pointer, expected_low, expected_high,
+                                desired_low, desired_high,
+                                actual_low, actual_high);
+                            case 4: return atomic_pair_cas<uint32_t>(
+                                pointer, expected_low, expected_high,
+                                desired_low, desired_high,
+                                actual_low, actual_high);
+                            default: return atomic_pair_cas<uint64_t>(
+                                pointer, expected_low, expected_high,
+                                desired_low, desired_high,
+                                actual_low, actual_high);
+                        }
+                    };
+                    auto get_aux = [&](uint8_t index) -> uint64_t {
+                        return index < registers.size() ? registers[index] : 0ULL;
+                    };
+                    auto set_aux = [&](uint8_t index, uint64_t value) {
+                        if (index < registers.size()) {
+                            registers[index] = value;
+                        }
+                    };
+
+                    if (operation == ext::AtomicFence) {
+                        std::atomic_thread_fence(std::memory_order_seq_cst);
+                    } else if (operation == ext::AtomicLoad) {
+                        uint64_t address = pop_stack();
+                        stack.push_back(atomic_load_for(address, width_bytes));
+                    } else if (operation == ext::AtomicStore) {
+                        uint64_t value = pop_stack();
+                        uint64_t address = pop_stack();
+                        atomic_store_for(address, width_bytes, value);
+                    } else if (operation == ext::AtomicCas) {
+                        uint64_t desired = pop_stack();
+                        uint64_t expected = pop_stack();
+                        uint64_t address = pop_stack();
+                        stack.push_back(atomic_cas_for(
+                            address, width_bytes, expected & width_mask,
+                            desired & width_mask));
+                    } else if (operation == ext::AtomicCasPair) {
+                        uint64_t desired_high = pop_stack();
+                        uint64_t desired_low = pop_stack();
+                        uint64_t expected_high = pop_stack();
+                        uint64_t expected_low = pop_stack();
+                        uint64_t address = pop_stack();
+                        uint64_t actual_low = 0;
+                        uint64_t actual_high = 0;
+                        bool success = atomic_pair_cas_for(
+                            address, width_bytes, expected_low & width_mask,
+                            expected_high & width_mask,
+                            desired_low & width_mask,
+                            desired_high & width_mask,
+                            actual_low, actual_high);
+                        stack.push_back(actual_low & width_mask);
+                        stack.push_back(actual_high & width_mask);
+                        stack.push_back(success ? 1ULL : 0ULL);
+                    } else if (operation == ext::AtomicReserveLoad) {
+                        uint64_t address = pop_stack();
+                        uint64_t value = atomic_load_for(address, width_bytes);
+                        set_aux(aux::ATOMIC_RESERVE_ADDR, address);
+                        set_aux(aux::ATOMIC_RESERVE_LOW, value & width_mask);
+                        set_aux(aux::ATOMIC_RESERVE_HIGH, 0);
+                        set_aux(aux::ATOMIC_RESERVE_VALID, 1);
+                        stack.push_back(value & width_mask);
+                    } else if (operation == ext::AtomicExclusiveStore) {
+                        uint64_t desired = pop_stack();
+                        uint64_t address = pop_stack();
+                        uint64_t valid = get_aux(aux::ATOMIC_RESERVE_VALID);
+                        uint64_t reserved_address =
+                            get_aux(aux::ATOMIC_RESERVE_ADDR);
+                        uint64_t expected =
+                            get_aux(aux::ATOMIC_RESERVE_LOW) & width_mask;
+                        uint64_t status = 1;
+                        if (valid != 0 && reserved_address == address) {
+                            uint64_t old = atomic_cas_for(
+                                address, width_bytes, expected,
+                                desired & width_mask);
+                            status = (old & width_mask) == expected ? 0ULL : 1ULL;
+                        }
+                        set_aux(aux::ATOMIC_RESERVE_VALID, 0);
+                        stack.push_back(status);
+                    } else if (operation == ext::AtomicReserveLoadPair) {
+                        uint64_t address = pop_stack();
+                        uint64_t low_value = 0;
+                        uint64_t high_value = 0;
+                        atomic_pair_load_for(address, width_bytes,
+                                             low_value, high_value);
+                        set_aux(aux::ATOMIC_RESERVE_ADDR, address);
+                        set_aux(aux::ATOMIC_RESERVE_LOW, low_value & width_mask);
+                        set_aux(aux::ATOMIC_RESERVE_HIGH, high_value & width_mask);
+                        set_aux(aux::ATOMIC_RESERVE_VALID, 1);
+                        stack.push_back(low_value & width_mask);
+                        stack.push_back(high_value & width_mask);
+                    } else if (operation == ext::AtomicExclusiveStorePair) {
+                        uint64_t desired_high = pop_stack();
+                        uint64_t desired_low = pop_stack();
+                        uint64_t address = pop_stack();
+                        uint64_t valid = get_aux(aux::ATOMIC_RESERVE_VALID);
+                        uint64_t reserved_address =
+                            get_aux(aux::ATOMIC_RESERVE_ADDR);
+                        uint64_t expected_low =
+                            get_aux(aux::ATOMIC_RESERVE_LOW) & width_mask;
+                        uint64_t expected_high =
+                            get_aux(aux::ATOMIC_RESERVE_HIGH) & width_mask;
+                        bool success = false;
+                        if (valid != 0 && reserved_address == address) {
+                            uint64_t actual_low = 0;
+                            uint64_t actual_high = 0;
+                            success = atomic_pair_cas_for(
+                                address, width_bytes, expected_low,
+                                expected_high, desired_low & width_mask,
+                                desired_high & width_mask,
+                                actual_low, actual_high);
+                        }
+                        set_aux(aux::ATOMIC_RESERVE_VALID, 0);
+                        stack.push_back(success ? 0ULL : 1ULL);
+                    } else {
+                        uint64_t argument = pop_stack();
+                        uint64_t address = pop_stack();
+                        stack.push_back(atomic_rmw_for(
+                            address, width_bytes, argument & width_mask,
+                            operation));
+                    }
+                } else if (sel == ext::AddSS || sel == ext::SubSS ||
                     sel == ext::MulSS || sel == ext::DivSS ||
                     sel == ext::MinSS || sel == ext::MaxSS) {
                     uint64_t b = pop_stack();

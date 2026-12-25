@@ -471,6 +471,15 @@ std::vector<SampleSpec> sample_specs() {
          ""});
     specs.push_back(std::move(stress_sample));
 
+    SampleSpec atomic_simd_sample;
+    atomic_simd_sample.name = "atomic_simd";
+    atomic_simd_sample.cases.push_back(
+        {{}, false, "", 0,
+         "atomic_simd 267473272 14690178869636340641 308 739.2500 630.5552 "
+         "16970606239824979542 60216\n",
+         ""});
+    specs.push_back(std::move(atomic_simd_sample));
+
     return specs;
 }
 

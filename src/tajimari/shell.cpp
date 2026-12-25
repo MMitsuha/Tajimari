@@ -602,52 +602,49 @@ public:
     }
 
     void invoke(uint64_t host_address, std::vector<uint64_t>& registers) const override {
-        // If the call target is a virtualized user function, execute its VM
-        // program entry instead of invoking native target machine code.
-        if (program_ != nullptr && function_entries_ != nullptr &&
-            host_address >= image_base) {
-            uint64_t offset = host_address - image_base;
-            auto it = function_entries_->find(offset);
-            if (it != function_entries_->end()) {
-                size_t& depth = thread_recursion_depth();
-                if (depth >= 512) {
-                    throw Error("VM native bridge recursion depth exceeded");
-                }
-                uint64_t budget = current_step_budget();
-                std::vector<uint64_t> callee_registers;
-                uint64_t used_steps = 0;
-                ++depth;
-                uint64_t result = 0;
-                // x86-64 CALL pushes a return address that the VM does not
-                // emulate as a native call. Synthesize the 8-byte return slot
-                // so the callee sees the SysV/Windows stack layout (RSP % 16
-                // == 8 at entry, stack arguments at RSP+8 after the return
-                // address), then restore the caller's RSP on return.
-                uint64_t caller_rsp = 0;
-                if (architecture_ == binary::Architecture::X86_64 &&
-                    registers.size() > 4 && registers[4] > 8) {
-                    caller_rsp = registers[4];
-                    registers[4] = caller_rsp - 8;
-                }
-                try {
-                    result = vm::execute_from(
-                        *program_, it->second, registers, nullptr,
-                        budget, this, &callee_registers, &used_steps);
-                } catch (...) {
-                    --depth;
-                    throw;
-                }
-                --depth;
-                consume_step_budget(used_steps);
-                // Propagate all guest-visible integer and vector registers so
-                // FP arguments and return values survive recursive VM calls.
-                propagate_guest_registers(registers, callee_registers);
-                if (caller_rsp != 0) {
-                    registers[4] = caller_rsp;
-                }
-                registers[0] = result;
-                return;
+        // If the call target is a virtualized user function (or one of our
+        // own callback trampolines patched into a vtable/data table), execute
+        // its VM program entry directly instead of taking a native detour.
+        uint32_t vm_target = 0;
+        if (resolve_vm_entry(host_address, &vm_target)) {
+            size_t& depth = thread_recursion_depth();
+            if (depth >= 512) {
+                throw Error("VM native bridge recursion depth exceeded");
             }
+            uint64_t budget = current_step_budget();
+            std::vector<uint64_t> callee_registers;
+            uint64_t used_steps = 0;
+            ++depth;
+            uint64_t result = 0;
+            // x86-64 CALL pushes a return address that the VM does not
+            // emulate as a native call. Synthesize the 8-byte return slot
+            // so the callee sees the SysV/Windows stack layout (RSP % 16
+            // == 8 at entry, stack arguments at RSP+8 after the return
+            // address), then restore the caller's RSP on return.
+            uint64_t caller_rsp = 0;
+            if (architecture_ == binary::Architecture::X86_64 &&
+                registers.size() > 4 && registers[4] > 8) {
+                caller_rsp = registers[4];
+                registers[4] = caller_rsp - 8;
+            }
+            try {
+                result = vm::execute_from(
+                    *program_, vm_target, registers, nullptr,
+                    budget, this, &callee_registers, &used_steps);
+            } catch (...) {
+                --depth;
+                throw;
+            }
+            --depth;
+            consume_step_budget(used_steps);
+            // Propagate all guest-visible integer and vector registers so
+            // FP arguments and return values survive recursive VM calls.
+            propagate_guest_registers(registers, callee_registers);
+            if (caller_rsp != 0) {
+                registers[4] = caller_rsp;
+            }
+            registers[0] = result;
+            return;
         }
 
         if (architecture_ == binary::Architecture::ARM_64) {
@@ -1036,6 +1033,130 @@ public:
         }
     }
 
+    // Redirects relocated function pointers in the loaded payload's data
+    // sections (C++ vtables in .data.rel.ro / __DATA_CONST,__const / .rdata
+    // and global callback tables in .data / __DATA,__data) to permanent JIT
+    // callback trampolines. Native libraries (such as libstdc++'s std::thread
+    // worker dispatcher) can then invoke virtual methods on scrubbed target
+    // code asynchronously across threads, while VM-to-VM calls still resolve
+    // directly back to the VM via resolve_vm_entry().
+    void redirect_image_data_callbacks(const binary::BinaryInfo& info) const {
+        if (program_ == nullptr || function_entries_ == nullptr) {
+            return;
+        }
+        auto should_scan_section = [&](const binary::Section& section) -> bool {
+            if (section.executable || section.size < sizeof(uint64_t)) {
+                return false;
+            }
+            if (info.format == binary::Format::ELF) {
+                return section.name == ".data.rel.ro" ||
+                       section.name == ".data.rel.ro.local" ||
+                       section.name == ".data";
+            }
+            if (info.format == binary::Format::MachO) {
+                // __TEXT,__const has section.executable == true (from __TEXT
+                // initprot), while __DATA_CONST,__const and __DATA,__data are
+                // non-executable.
+                return section.name == "__const" || section.name == "__data";
+            }
+            if (info.format == binary::Format::PE) {
+                return section.name == ".rdata" || section.name == ".data";
+            }
+            return false;
+        };
+
+        constexpr size_t kChunkBytes = 4096;
+        std::array<uint8_t, kChunkBytes> buffer{};
+        for (const binary::Section& section : info.sections) {
+            if (!should_scan_section(section) ||
+                section.address < info.image_base) {
+                continue;
+            }
+            uint64_t relative = section.address - info.image_base;
+            if (relative > UINT64_MAX - image_base) {
+                continue;
+            }
+            uint64_t start = image_base + relative;
+            uint64_t align_pad = (8U - (start & 7U)) & 7U;
+            if (align_pad >= section.size) {
+                continue;
+            }
+            uint64_t cursor = start + align_pad;
+            uint64_t remaining = (section.size - align_pad) & ~uint64_t{7};
+            while (remaining >= sizeof(uint64_t)) {
+                size_t chunk = static_cast<size_t>(
+                    std::min<uint64_t>(remaining, kChunkBytes));
+                chunk &= ~size_t{7};
+                if (chunk < sizeof(uint64_t)) {
+                    break;
+                }
+                platform::MemoryRegionInfo region;
+                if (!platform::query_memory_region(
+                        reinterpret_cast<const void*>(
+                            static_cast<uintptr_t>(cursor)),
+                        &region) ||
+                    !region.readable || region.executable) {
+                    cursor += chunk;
+                    remaining -= chunk;
+                    continue;
+                }
+                uint64_t region_end = region.base + region.size;
+                if (region_end <= cursor || cursor < region.base) {
+                    cursor += chunk;
+                    remaining -= chunk;
+                    continue;
+                }
+                size_t readable = static_cast<size_t>(
+                    std::min<uint64_t>(chunk, region_end - cursor));
+                readable &= ~size_t{7};
+                if (readable < sizeof(uint64_t)) {
+                    cursor += chunk;
+                    remaining -= chunk;
+                    continue;
+                }
+                size_t copied = platform::safe_read_memory(
+                    reinterpret_cast<const void*>(
+                        static_cast<uintptr_t>(cursor)),
+                    buffer.data(), readable);
+                copied &= ~size_t{7};
+                uint8_t* base = reinterpret_cast<uint8_t*>(
+                    static_cast<uintptr_t>(cursor));
+                for (size_t offset = 0; offset + sizeof(uint64_t) <= copied;
+                     offset += sizeof(uint64_t)) {
+                    uint64_t value = 0;
+                    std::memcpy(&value, buffer.data() + offset, sizeof(value));
+                    if (value < image_base) {
+                        continue;
+                    }
+                    uint64_t image_offset = value - image_base;
+                    auto it = function_entries_->find(image_offset);
+                    if (it == function_entries_->end()) {
+                        continue;
+                    }
+                    void* stub = ensure_callback_stub(
+                        image_offset, it->second, /*allow_shared_page=*/true);
+                    if (stub == nullptr) {
+                        continue;
+                    }
+                    uint64_t stub_address = reinterpret_cast<uint64_t>(stub);
+                    if (stub_address == value) {
+                        continue;
+                    }
+                    uint8_t* slot = base + offset;
+                    platform::MemoryWriteScope scope;
+                    if (!platform::begin_memory_write(
+                            slot, sizeof(uint64_t), &scope)) {
+                        continue;
+                    }
+                    std::memcpy(slot, &stub_address, sizeof(stub_address));
+                    platform::end_memory_write(scope);
+                }
+                cursor += readable;
+                remaining -= readable;
+            }
+        }
+    }
+
     ~HostNativeBridge() override {
         for (const CallbackPage& page : callback_pages_) {
             platform::free_executable_code(page.code, page.size);
@@ -1337,6 +1458,28 @@ private:
 #endif
     }
 
+    bool resolve_vm_entry(uint64_t host_address, uint32_t* vm_entry) const {
+        if (program_ == nullptr || function_entries_ == nullptr) {
+            return false;
+        }
+        if (host_address >= image_base) {
+            auto it = function_entries_->find(host_address - image_base);
+            if (it != function_entries_->end()) {
+                *vm_entry = it->second;
+                return true;
+            }
+        }
+        if (has_callback_stubs_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            auto stub_it = callback_stub_entries_.find(host_address);
+            if (stub_it != callback_stub_entries_.end()) {
+                *vm_entry = stub_it->second;
+                return true;
+            }
+        }
+        return false;
+    }
+
     uint64_t redirect_callback(uint64_t value) const {
         if (program_ == nullptr || function_entries_ == nullptr) {
             return value;
@@ -1353,7 +1496,8 @@ private:
         return stub == nullptr ? value : reinterpret_cast<uint64_t>(stub);
     }
 
-    void* ensure_callback_stub(uint64_t image_offset, uint32_t vm_entry) const {
+    void* ensure_callback_stub(uint64_t image_offset, uint32_t vm_entry,
+                               bool allow_shared_page = false) const {
         std::lock_guard<std::mutex> lock(state_mutex_);
         auto found = callback_stubs_.find(image_offset);
         if (found != callback_stubs_.end()) {
@@ -1362,25 +1506,43 @@ private:
 #if !defined(__aarch64__) && !defined(_M_ARM64) && \
     !defined(__x86_64__) && !defined(_M_X64)
         (void)vm_entry;
+        (void)allow_shared_page;
         return nullptr;
 #else
         constexpr size_t kStubStride = 512;
-        constexpr size_t kPageSize = 64U * 1024U;
+        constexpr size_t kSharedPageSize = 64U * 1024U;
+        constexpr size_t kDedicatedPageSize = 4096;
+        // On Apple Silicon (MAP_JIT), pthread_jit_write_protect_np is
+        // per-thread so appending to a shared executable page is always
+        // thread-safe. On Linux/Windows/x86-64 macOS, mprotect/VirtualProtect
+        // is process-wide, so only share pages during single-threaded load
+        // setup (allow_shared_page == true); lazy runtime stubs get a fresh
+        // dedicated page sealed once so concurrent threads never hit NX.
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(_M_ARM64))
+        const bool can_share_page = true;
+#else
+        const bool can_share_page = allow_shared_page;
+#endif
         CallbackPage* page = nullptr;
-        for (CallbackPage& candidate : callback_pages_) {
-            if (candidate.used + kStubStride <= candidate.size) {
-                page = &candidate;
-                break;
+        bool fresh_page = false;
+        if (can_share_page) {
+            for (CallbackPage& candidate : callback_pages_) {
+                if (candidate.used + kStubStride <= candidate.size) {
+                    page = &candidate;
+                    break;
+                }
             }
         }
         if (page == nullptr) {
-            void* memory = platform::allocate_executable_code(kPageSize);
+            size_t alloc_size =
+                can_share_page ? kSharedPageSize : kDedicatedPageSize;
+            void* memory = platform::allocate_executable_code(alloc_size);
             if (memory == nullptr) {
                 return nullptr;
             }
-            platform::seal_executable_code(memory, kPageSize);
-            callback_pages_.push_back(CallbackPage{memory, kPageSize, 0});
+            callback_pages_.push_back(CallbackPage{memory, alloc_size, 0});
             page = &callback_pages_.back();
+            fresh_page = true;
         }
 
         callback_targets_.push_back(CallbackTarget{this, vm_entry});
@@ -1393,13 +1555,22 @@ private:
         }
         uint8_t* destination =
             static_cast<uint8_t*>(page->code) + page->used;
-        platform::set_executable_code_writable(page->code, page->size, true);
+        if (!fresh_page) {
+            platform::set_executable_code_writable(page->code, page->size, true);
+        }
         for (size_t i = 0; i < code.size(); ++i) {
             destination[i] = code[i];
         }
-        platform::set_executable_code_writable(page->code, page->size, false);
-        page->used += kStubStride;
+        if (fresh_page) {
+            platform::seal_executable_code(page->code, page->size);
+        } else {
+            platform::set_executable_code_writable(page->code, page->size, false);
+        }
+        page->used += can_share_page ? kStubStride : page->size;
         callback_stubs_.emplace(image_offset, destination);
+        callback_stub_entries_.emplace(
+            reinterpret_cast<uint64_t>(destination), vm_entry);
+        has_callback_stubs_.store(true, std::memory_order_release);
         return destination;
 #endif
     }
@@ -1409,8 +1580,10 @@ private:
     const std::unordered_map<uint64_t, uint32_t>* function_entries_;
     mutable std::mutex state_mutex_;
     mutable std::atomic<uint64_t> remaining_steps_{50'000'000};
+    mutable std::atomic<bool> has_callback_stubs_{false};
     mutable std::vector<CallbackPage> callback_pages_;
     mutable std::unordered_map<uint64_t, void*> callback_stubs_;
+    mutable std::unordered_map<uint64_t, uint32_t> callback_stub_entries_;
     mutable std::deque<CallbackTarget> callback_targets_;
     mutable std::unique_ptr<uint8_t[]> callback_stack_arena_;
     mutable std::atomic<uint32_t> callback_stack_slots_{0};
@@ -1947,6 +2120,7 @@ int run_virtualized_target(const binary::BinaryInfo& info,
         runtime->bridge = std::make_unique<HostNativeBridge>(
             info.architecture, runtime->image.host_base, &program,
             &function_entries);
+        runtime->bridge->redirect_image_data_callbacks(info);
 
         // The loader was prevented from calling scrubbed initializer code;
         // execute static initializers through the VM before main().

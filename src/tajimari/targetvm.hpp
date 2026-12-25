@@ -39,6 +39,10 @@ struct Translation {
     std::string architecture;
     std::vector<BundleEntry> functions;
     std::vector<BundleEntry> instruction_map;
+    // File-offset byte ranges (offset, length) inside .text/__text that hold
+    // read-only inline data such as compiler-emitted switch jump tables and
+    // must remain readable after scrub_user_code().
+    std::vector<std::pair<uint64_t, uint64_t>> preserved_ranges;
 };
 
 // Serializes a target VM bundle (program + function entry map + optional
@@ -51,8 +55,9 @@ std::vector<uint8_t> serialize_bundle(
 // on-disk target image with deterministic pseudo-random bytes, mirroring
 // VMProtect's destruction of virtualized original code. Non-user sections
 // (headers, stubs, imports, data, unwind metadata) are left untouched.
-void scrub_user_code(std::span<uint8_t> target, const binary::BinaryInfo& info,
-                     uint64_t seed);
+void scrub_user_code(
+    std::span<uint8_t> target, const binary::BinaryInfo& info, uint64_t seed,
+    std::span<const std::pair<uint64_t, uint64_t>> preserved_ranges = {});
 
 // Discovers static initializer functions listed in format-specific init
 // metadata (Mach-O __init_offsets / __mod_init_func). Returned values are

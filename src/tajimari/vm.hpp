@@ -93,7 +93,61 @@ constexpr uint64_t FnmsubSS = 77;
 constexpr uint64_t FnmsubSD = 78;
 constexpr uint64_t RoundSSAway = 79;
 constexpr uint64_t RoundSDAway = 80;
+
+// Atomic memory-operation selectors. Each selector encodes an operation and
+// a width index (0=8-bit, 1=16-bit, 2=32-bit, 3=64-bit). The VM performs the
+// memory update with host atomic_ref operations so concurrent guest threads
+// observe real atomicity rather than lowered load/store sequences.
+constexpr uint64_t AtomicLoad = 0;
+constexpr uint64_t AtomicStore = 1;
+constexpr uint64_t AtomicAdd = 2;
+constexpr uint64_t AtomicSub = 3;
+constexpr uint64_t AtomicAnd = 4;
+constexpr uint64_t AtomicOr = 5;
+constexpr uint64_t AtomicXor = 6;
+constexpr uint64_t AtomicClr = 7;
+constexpr uint64_t AtomicMaxS = 8;
+constexpr uint64_t AtomicMinS = 9;
+constexpr uint64_t AtomicMinU = 10;
+constexpr uint64_t AtomicMaxU = 11;
+constexpr uint64_t AtomicSwap = 12;
+constexpr uint64_t AtomicCas = 13;
+constexpr uint64_t AtomicReserveLoad = 14;
+constexpr uint64_t AtomicExclusiveStore = 15;
+constexpr uint64_t AtomicReserveLoadPair = 16;
+constexpr uint64_t AtomicExclusiveStorePair = 17;
+constexpr uint64_t AtomicCasPair = 18;
+constexpr uint64_t AtomicFence = 19;
+constexpr uint64_t AtomicBase = 96;
+constexpr uint64_t AtomicWidthCount = 4;
+constexpr uint64_t AtomicOpCount = 20;
+
+inline constexpr uint64_t atomic_selector(uint64_t operation,
+                                          unsigned width_bits) {
+    unsigned index = width_bits == 8 ? 0U
+        : (width_bits == 16 ? 1U
+        : (width_bits == 32 ? 2U : 3U));
+    return AtomicBase + operation * AtomicWidthCount + index;
+}
 }  // namespace ext
+
+// Auxiliary VM registers shared by translated target code (ARM64 and x86-64
+// VM layouts both leave indices >=104 free). Translators emit a reference to
+// AUX_REF_REG so every translated program declares enough registers for this
+// internal state. None of these registers are guest-visible ABI registers.
+namespace aux {
+constexpr uint8_t AUX_REF_REG = 127;
+constexpr uint8_t AUX_REGISTER_COUNT = 128;
+constexpr uint8_t ATOMIC_RESERVE_ADDR = 123;
+constexpr uint8_t ATOMIC_RESERVE_LOW = 124;
+constexpr uint8_t ATOMIC_RESERVE_HIGH = 125;
+constexpr uint8_t ATOMIC_RESERVE_VALID = 126;
+// x87 FPU stack model reserved for x86-64 target translation.
+constexpr uint8_t X87_TOP_REG = 104;
+constexpr uint8_t X87_SLOT_BASE = 105;  // 8 slots * 2 registers = 105..120
+constexpr uint8_t X87_STATUS_REG = 121;
+constexpr uint8_t X87_ROUNDING_REG = 122;
+}  // namespace aux
 
 // The VM is a stack machine modelled on VMProtect's VM command set.
 // Every semantic operation is realised by one of several randomly-keyed

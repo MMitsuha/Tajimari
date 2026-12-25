@@ -26,9 +26,9 @@
 | Strip fixups / Strip debug info | 支持用户代码节擦除（`code-scrubbed`）、加载器初始化表中和、Unix 临时 payload 删除；归档解析严格校验元数据 | e2e 默认检查 `code-scrubbed` 与 `target-virtualization`；`archive` 解析边界测试 | 不重写节表/重定位以移除调试节；主要靠载荷加密、代码擦除与严格解析 |
 | PE / ELF / Mach-O 容器 | `binary::parse_binary` 支持 PE32/PE32+、ELF32/64、Mach-O 32/64/fat；PE COFF 符号表、Mach-O `LC_FUNCTION_STARTS` 补充函数边界与入口发现 | `binary parsers`, `import name metadata and wiping`, `target machine translation`; e2e 多格式 | PE main 通过导出表或 COFF 符号表发现；无法发现时保留原生启动回退 |
 | 静态初始化 / 析构 | Mach-O `__init_offsets`/`__mod_init_func`，ELF `.init_array`（中和 `DT_INIT/FINI/INIT_ARRAYSZ/FINI_ARRAYSZ`），PE `.CRT$XC*`/`.CRT$XI*`/`.ctors`/`.init_array`；`RetainedTargetRuntime` 支持 `atexit`/全局析构 | `license and runtime config`（PE CRT discover/neutralize）；e2e `global_order`（初始化/析构）、`callback_fp` 延迟 `atexit` 回调 | PE 目标 VM 路径要求发现 `main`；Windows 未发现入口时回退原生启动 |
-| 多线程 / 信号 / 延迟回调 | 互斥保护懒生成桩/原生调用桩；原子步数预算、8 个无锁回调栈槽；支持后台线程、`atexit`、POSIX 信号处理函数回调 | e2e `callback_fp`（线程、信号、atexit、80 参数栈回调） | VM 内部执行仍会为深栈/临时对象分配内存，信号回调为 best-effort 重入支持 |
+| 多线程 / 信号 / 延迟回调 | 互斥保护懒生成桩/原生调用桩（非 `MAP_JIT` 平台运行时懒桩分配独立 W^X 页避免跨线程 NX 竞态）；加载期永久重定向目标数据节/虚表（ELF `.data.rel.ro`/`.data`、Mach-O `__DATA_CONST,__const`/`__data`、PE `.rdata`/`.data`）中的已虚拟化函数指针，并在 VM 桥 `resolve_vm_entry` 直接回流；RELRO 安全的 ELF `R_*_COPY` 修复；原子步数预算、8 个无锁回调栈槽；支持 `libstdc++`/`libc++` `std::thread` 并发、后台线程、`atexit`、POSIX 信号处理函数回调 | e2e `callback_fp`（线程、信号、atexit、80 参数栈回调）与 `atomic_simd`（4 线程并发 `std::thread` + 虚表异步派发 + `std::atomic` / `std::mutex`） | VM 内部执行仍会为深栈/临时对象分配内存，信号回调为 best-effort 重入支持 |
 | 入口点 / ABI 约定 | 目标 VM 统一建模 `main(argc, argv)`；ARM64 `x0/x1` + SP、x86-64 SysV/Windows ABI 寄存器；TLS base（`fs`）模拟；x86-64 递归 VM 调用合成返回地址槽（入口 `RSP % 16 == 8`、栈参数位于 `RSP+8`）并在原生尾跳转前修正返回槽 | `target VM archive`, `target machine translation`; e2e 目标 VM 全部样例（含 Debug libc++ 排序/格式化调用） | 目标入口约定要求可发现 `main`（Mach-O `LC_MAIN`、ELF 符号表、PE 导出/COFF 符号） |
-| 指令集覆盖 | ARM64：整数/位域/条件比较/SIMD 访存与 NEON/标量浮点/转换/`CLZ`/`RBIT`/`SMULH`/`UMULH`/`SMADDL`/`SMSUBL`/`UMADDL`/`UMSUBL`（含 `SMULL/UMULL` 别名）/`LSLV`/`LSRV`/`ASRV`/`RORV`/`FMADD`/`FMSUB`/`FNMADD`/`FNMSUB`/`FRINTN/P/M/Z/A/X/I`/`TBZ/TBNZ X`/`BRK`；x86-64：整数、乘除、标志、SSE/SSE2/SSE4.1 整数/浮点、`PADDD/PSHUFD`、`PCMPEQQ`、`PACKSSDW`、`PMOVMSKB`、`PUNPCK*`、`REP STOS`/`REP MOVS`、`ROUNDSS/SD`、BSF/BSR/LZCNT/TZCNT、TLS、条件尾调用到外部桩、INT3/跳转表数据跳过、Mach-O `__stubs`/`__auth_stubs` 翻译与 x86 返回地址槽/尾调用栈布局 | `translator extended instructions`, `target machine translation`; e2e `complex`（STL/ostringstream/虚函数/排序/浮点）与 `stress`（unordered_map/function/浮点/字符串）在 macOS/Linux 的 Release 与 Debug（含 g++ `-O2`、clang `-O0` 生成的 `fmadd`/`rbit`/`frintp`/`smaddl`/`rep movs` 等）下均与原生输出逐字节一致 | 子集之外指令会打印 warning 并回退原生启动；支持的指令随测试样本持续扩展 |
+| 指令集覆盖 | ARM64：整数/位域/条件比较/`ADC/ADCS/SBC/SBCS`/真实宿主原子与屏障（`LDAR*/STLR*/LDXR*/STXR*/LDXP/STXP/CLREX`、LSE `CAS*/CASP*/SWP*/LDADD*/LDCLR*/LDEOR*/LDSET*/LDSMAX*/LDSMIN*/LDUMAX*/LDUMIN*`、`DMB/DSB/ISB/SB`、`YIELD/WFE/WFI`）/SIMD 访存与 `LD1/ST1`（含 post-index）/完整 NEON 位运算、比较、算术、移位、加宽、转换与 `ADDV/ADDP/FADDP/SADDLV/UADDLV/DUP/UMOV/SMOV/CNT/ABS/NEG`/标量浮点（含 `FMAX/FMIN/FMAXNM/FMINNM/FNMUL`/`FCSEL`/`FMADD/FMSUB/FNMADD/FNMSUB`/`FRINT*`）/`CLZ`/`RBIT`/`REV/REV16/REV32`/`SMULH`/`UMULH`/`SMADDL/SMSUBL/UMADDL/UMSUBL`（保留标志）/`LSLV/LSRV/ASRV/RORV`/`TBZ/TBNZ X`/`BRK`；x86-64：整数、乘除、标志、真实宿主 `LOCK` 原子族（`ADD/SUB/AND/OR/XOR/ADC/SBB/INC/DEC/NOT/NEG/XADD/CMPXCHG/CMPXCHG8B/CMPXCHG16B/BTS/BTR/BTC`、内存 `XCHG`、`MFENCE/LFENCE/SFENCE/CLFLUSH`，未对齐 `LOCK` 互斥回退）、`BSWAP`/`POPCNT`/`BT*`/`SHLD/SHRD`、SSE/SSE2/SSSE3/SSE4.1 整数与浮点（`PMULL*`/`PCMPEQ*`/`PCMPGT*`/`PABS*`/`PMIN*`/`PMAX*`/`PSRL*`/`PSRA*`/`PSLL*`/`PMOVSX*`/`PMOVZX*`/`BLEND*`/`ROUND*`/`INSERTPS`/`CMPPS/PD/SS/SD`/`CVT*`/`SHUF*`/`PSHUF*`/`UNPCK*`/`PUNPCK*`/`PACKSSDW` 保留标志/`PMOVMSKB`）、`REP STOS`/`REP MOVS`、BSF/BSR/LZCNT/TZCNT、TLS、条件尾调用到外部桩、内联跳转表自动识别与擦除保留、Mach-O `__stubs`/`__auth_stubs` 翻译与 x86 返回地址槽/尾调用栈布局 | `translator extended instructions`, `target machine translation`, `atomics, SIMD, and inline jump tables`; e2e `complex`、`stress` 与 `atomic_simd`（4 线程并发原子、128 位 CAS、自动向量化 NEON/SSE、`<bit>`、128 位算术、16 分支跳转表）在 macOS/Linux 的 Release 与 Debug 下均与原生输出逐字节一致 | 子集之外指令会打印 warning 并回退原生启动；支持的指令随测试样本持续扩展 |
 
 ## 2. 回归样例与验证命令
 
@@ -53,13 +53,15 @@ tajimari pack <target> -o <out> --import-protection --string-protection \
 
 | 平台 / 架构 / 模式 | 单元测试 | 端到端测试 | 说明 |
 | :--- | :---: | :---: | :--- |
-| macOS ARM64 Release | PASS | PASS | 含 `complex`、`stress`、SDK/Ed25519、回调信号 |
-| macOS ARM64 Debug | PASS | PASS | 同上；覆盖 `__stubs` 翻译、`fmadd`、`rbit`、`frintp` 等 clang `-O0` 指令 |
-| macOS x86-64 Release | PASS | PASS | 含 x86 SSE/REP STOS/REP MOVS/conditional tail stub 翻译 |
-| macOS x86-64 Debug | PASS | PASS | 同上；覆盖 x86 返回地址槽/尾调用栈布局修复 |
-| Linux ARM64 Release (g++ 13.3) | PASS | PASS | 含目标 VM、SDK、Ed25519、字符串/导入保护、`complex`/`stress`（g++ gen SMADDL/MSUB 等） |
-| Linux x86-64 Release (g++ 13.3) | PASS | PASS | 含目标 VM、SDK、Ed25519、字符串/导入保护、`complex`/`stress`（g++ gen `rep movsb` 等） |
-| Linux ARM64 ASan+UBSan | PASS | — | 单元测试无越界/UB |
+| macOS ARM64 Release | PASS | PASS | 含 `complex`、`stress`、`atomic_simd`、SDK/Ed25519、回调信号 |
+| macOS ARM64 Debug | PASS | PASS | 同上；覆盖 `__stubs` 翻译、`fmadd`、`rbit`、`frintp`、内联跳转表保留等 clang `-O0` 代码 |
+| macOS x86-64 Release | PASS | PASS | 含 x86 原子/SSE4.1/`REP STOS`/`REP MOVS`/conditional tail stub 翻译 |
+| macOS x86-64 Debug | PASS | PASS | 同上；覆盖 x86 返回地址槽/尾调用栈布局与 `atomic_simd` |
+| Linux ARM64 Release (g++ 13.3) | PASS | PASS | 含目标 VM、虚表重定向、`std::thread` 并发原子、NEON、SDK/Ed25519、`complex`/`stress`/`atomic_simd` |
+| Linux ARM64 Debug (g++ 13.3) | PASS | PASS | 同上；覆盖 `-O0` ELF 目标全量虚拟化 |
+| Linux x86-64 Release (g++ 13.3) | PASS | PASS | 含目标 VM、虚表重定向、`LOCK CMPXCHG16B`、SSE4.1、SDK/Ed25519、`complex`/`stress`/`atomic_simd` |
+| Linux x86-64 Debug (g++ 13.3) | PASS | PASS | 同上；覆盖 RELRO 页 `R_X86_64_COPY` 修复与 `-O0` ELF 目标全量虚拟化 |
+| Linux ARM64 ASan+UBSan | PASS | — | 全部 14 组单元测试（含未对齐 `LOCK XADD` 回退与原子/SIMD 翻译）无越界/UB |
 
 ## 3. 参考源码对照点
 

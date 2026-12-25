@@ -2446,6 +2446,157 @@ void test_license_and_runtime_config() {
     }
 }
 
+void test_atomics_simd_and_jump_tables() {
+    using Arch = tajimari::binary::Architecture;
+
+    // 1. ARM64 atomics: DMB, LDADDAL, CASAL (hit/miss), CASPAL (128-bit),
+    // LDAXR + CLREX + STLXR (fails), LDAXR + STLXR (succeeds), LDAR.
+    {
+        alignas(16) uint64_t buf[2] = {10, 20};
+        std::vector<uint64_t> regs(1, 0);
+        regs[0] = reinterpret_cast<uint64_t>(buf);
+        uint64_t res = run_translated_code(Arch::ARM_64, arm64_words({
+            0xD5033BBF, 0xD28000A1, 0xF8E10002, 0xD28001E3, 0xD2800544,
+            0xC8E3FC04, 0xD2800C65, 0xC8E5FC04, 0xD2800546, 0xD2800287,
+            0xD2800C88, 0xD2801909, 0x4866FC08, 0xC85FFC0A, 0xD5033F5F,
+            0xD280612B, 0xC80CFC0B, 0xC85FFC0D, 0xC80EFC0B, 0xC8DFFC0F,
+            0x8B030040, 0x8B050000, 0x8B0C0000, 0x8B0E0000, 0x8B0F0000,
+            0xD65F03C0}), regs);
+        check(res == 845, "ARM64 atomics (LDADDAL/CASAL/CASPAL/LDAXR/CLREX/STLXR/LDAR)");
+        check(buf[0] == 777 && buf[1] == 200, "ARM64 atomics updated buffer");
+    }
+
+    // 2. ARM64 NEON, FCSEL, LD1 post-index, RORV W.
+    {
+        alignas(16) int32_t data[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+        std::vector<uint64_t> regs(1, 0);
+        regs[0] = reinterpret_cast<uint64_t>(data);
+        uint64_t res = run_translated_code(Arch::ARM_64, arm64_words({
+            0x52800021, 0x52800042, 0x6B02003F, 0x1E601001, 0x1E621002,
+            0x1E621C20, 0x1E620C22, 0x1E622800, 0x9E780003, 0x4CDFA004,
+            0x4EA58484, 0x4EB1B884, 0x0E043C84, 0x52824685, 0x52800086,
+            0x1AC62CA5, 0x12001CA5, 0x8B040060, 0x8B050000, 0xD65F03C0}), regs);
+        check(res == 6 + 36 + 35, "ARM64 FCSEL, LD1 post-index, NEON ADD/ADDV, RORV W");
+    }
+
+    // 3. ARM64 UMULH / SMADDL preserve NZCV flags across CSEL.
+    check(run_translated_code(Arch::ARM_64, arm64_words({
+        0x528000A0, 0x7100281F, 0xD2FFFFE1, 0x9BC17C22, 0x9B200803,
+        0xD28009A4, 0xD2800C85, 0x9A84A0A0, 0x8B030000, 0xD65F03C0})) ==
+          (0xFFFE000100000000ULL + 102ULL),
+          "ARM64 UMULH and SMADDL preserve architectural flags");
+
+    // 4. ARM64 ADC / SBC carry and borrow chains.
+    check(run_translated_code(Arch::ARM_64, arm64_words({
+        0x92800001, 0xD2800022, 0xAB020023, 0xD2800144, 0x9A1F0085,
+        0xEB0203E6, 0xD2800287, 0xDA1F00E0, 0x8B050000, 0xD65F03C0})) == 30,
+          "ARM64 ADDS+ADC and SUBS+SBC chains");
+
+    // 5. ARM64 scalar FMAXNM (not misdecoded as FADD) and NEON NEG/ABS/CMTST.
+    check(run_translated_code(Arch::ARM_64, arm64_words({
+        0xD2EFFF01, 0x9E670020, 0x1E611001, 0x1E616802, 0x9E780040,
+        0x4F0004A3, 0x6EA0B864, 0x4EA0B884, 0x4EA48C65, 0x0E043C81,
+        0x0E043CA2, 0x12000042, 0x8B010000, 0x8B020000, 0xD65F03C0})) == 9,
+          "ARM64 scalar FMAXNM and NEON NEG/ABS/CMTST");
+
+    // 6. x86-64 atomics: MFENCE, LOCK XADD, LOCK CMPXCHG (hit/miss),
+    // LOCK CMPXCHG16B, LOCK BTS, BSWAP, POPCNT.
+    {
+        alignas(16) uint64_t buf[2] = {10, 20};
+        std::vector<uint64_t> regs(8, 0);
+        regs[7] = reinterpret_cast<uint64_t>(buf);  // RDI
+        uint64_t res = run_translated_code(Arch::X86_64, {
+            0x0F, 0xAE, 0xF0, 0x48, 0xC7, 0xC0, 0x05, 0x00, 0x00, 0x00,
+            0xF0, 0x48, 0x0F, 0xC1, 0x07, 0x49, 0x89, 0xC0, 0x48, 0xC7,
+            0xC0, 0x0F, 0x00, 0x00, 0x00, 0x48, 0xC7, 0xC1, 0x2A, 0x00,
+            0x00, 0x00, 0xF0, 0x48, 0x0F, 0xB1, 0x0F, 0x41, 0x0F, 0x94,
+            0xC1, 0x45, 0x0F, 0xB6, 0xC9, 0x48, 0xC7, 0xC0, 0x63, 0x00,
+            0x00, 0x00, 0xF0, 0x48, 0x0F, 0xB1, 0x0F, 0x49, 0x89, 0xC2,
+            0x48, 0xC7, 0xC0, 0x2A, 0x00, 0x00, 0x00, 0x48, 0xC7, 0xC2,
+            0x14, 0x00, 0x00, 0x00, 0x48, 0xC7, 0xC3, 0x64, 0x00, 0x00,
+            0x00, 0x48, 0xC7, 0xC1, 0xC8, 0x00, 0x00, 0x00, 0xF0, 0x48,
+            0x0F, 0xC7, 0x0F, 0x41, 0x0F, 0x94, 0xC3, 0x45, 0x0F, 0xB6,
+            0xDB, 0xF0, 0x48, 0x0F, 0xBA, 0x2F, 0x02, 0x0F, 0x92, 0xC1,
+            0x0F, 0xB6, 0xC9, 0xB8, 0x04, 0x03, 0x02, 0x01, 0x0F, 0xC8,
+            0x25, 0xFF, 0x00, 0x00, 0x00, 0xF3, 0x48, 0x0F, 0xB8, 0xF3,
+            0x4C, 0x01, 0xC0, 0x4C, 0x01, 0xC8, 0x4C, 0x01, 0xD0, 0x4C,
+            0x01, 0xD8, 0x48, 0x01, 0xC8, 0x48, 0x01, 0xF0, 0x48, 0x03,
+            0x07, 0x48, 0x03, 0x47, 0x08, 0xC3}, regs);
+        check(res == 359, "x86-64 atomics (MFENCE/XADD/CMPXCHG/CMPXCHG16B/BTS/BSWAP/POPCNT)");
+        check(buf[0] == 100 && buf[1] == 200, "x86-64 atomics updated buffer");
+    }
+
+    // 7. x86-64 unaligned LOCK XADD exercises alignment-safe mutex fallback.
+    {
+        uint8_t raw[32] = {};
+        uint64_t initial = 10;
+        std::memcpy(raw + 1, &initial, sizeof(initial));
+        std::vector<uint64_t> regs(8, 0);
+        regs[7] = reinterpret_cast<uint64_t>(raw + 1);
+        uint64_t old_val = run_translated_code(Arch::X86_64, {
+            0x48, 0xC7, 0xC0, 0x05, 0x00, 0x00, 0x00,  // mov rax, 5
+            0xF0, 0x48, 0x0F, 0xC1, 0x07,              // lock xadd [rdi], rax
+            0xC3}, regs);
+        uint64_t after = 0;
+        std::memcpy(&after, raw + 1, sizeof(after));
+        check(old_val == 10 && after == 15,
+              "x86-64 unaligned LOCK XADD updates safely without UB");
+    }
+
+    // 8. x86-64 PSHUFD upper lanes and PACKSSDW flag preservation.
+    {
+        alignas(16) int32_t lanes[4] = {10, 20, 30, 40};
+        std::vector<uint64_t> regs(8, 0);
+        regs[7] = reinterpret_cast<uint64_t>(lanes);
+        uint64_t res = run_translated_code(Arch::X86_64, {
+            0xF3, 0x0F, 0x6F, 0x07,        // movdqu xmm0, [rdi]
+            0x66, 0x0F, 0x70, 0xC8, 0x1B,  // pshufd xmm1, xmm0, 0x1B
+            0x66, 0x0F, 0xFE, 0xC1,        // paddd xmm0, xmm1
+            0xF3, 0x0F, 0x7F, 0x07,        // movdqu [rdi], xmm0
+            0x8B, 0x47, 0x0C,              // mov eax, [rdi+12]
+            0x03, 0x47, 0x08,              // add eax, [rdi+8]
+            0xC3}, regs);
+        check(res == 100 && lanes[0] == 50 && lanes[1] == 50 &&
+                  lanes[2] == 50 && lanes[3] == 50,
+              "x86-64 PSHUFD preserves lanes 2 and 3");
+    }
+    check(run_translated_code(Arch::X86_64, {
+        0xB8, 0x05, 0x00, 0x00, 0x00, 0x83, 0xF8, 0x0A,
+        0x66, 0x0F, 0x6E, 0xC0, 0x66, 0x0F, 0x6E, 0xC8,
+        0x66, 0x0F, 0x6B, 0xC1, 0x0F, 0x9C, 0xC0, 0x0F,
+        0xB6, 0xC0, 0xC3}) == 1,
+          "x86-64 PACKSSDW preserves EFLAGS");
+
+    // 9. scrub_user_code preserves inline jump-table ranges while scrubbing code.
+    {
+        std::vector<uint8_t> image(128, 0xAA);
+        tajimari::binary::BinaryInfo info;
+        info.format = tajimari::binary::Format::ELF;
+        info.image_base = 0;
+        tajimari::binary::Section text;
+        text.name = ".text";
+        text.address = 0x20;
+        text.file_offset = 0x20;
+        text.file_size = 64;
+        text.size = 64;
+        text.executable = true;
+        text.readable = true;
+        info.sections.push_back(text);
+        std::vector<std::pair<uint64_t, uint64_t>> preserved = {{0x30, 0x10}};
+        std::vector<uint8_t> scrubbed = image;
+        tajimari::targetvm::scrub_user_code(scrubbed, info, 42, preserved);
+        bool preserved_intact = true;
+        for (size_t i = 0x30; i < 0x40; ++i) {
+            if (scrubbed[i] != 0xAA) preserved_intact = false;
+        }
+        check(preserved_intact, "preserved inline jump-table bytes remain intact");
+        check(scrubbed[0x20] != 0xAA || scrubbed[0x21] != 0xAA,
+              "non-preserved code bytes before table are scrubbed");
+        check(scrubbed[0x40] != 0xAA || scrubbed[0x41] != 0xAA,
+              "non-preserved code bytes after table are scrubbed");
+    }
+}
+
 void test_platform_memory_query() {
     uint64_t local = 7;
     tajimari::platform::MemoryRegionInfo info;
@@ -2473,6 +2624,7 @@ int main() {
         {"target machine translation", test_target_machine_translation},
         {"translator extended instructions", test_translator_extended_instructions},
         {"flag semantics and translator fixes", test_flag_semantics_and_translator_fixes},
+        {"atomics, SIMD, and inline jump tables", test_atomics_simd_and_jump_tables},
         {"target VM archive", test_target_vm_archive},
         {"footer corruption offsets", test_footer_corruption_offsets},
         {"license and runtime config", test_license_and_runtime_config},

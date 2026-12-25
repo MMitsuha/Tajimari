@@ -79,6 +79,16 @@ target("tajimari_stress")
     set_kind("binary")
     add_files("examples/stress.cpp")
 
+target("tajimari_atomic_simd")
+    set_kind("binary")
+    add_files("examples/atomic_simd.cpp")
+    if is_os("linux") then
+        add_syslinks("pthread")
+    end
+    if not is_os("windows") and is_arch("x86_64") then
+        add_cxxflags("-mcx16", {force = true})
+    end
+
 target("tajimari_sdk_sample")
     set_kind("binary")
     add_files("examples/sdk_api.cpp", "sdk/tajimari_sdk.cpp")
@@ -95,5 +105,5 @@ target("tajimari_e2e")
              "tajimari_primes", "tajimari_exit_status", "tajimari_callback",
              "tajimari_callback_native", "tajimari_callback_fp",
              "tajimari_global_order", "tajimari_sdk_sample",
-             "tajimari_complex", "tajimari_stress")
+             "tajimari_complex", "tajimari_stress", "tajimari_atomic_simd")
     add_includedirs("src")
