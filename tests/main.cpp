@@ -2597,6 +2597,280 @@ void test_atomics_simd_and_jump_tables() {
     }
 }
 
+std::vector<uint8_t> make_stripped_elf_fixture(
+    uint16_t e_type, uint16_t e_machine, uint64_t image_base,
+    uint64_t text_vaddr, uint64_t text_size, uint64_t entry,
+    const std::vector<uint8_t>& start_code, bool with_sections = true,
+    uint64_t rodata_vaddr = 0, uint64_t rodata_size = 0) {
+    const size_t ph_offset = 64;
+    const size_t sh_offset = 120;
+    const size_t shstr_offset = 0x180;
+    const size_t text_offset = 0x400;
+    const size_t start_offset = static_cast<size_t>(entry - text_vaddr);
+    const size_t total_size =
+        std::max<size_t>(text_offset + static_cast<size_t>(text_size),
+                         text_offset + start_offset + start_code.size());
+    std::vector<uint8_t> data(total_size, 0);
+
+    data[0] = 0x7F;
+    data[1] = 'E';
+    data[2] = 'L';
+    data[3] = 'F';
+    data[4] = 2;  // ELF64
+    data[5] = 1;  // little-endian
+    set_u16(data, 16, e_type);
+    set_u16(data, 18, e_machine);
+    set_u64(data, 24, entry);
+    set_u64(data, 32, ph_offset);
+    set_u16(data, 54, 56);  // phentsize
+    set_u16(data, 56, 1);   // phnum
+
+    // PT_LOAD covering the executable region (PF_R | PF_X).
+    set_u32(data, ph_offset, 1);                 // PT_LOAD
+    set_u32(data, ph_offset + 4, 5);             // PF_R | PF_X
+    set_u64(data, ph_offset + 8, text_offset);   // p_offset
+    set_u64(data, ph_offset + 16, text_vaddr);   // p_vaddr
+    set_u64(data, ph_offset + 32, text_size);    // p_filesz
+    set_u64(data, ph_offset + 40, text_size);    // p_memsz
+    set_u64(data, ph_offset + 48, 0x1000);       // p_align
+    if (!with_sections) {
+        set_u64(data, ph_offset + 8, 0);
+        set_u64(data, ph_offset + 16, image_base);
+        set_u64(data, ph_offset + 32, total_size);
+        set_u64(data, ph_offset + 40, total_size);
+    }
+
+    if (with_sections) {
+        std::string shstr;
+        shstr.push_back(0);
+        shstr += ".text";
+        shstr.push_back(0);
+        const size_t name_rodata = shstr.size();
+        shstr += ".rodata";
+        shstr.push_back(0);
+        const size_t name_shstr = shstr.size();
+        shstr += ".shstrtab";
+        shstr.push_back(0);
+        const uint16_t section_count = rodata_size > 0 ? 4 : 3;
+        const uint16_t shstr_index = section_count - 1;
+
+        set_u64(data, 40, sh_offset);
+        set_u16(data, 58, 64);
+        set_u16(data, 60, section_count);
+        set_u16(data, 62, shstr_index);
+
+        // [1] .text
+        size_t text_sh = sh_offset + 64;
+        set_u32(data, text_sh, 1);
+        set_u32(data, text_sh + 4, 1);  // SHT_PROGBITS
+        set_u64(data, text_sh + 8, 6);  // SHF_ALLOC | SHF_EXECINSTR
+        set_u64(data, text_sh + 16, text_vaddr);
+        set_u64(data, text_sh + 24, text_offset);
+        set_u64(data, text_sh + 32, text_size);
+
+        if (rodata_size > 0) {
+            size_t ro_sh = sh_offset + 128;
+            set_u32(data, ro_sh, static_cast<uint32_t>(name_rodata));
+            set_u32(data, ro_sh + 4, 1);  // SHT_PROGBITS
+            set_u64(data, ro_sh + 8, 2);  // SHF_ALLOC
+            set_u64(data, ro_sh + 16, rodata_vaddr);
+            set_u64(data, ro_sh + 24, text_offset);
+            set_u64(data, ro_sh + 32, rodata_size);
+        }
+
+        size_t shstr_sh = sh_offset + static_cast<size_t>(shstr_index) * 64;
+        set_u32(data, shstr_sh, static_cast<uint32_t>(name_shstr));
+        set_u32(data, shstr_sh + 4, 3);  // SHT_STRTAB
+        set_u64(data, shstr_sh + 24, shstr_offset);
+        set_u64(data, shstr_sh + 32, shstr.size());
+        write_bytes(data, shstr_offset, shstr);
+    }
+
+    if (with_sections) {
+        std::copy(start_code.begin(), start_code.end(),
+                  data.begin() + static_cast<std::ptrdiff_t>(text_offset + start_offset));
+    } else {
+        size_t file_start = static_cast<size_t>(entry - image_base);
+        if (file_start + start_code.size() > data.size()) {
+            data.resize(file_start + start_code.size(), 0);
+            set_u64(data, ph_offset + 32, data.size());
+            set_u64(data, ph_offset + 40, data.size());
+        }
+        std::copy(start_code.begin(), start_code.end(),
+                  data.begin() + static_cast<std::ptrdiff_t>(file_start));
+    }
+    return data;
+}
+
+void append_le32(std::vector<uint8_t>& out, uint32_t value) {
+    for (int i = 0; i < 4; ++i) {
+        out.push_back(static_cast<uint8_t>((value >> (i * 8)) & 0xFFU));
+    }
+}
+
+void append_le64(std::vector<uint8_t>& out, uint64_t value) {
+    for (int i = 0; i < 8; ++i) {
+        out.push_back(static_cast<uint8_t>((value >> (i * 8)) & 0xFFU));
+    }
+}
+
+void test_stripped_elf_main_recovery() {
+    // 1. x86-64 PIE glibc 2.34+ _start with endbr64, negative RIP-relative lea
+    //    into .text.startup main, and GOT-indirect call __libc_start_main.
+    {
+        const uint64_t text_vaddr = 0x1000;
+        const uint64_t entry = 0x1530;
+        const uint64_t expected_main = 0x10C0;
+        std::vector<uint8_t> code = {
+            0xF3, 0x0F, 0x1E, 0xFA,  // endbr64
+            0x31, 0xED,              // xor ebp, ebp
+            0x49, 0x89, 0xD1,        // mov r9, rdx
+            0x5E,                    // pop rsi
+            0x48, 0x89, 0xE2,        // mov rdx, rsp
+            0x48, 0x83, 0xE4, 0xF0,  // and rsp, -16
+            0x50,                    // push rax
+            0x54,                    // push rsp
+            0x45, 0x31, 0xC0,        // xor r8d, r8d
+            0x31, 0xC9,              // xor ecx, ecx
+            0x48, 0x8D, 0x3D,        // lea rdi, [rip + disp32]
+        };
+        uint64_t next_pc = entry + code.size() + 4;
+        int32_t disp = static_cast<int32_t>(
+            static_cast<int64_t>(expected_main) - static_cast<int64_t>(next_pc));
+        append_le32(code, static_cast<uint32_t>(disp));
+        code.insert(code.end(), {0xFF, 0x15, 0x6F, 0x2A, 0x00, 0x00, 0xF4});
+        auto elf = make_stripped_elf_fixture(
+            3 /* ET_DYN */, 62 /* EM_X86_64 */, 0, text_vaddr, 0x800, entry, code);
+        auto info = tajimari::binary::parse_binary(elf);
+        check(info.main_entry_point == expected_main,
+              "stripped x86-64 PIE ELF recovers main from endbr64/lea/indirect call");
+    }
+
+    // 2. x86-64 non-PIE _start variants: mov edi imm32, mov rdi signext imm32,
+    //    and movabs rdi imm64 with direct call rel32 (__libc_start_main@PLT).
+    {
+        std::vector<uint8_t> code = {0x31, 0xED, 0xBF};
+        append_le32(code, 0x00401234U);
+        code.insert(code.end(), {0xE8, 0x10, 0x00, 0x00, 0x00, 0xF4});
+        auto elf = make_stripped_elf_fixture(
+            2 /* ET_EXEC */, 62, 0x400000, 0x401000, 0x800, 0x401100, code);
+        auto info = tajimari::binary::parse_binary(elf);
+        check(info.main_entry_point == 0x00401234ULL,
+              "stripped x86-64 ET_EXEC recovers main from mov edi, imm32");
+    }
+    {
+        std::vector<uint8_t> code = {0x48, 0xC7, 0xC7};
+        append_le32(code, 0x00401300U);
+        code.insert(code.end(), {0xE8, 0x10, 0x00, 0x00, 0x00, 0xF4});
+        auto elf = make_stripped_elf_fixture(
+            2 /* ET_EXEC */, 62, 0x400000, 0x401000, 0x800, 0x401100, code);
+        auto info = tajimari::binary::parse_binary(elf);
+        check(info.main_entry_point == 0x00401300ULL,
+              "stripped x86-64 ET_EXEC recovers main from mov rdi, imm32");
+    }
+    {
+        std::vector<uint8_t> code = {0x48, 0xBF};
+        append_le64(code, 0x00401400ULL);
+        code.insert(code.end(), {0xE8, 0x10, 0x00, 0x00, 0x00, 0xF4});
+        auto elf = make_stripped_elf_fixture(
+            2 /* ET_EXEC */, 62, 0x400000, 0x401000, 0x800, 0x401100, code);
+        auto info = tajimari::binary::parse_binary(elf);
+        check(info.main_entry_point == 0x00401400ULL,
+              "stripped x86-64 ET_EXEC recovers main from movabs rdi, imm64");
+    }
+
+    // 3. Rejects GOT-indirect mov rdi, [rip+disp32] and non-executable targets.
+    {
+        std::vector<uint8_t> code = {0x48, 0x8B, 0x3D, 0x00, 0x10, 0x00, 0x00,
+                                     0xFF, 0x15, 0x10, 0x10, 0x00, 0x00, 0xF4};
+        auto elf = make_stripped_elf_fixture(
+            3 /* ET_DYN */, 62, 0, 0x1000, 0x800, 0x1100, code);
+        auto info = tajimari::binary::parse_binary(elf);
+        check(info.main_entry_point == 0,
+              "stripped x86-64 ELF does not treat GOT load as main");
+    }
+    {
+        std::vector<uint8_t> code = {0x48, 0x8D, 0x3D};
+        // Point from 0x1100+7=0x1107 to .rodata at 0x2000.
+        append_le32(code, static_cast<uint32_t>(0x2000 - 0x1107));
+        code.insert(code.end(), {0xE8, 0x10, 0x00, 0x00, 0x00, 0xF4});
+        auto elf = make_stripped_elf_fixture(
+            3 /* ET_DYN */, 62, 0, 0x1000, 0x800, 0x1100, code, true, 0x2000, 0x100);
+        auto info = tajimari::binary::parse_binary(elf);
+        check(info.main_entry_point == 0,
+              "stripped x86-64 ELF rejects non-executable main target");
+    }
+
+    // 4. Sectionless ELF falls back to PT_LOAD segments.
+    {
+        const uint64_t entry = 0x1500;
+        const uint64_t expected_main = 0x1200;
+        std::vector<uint8_t> code = {0x48, 0x8D, 0x3D};
+        int32_t disp = static_cast<int32_t>(
+            static_cast<int64_t>(expected_main) - static_cast<int64_t>(entry + 7));
+        append_le32(code, static_cast<uint32_t>(disp));
+        code.insert(code.end(), {0xE8, 0x10, 0x00, 0x00, 0x00, 0xF4});
+        auto elf = make_stripped_elf_fixture(
+            3 /* ET_DYN */, 62, 0, 0, 0, entry, code, false);
+        auto info = tajimari::binary::parse_binary(elf);
+        check(info.main_entry_point == expected_main,
+              "sectionless stripped x86-64 ELF recovers main via PT_LOAD");
+    }
+
+    // 5. ARM64 _start: bti c, adrp+add into x0, bl __libc_start_main.
+    {
+        std::vector<uint8_t> code;
+        append_le32(code, 0xD503245FU);  // bti c
+        append_le32(code, 0xD280001DU);  // mov x29, #0
+        append_le32(code, 0xD280001EU);  // mov x30, #0
+        append_le32(code, 0xAA0003E5U);  // mov x5, x0
+        append_le32(code, 0xF94003E1U);  // ldr x1, [sp]
+        append_le32(code, 0x910023E2U);  // add x2, sp, #8
+        append_le32(code, 0xF0FFFFE0U);  // adrp x0, -0x1000 (0x2000 -> 0x1000)
+        append_le32(code, 0x91060000U);  // add x0, x0, #0x180 (-> 0x1180)
+        append_le32(code, 0x94000010U);  // bl __libc_start_main
+        auto elf = make_stripped_elf_fixture(
+            3 /* ET_DYN */, 183 /* EM_AARCH64 */, 0, 0x1000, 0x1200, 0x2000, code);
+        auto info = tajimari::binary::parse_binary(elf);
+        check(info.main_entry_point == 0x1180ULL,
+              "stripped ARM64 ELF recovers main from bti c + adrp/add + bl");
+    }
+
+    // 6. ARM64 _start: GOT-indirect adrp+ldr x0 returns 0; adr and movz/movk recover main.
+    {
+        std::vector<uint8_t> code;
+        append_le32(code, 0xF0FFFFE0U);  // adrp x0, -0x1000
+        append_le32(code, 0xF9401000U);  // ldr x0, [x0, #0x20]
+        append_le32(code, 0x94000010U);  // bl __libc_start_main
+        auto elf = make_stripped_elf_fixture(
+            3 /* ET_DYN */, 183, 0, 0x1000, 0x1200, 0x2000, code);
+        auto info = tajimari::binary::parse_binary(elf);
+        check(info.main_entry_point == 0,
+              "stripped ARM64 ELF does not treat GOT load as main");
+    }
+    {
+        std::vector<uint8_t> code;
+        append_le32(code, 0x10FFF800U);  // adr x0, -0x100 (0x2000 -> 0x1F00)
+        append_le32(code, 0x94000010U);  // bl __libc_start_main
+        auto elf = make_stripped_elf_fixture(
+            3 /* ET_DYN */, 183, 0, 0x1000, 0x1200, 0x2000, code);
+        auto info = tajimari::binary::parse_binary(elf);
+        check(info.main_entry_point == 0x1F00ULL,
+              "stripped ARM64 ELF recovers main from adr x0 + bl");
+    }
+    {
+        std::vector<uint8_t> code;
+        append_le32(code, 0xD2824000U);  // movz x0, #0x1200
+        append_le32(code, 0xF2A00800U);  // movk x0, #0x0040, lsl #16
+        append_le32(code, 0x94000010U);  // bl __libc_start_main
+        auto elf = make_stripped_elf_fixture(
+            2 /* ET_EXEC */, 183, 0x400000, 0x401000, 0x800, 0x401100, code);
+        auto info = tajimari::binary::parse_binary(elf);
+        check(info.main_entry_point == 0x401200ULL,
+              "stripped ARM64 ELF recovers main from movz/movk + bl");
+    }
+}
+
 void test_platform_memory_query() {
     uint64_t local = 7;
     tajimari::platform::MemoryRegionInfo info;
@@ -2616,6 +2890,7 @@ void test_platform_memory_query() {
 int main() {
     const TestCase cases[] = {
         {"binary parsers", test_binary_parsers},
+        {"stripped ELF main recovery", test_stripped_elf_main_recovery},
         {"import name metadata and wiping", test_import_name_metadata_and_wiping},
         {"compression", test_compression},
         {"crypto", test_crypto},
