@@ -389,6 +389,79 @@ void parse_pe(std::span<const uint8_t> data, BinaryInfo& info) {
             break;
         }
     }
+
+    // COFF symbol table (debug/unstripped PE images): recover function
+    // boundaries and a main() entry when the symbol table is present.
+    uint32_t symbol_table_offset = read_u32(data, nt_offsets + 12,
+                                            "PE symbol table offset");
+    uint32_t symbol_count = read_u32(data, nt_offsets + 16,
+                                     "PE symbol count");
+    if (symbol_table_offset != 0 && symbol_count > 0 &&
+        symbol_count <= 200000) {
+        uint64_t table_size = static_cast<uint64_t>(symbol_count) * 18ULL;
+        if (symbol_table_offset <= data.size() &&
+            table_size <= data.size() - symbol_table_offset) {
+            uint64_t string_table_offset =
+                static_cast<uint64_t>(symbol_table_offset) + table_size;
+            uint32_t string_table_size = 0;
+            bool has_string_table = false;
+            if (string_table_offset + 4 <= data.size()) {
+                string_table_size = read_u32(
+                    data, static_cast<size_t>(string_table_offset),
+                    "PE symbol string table size");
+                has_string_table =
+                    string_table_size >= 4 &&
+                    string_table_size <= data.size() - string_table_offset;
+            }
+            for (uint32_t i = 0; i < symbol_count; ++i) {
+                size_t offset = static_cast<size_t>(symbol_table_offset) +
+                                static_cast<size_t>(i) * 18U;
+                std::string name;
+                if (read_u32(data, offset, "PE symbol name offset") == 0) {
+                    uint32_t name_offset = read_u32(data, offset + 4,
+                                                    "PE symbol long name");
+                    if (has_string_table && name_offset < string_table_size) {
+                        name = read_cstring_in_window(
+                            data, static_cast<size_t>(string_table_offset),
+                            name_offset, string_table_size, "PE symbol name");
+                    }
+                } else {
+                    for (size_t j = 0; j < 8; ++j) {
+                        uint8_t byte = data[offset + j];
+                        if (byte == 0) break;
+                        name.push_back(static_cast<char>(byte));
+                    }
+                }
+                uint32_t value = read_u32(data, offset + 8, "PE symbol value");
+                int16_t section_number = static_cast<int16_t>(
+                    read_u16(data, offset + 12, "PE symbol section"));
+                uint16_t type = read_u16(data, offset + 14, "PE symbol type");
+                uint8_t storage_class = data[offset + 16];
+                uint8_t aux_count = data[offset + 17];
+                if (section_number > 0 &&
+                    static_cast<size_t>(section_number) <= info.sections.size() &&
+                    storage_class != 0) {
+                    uint64_t address =
+                        info.sections[static_cast<size_t>(section_number - 1)]
+                            .address +
+                        value;
+                    if ((type & 0x20U) != 0 ||
+                        name == "main" || name == "_main" ||
+                        name == "wmain" || name == "WinMain" ||
+                        name == "wWinMain") {
+                        info.function_addresses.push_back(address);
+                    }
+                    if (info.main_entry_point == 0 &&
+                        (name == "main" || name == "_main" ||
+                         name == "wmain" || name == "WinMain" ||
+                         name == "wWinMain")) {
+                        info.main_entry_point = address;
+                    }
+                }
+                i += aux_count;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -764,6 +837,9 @@ void parse_macho(std::span<const uint8_t> data, BinaryInfo& info) {
 
     uint32_t symoff = 0, nsyms = 0, stroff = 0, strsize = 0;
     bool has_symtab = false;
+    uint32_t function_starts_offset = 0;
+    uint32_t function_starts_size = 0;
+    bool has_function_starts = false;
     uint64_t linkedit_vmaddr = 0;
     uint64_t linkedit_fileoff = 0;
     bool has_linkedit = false;
@@ -901,6 +977,19 @@ void parse_macho(std::span<const uint8_t> data, BinaryInfo& info) {
             stroff = read_u32(data, command_offset + 16, "Mach-O string table offset");
             strsize = read_u32(data, command_offset + 20, "Mach-O string table size");
             has_symtab = true;
+        } else if (cmd == 0x26U) {  // LC_FUNCTION_STARTS (ULEB128 deltas)
+            if (cmdsize < 16) {
+                throw Error("Mach-O LC_FUNCTION_STARTS command is too small");
+            }
+            require_range(data, command_offset, 16,
+                          "Mach-O LC_FUNCTION_STARTS command");
+            function_starts_offset =
+                read_u32(data, command_offset + 8,
+                         "Mach-O function starts offset");
+            function_starts_size =
+                read_u32(data, command_offset + 12,
+                         "Mach-O function starts size");
+            has_function_starts = true;
         }
 
         command_offset += cmdsize;
@@ -920,6 +1009,33 @@ void parse_macho(std::span<const uint8_t> data, BinaryInfo& info) {
         }
         parse_macho_symtab(data, info, is64, symoff, nsyms, stroff, strsize,
                            string_table_address);
+    }
+    if (has_function_starts && function_starts_size != 0) {
+        require_range(data, function_starts_offset, function_starts_size,
+                      "Mach-O function starts table");
+        size_t cursor = function_starts_offset;
+        const size_t limit =
+            static_cast<size_t>(function_starts_offset) + function_starts_size;
+        uint64_t address = 0;
+        while (cursor < limit) {
+            uint64_t delta = 0;
+            unsigned shift = 0;
+            bool terminated = false;
+            for (int i = 0; i < 10 && cursor < limit; ++i) {
+                uint8_t byte = data[cursor++];
+                delta |= static_cast<uint64_t>(byte & 0x7FU) << shift;
+                if ((byte & 0x80U) == 0) {
+                    terminated = true;
+                    break;
+                }
+                shift += 7U;
+            }
+            if (!terminated || delta == 0) {
+                break;
+            }
+            address += delta;
+            info.function_addresses.push_back(info.image_base + address);
+        }
     }
 }
 

@@ -71,6 +71,14 @@ target("tajimari_global_order")
     set_kind("binary")
     add_files("examples/global_order.cpp")
 
+target("tajimari_complex")
+    set_kind("binary")
+    add_files("examples/complex.cpp")
+
+target("tajimari_stress")
+    set_kind("binary")
+    add_files("examples/stress.cpp")
+
 target("tajimari_sdk_sample")
     set_kind("binary")
     add_files("examples/sdk_api.cpp", "sdk/tajimari_sdk.cpp")
@@ -86,5 +94,6 @@ target("tajimari_e2e")
              "tajimari_fibonacci", "tajimari_checksum", "tajimari_sort",
              "tajimari_primes", "tajimari_exit_status", "tajimari_callback",
              "tajimari_callback_native", "tajimari_callback_fp",
-             "tajimari_global_order", "tajimari_sdk_sample")
+             "tajimari_global_order", "tajimari_sdk_sample",
+             "tajimari_complex", "tajimari_stress")
     add_includedirs("src")

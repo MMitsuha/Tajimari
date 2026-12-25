@@ -3647,6 +3647,140 @@ uint64_t execute_from(const Program& program,
                                 static_cast<int64_t>(value)));
                         }
                     }
+                } else if (sel >= ext::CvtPlusSS2UI64 &&
+                           sel <= ext::CvtMinusSD2SI32) {
+                    uint64_t a = pop_stack();
+                    bool single = sel == ext::CvtPlusSS2UI64 ||
+                                  sel == ext::CvtMinusSS2UI64 ||
+                                  sel == ext::CvtPlusSS2SI64 ||
+                                  sel == ext::CvtMinusSS2SI64 ||
+                                  sel == ext::CvtPlusSS2UI32 ||
+                                  sel == ext::CvtMinusSS2UI32 ||
+                                  sel == ext::CvtPlusSS2SI32 ||
+                                  sel == ext::CvtMinusSS2SI32;
+                    bool is_unsigned = sel == ext::CvtPlusSS2UI64 ||
+                                       sel == ext::CvtMinusSS2UI64 ||
+                                       sel == ext::CvtPlusSD2UI64 ||
+                                       sel == ext::CvtMinusSD2UI64 ||
+                                       sel == ext::CvtPlusSS2UI32 ||
+                                       sel == ext::CvtMinusSS2UI32 ||
+                                       sel == ext::CvtPlusSD2UI32 ||
+                                       sel == ext::CvtMinusSD2UI32;
+                    bool wide = sel == ext::CvtPlusSS2UI64 ||
+                                sel == ext::CvtMinusSS2UI64 ||
+                                sel == ext::CvtPlusSD2UI64 ||
+                                sel == ext::CvtMinusSD2UI64 ||
+                                sel == ext::CvtPlusSS2SI64 ||
+                                sel == ext::CvtMinusSS2SI64 ||
+                                sel == ext::CvtPlusSD2SI64 ||
+                                sel == ext::CvtMinusSD2SI64;
+                    bool round_up = sel == ext::CvtPlusSS2UI64 ||
+                                    sel == ext::CvtPlusSD2UI64 ||
+                                    sel == ext::CvtPlusSS2SI64 ||
+                                    sel == ext::CvtPlusSD2SI64 ||
+                                    sel == ext::CvtPlusSS2UI32 ||
+                                    sel == ext::CvtPlusSD2UI32 ||
+                                    sel == ext::CvtPlusSS2SI32 ||
+                                    sel == ext::CvtPlusSD2SI32;
+                    double value = single
+                        ? static_cast<double>(to_float(a)) : to_double(a);
+                    if (round_up) {
+                        value = std::ceil(value);
+                    } else {
+                        value = std::floor(value);
+                    }
+                    if (is_unsigned) {
+                        if (!wide) {
+                            if (std::isnan(value) || value < 0.0) {
+                                stack.push_back(0);
+                            } else if (value >= 4294967296.0) {
+                                stack.push_back(0xffffffffULL);
+                            } else {
+                                stack.push_back(static_cast<uint32_t>(value));
+                            }
+                        } else {
+                            if (std::isnan(value) || value < 0.0) {
+                                stack.push_back(0);
+                            } else if (value >= 18446744073709551616.0) {
+                                stack.push_back(0xffffffffffffffffULL);
+                            } else {
+                                stack.push_back(static_cast<uint64_t>(value));
+                            }
+                        }
+                    } else {
+                        if (!wide) {
+                            if (std::isnan(value) || value < -2147483648.0 ||
+                                value >= 2147483648.0) {
+                                stack.push_back(0x80000000ULL);
+                            } else {
+                                stack.push_back(static_cast<uint32_t>(
+                                    static_cast<int32_t>(value)));
+                            }
+                        } else {
+                            if (std::isnan(value) ||
+                                value < -9223372036854775808.0 ||
+                                value >= 9223372036854775808.0) {
+                                stack.push_back(0x8000000000000000ULL);
+                            } else {
+                                stack.push_back(static_cast<uint64_t>(
+                                    static_cast<int64_t>(value)));
+                            }
+                        }
+                    }
+                } else if ((sel >= ext::RoundSSNearest &&
+                            sel <= ext::RoundSDTrunc) ||
+                           sel == ext::RoundSSAway || sel == ext::RoundSDAway) {
+                    uint64_t a = pop_stack();
+                    bool single = sel == ext::RoundSSAway ||
+                                  (sel >= ext::RoundSSNearest &&
+                                   sel <= ext::RoundSSTrunc);
+                    double value = single
+                        ? static_cast<double>(to_float(a)) : to_double(a);
+                    if (sel == ext::RoundSSAway || sel == ext::RoundSDAway) {
+                        value = std::round(value);
+                    } else {
+                        int mode = single
+                            ? static_cast<int>(sel - ext::RoundSSNearest)
+                            : static_cast<int>(sel - ext::RoundSDNearest);
+                        if (mode == 0) value = std::nearbyint(value);
+                        else if (mode == 1) value = std::floor(value);
+                        else if (mode == 2) value = std::ceil(value);
+                        else value = std::trunc(value);
+                    }
+                    if (single) {
+                        stack.push_back(float_bits(static_cast<float>(value)));
+                    } else {
+                        stack.push_back(double_bits(value));
+                    }
+                } else if (sel >= ext::FmaSS && sel <= ext::FnmsubSD) {
+                    uint64_t rm_bits = pop_stack();
+                    uint64_t rn_bits = pop_stack();
+                    uint64_t ra_bits = pop_stack();
+                    bool single = sel == ext::FmaSS || sel == ext::FmsSS ||
+                                  sel == ext::FnmaddSS || sel == ext::FnmsubSS;
+                    bool neg_addend = sel == ext::FmsSS || sel == ext::FmsSD ||
+                                      sel == ext::FnmsubSS || sel == ext::FnmsubSD;
+                    bool neg_result = sel == ext::FmsSS || sel == ext::FmsSD ||
+                                      sel == ext::FnmaddSS || sel == ext::FnmaddSD;
+                    if (single) {
+                        float rn = to_float(rn_bits);
+                        float rm = to_float(rm_bits);
+                        float ra = to_float(ra_bits);
+                        float result = std::fmaf(rn, rm, neg_addend ? -ra : ra);
+                        if (neg_result) {
+                            result = -result;
+                        }
+                        stack.push_back(float_bits(result));
+                    } else {
+                        double rn = to_double(rn_bits);
+                        double rm = to_double(rm_bits);
+                        double ra = to_double(ra_bits);
+                        double result = std::fma(rn, rm, neg_addend ? -ra : ra);
+                        if (neg_result) {
+                            result = -result;
+                        }
+                        stack.push_back(double_bits(result));
+                    }
                 } else if (sel >= ext::Add2F && sel <= ext::Max2F) {
                     uint64_t b = pop_stack();
                     uint64_t a = pop_stack();

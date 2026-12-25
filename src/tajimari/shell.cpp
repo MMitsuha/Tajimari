@@ -618,6 +618,17 @@ public:
                 uint64_t used_steps = 0;
                 ++depth;
                 uint64_t result = 0;
+                // x86-64 CALL pushes a return address that the VM does not
+                // emulate as a native call. Synthesize the 8-byte return slot
+                // so the callee sees the SysV/Windows stack layout (RSP % 16
+                // == 8 at entry, stack arguments at RSP+8 after the return
+                // address), then restore the caller's RSP on return.
+                uint64_t caller_rsp = 0;
+                if (architecture_ == binary::Architecture::X86_64 &&
+                    registers.size() > 4 && registers[4] > 8) {
+                    caller_rsp = registers[4];
+                    registers[4] = caller_rsp - 8;
+                }
                 try {
                     result = vm::execute_from(
                         *program_, it->second, registers, nullptr,
@@ -631,6 +642,9 @@ public:
                 // Propagate all guest-visible integer and vector registers so
                 // FP arguments and return values survive recursive VM calls.
                 propagate_guest_registers(registers, callee_registers);
+                if (caller_rsp != 0) {
+                    registers[4] = caller_rsp;
+                }
                 registers[0] = result;
                 return;
             }

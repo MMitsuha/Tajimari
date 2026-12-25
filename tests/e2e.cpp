@@ -453,6 +453,24 @@ std::vector<SampleSpec> sample_specs() {
         {{}, false, "", 0, "init 42\nmain 7\nfini 7\n", ""});
     specs.push_back(std::move(global_order));
 
+    SampleSpec complex_sample;
+    complex_sample.name = "complex";
+    complex_sample.cases.push_back(
+        {{}, false, "", 0,
+         "result 2600 856462 10 hello-2582:2:100\n", ""});
+    specs.push_back(std::move(complex_sample));
+
+    SampleSpec stress_sample;
+    stress_sample.name = "stress";
+    stress_sample.cases.push_back(
+        {{}, false, "", 0,
+         "stress 40 155 867 0 "
+         "w0,w10,w13,w15,w17,w20,w22,w25,w27,w3,w30,w32,w34,w37,w39,"
+         "w42,w44,w47,w49,w5,w51,w54,w56,w59,w61,w64,w66,w68,w71,w73,"
+         "w76,w78,w8,w81,w83,w85,w88,w90,w93,w95 1.6469\n",
+         ""});
+    specs.push_back(std::move(stress_sample));
+
     return specs;
 }
 

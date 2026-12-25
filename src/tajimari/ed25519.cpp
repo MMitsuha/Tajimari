@@ -3,6 +3,7 @@
 // Used by the licensing runtime to verify public-key signed serial numbers.
 #include "tajimari/ed25519.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
@@ -463,7 +464,7 @@ Signature sign(std::span<const uint8_t> message, const Seed& seed,
     std::vector<u8> buffer(32 + message.size());
     std::memcpy(buffer.data(), prefix, 32);
     if (!message.empty()) {
-        std::memcpy(buffer.data() + 32, message.data(), message.size());
+        std::copy(message.begin(), message.end(), buffer.begin() + 32);
     }
     u8 nonce[32];
     hash_to_scalar(buffer.data(), buffer.size(), nonce);
