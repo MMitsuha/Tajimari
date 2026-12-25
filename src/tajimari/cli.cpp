@@ -342,7 +342,7 @@ int command_pack(const std::vector<std::string>& args,
     size_t target_vm_instructions = 0;
     size_t target_vm_functions = 0;
     // Target VM startup models a user-level main(argc, argv). Mach-O LC_MAIN
-    // provides it directly; ELF/PE use a discovered main symbol when present.
+    // provides it directly; ELF/PE use a discovered main symbol or _start recovery.
     if (!no_target_vm &&
         (info.format == binary::Format::MachO || info.main_entry_point != 0)) {
         try {
@@ -378,6 +378,9 @@ int command_pack(const std::vector<std::string>& args,
             std::cerr << "Target user-function VM translation unavailable: "
                       << error.what() << "\n";
         }
+    } else if (!no_target_vm && info.format == binary::Format::ELF) {
+        std::cerr << "Target user-function VM translation unavailable: "
+                     "could not locate main entry point\n";
     }
 
     if (string_protection) {

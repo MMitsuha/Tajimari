@@ -468,6 +468,370 @@ void parse_pe(std::span<const uint8_t> data, BinaryInfo& info) {
 // ELF
 // ---------------------------------------------------------------------------
 
+struct ElfLoadSegment {
+    uint64_t vaddr = 0;
+    uint64_t offset = 0;
+    uint64_t filesz = 0;
+    uint32_t flags = 0;
+};
+
+bool elf_exec_window(std::span<const uint8_t> data,
+                     const BinaryInfo& info,
+                     const std::vector<uint32_t>& section_types,
+                     const std::vector<ElfLoadSegment>& load_segments,
+                     uint64_t vaddr,
+                     size_t& file_offset_out,
+                     size_t& file_end_out) {
+    for (size_t i = 0; i < info.sections.size(); ++i) {
+        const Section& section = info.sections[i];
+        if (!section.executable || section.file_size == 0) {
+            continue;
+        }
+        if (i < section_types.size() && section_types[i] == 8) {  // SHT_NOBITS
+            continue;
+        }
+        if (vaddr < section.address) {
+            continue;
+        }
+        uint64_t delta = vaddr - section.address;
+        if (delta >= section.file_size) {
+            continue;
+        }
+        if (section.file_offset > data.size() ||
+            section.file_size > data.size() - section.file_offset) {
+            continue;
+        }
+        file_offset_out = static_cast<size_t>(section.file_offset + delta);
+        file_end_out = static_cast<size_t>(section.file_offset + section.file_size);
+        return true;
+    }
+    for (const ElfLoadSegment& seg : load_segments) {
+        if ((seg.flags & 1U) == 0 || seg.filesz == 0) {  // PF_X
+            continue;
+        }
+        if (vaddr < seg.vaddr) {
+            continue;
+        }
+        uint64_t delta = vaddr - seg.vaddr;
+        if (delta >= seg.filesz) {
+            continue;
+        }
+        if (seg.offset > data.size() || seg.filesz > data.size() - seg.offset) {
+            continue;
+        }
+        file_offset_out = static_cast<size_t>(seg.offset + delta);
+        file_end_out = static_cast<size_t>(seg.offset + seg.filesz);
+        return true;
+    }
+    return false;
+}
+
+uint64_t recover_elf_x86_64_main(
+    std::span<const uint8_t> data,
+    const BinaryInfo& info,
+    const std::vector<uint32_t>& section_types,
+    const std::vector<ElfLoadSegment>& load_segments) {
+    size_t start_offset = 0;
+    size_t end_offset = 0;
+    if (!elf_exec_window(data, info, section_types, load_segments,
+                         info.entry_point, start_offset, end_offset)) {
+        return 0;
+    }
+
+    const size_t limit = std::min<size_t>(end_offset - start_offset, 128);
+    size_t cursor = 0;
+    uint64_t pc = info.entry_point;
+    uint64_t rdi = 0;
+    bool has_rdi = false;
+
+    auto clears_rdi_rm = [](uint8_t rex, uint8_t modrm, bool rm_is_dest) {
+        if (rm_is_dest) {
+            return (rex & 0x01U) == 0 && (modrm & 0x07U) == 7U;
+        }
+        return (rex & 0x04U) == 0 && ((modrm >> 3) & 0x07U) == 7U;
+    };
+
+    auto finish = [&]() -> uint64_t {
+        size_t target_offset = 0;
+        size_t target_end = 0;
+        if (has_rdi &&
+            elf_exec_window(data, info, section_types, load_segments,
+                            rdi, target_offset, target_end)) {
+            return rdi;
+        }
+        return 0;
+    };
+
+    for (size_t step = 0; step < 32 && cursor < limit; ++step) {
+        size_t rem = limit - cursor;
+        size_t pos = start_offset + cursor;
+        uint8_t b0 = data[pos];
+
+        // endbr64
+        if (b0 == 0xF3 && rem >= 4 && data[pos + 1] == 0x0F &&
+            data[pos + 2] == 0x1E && data[pos + 3] == 0xFA) {
+            cursor += 4;
+            pc += 4;
+            continue;
+        }
+        // nop
+        if (b0 == 0x90) {
+            cursor += 1;
+            pc += 1;
+            continue;
+        }
+        // push/pop r64
+        if (b0 >= 0x50 && b0 <= 0x5F) {
+            if (b0 == 0x5F) {  // pop rdi
+                has_rdi = false;
+            }
+            cursor += 1;
+            pc += 1;
+            continue;
+        }
+        // push imm8
+        if (b0 == 0x6A && rem >= 2) {
+            cursor += 2;
+            pc += 2;
+            continue;
+        }
+        // call rel32 / jmp rel32
+        if ((b0 == 0xE8 || b0 == 0xE9) && rem >= 5) {
+            return finish();
+        }
+        // call/jmp qword ptr [rip + disp32]
+        if (b0 == 0xFF && rem >= 6 &&
+            (data[pos + 1] == 0x15 || data[pos + 1] == 0x25)) {
+            return finish();
+        }
+        // mov r32, imm32 (b8..bf)
+        if (b0 >= 0xB8 && b0 <= 0xBF && rem >= 5) {
+            if (b0 == 0xBF) {  // mov edi, imm32
+                rdi = read_u32(data, pos + 1, "ELF x86-64 _start mov edi");
+                has_rdi = true;
+            }
+            cursor += 5;
+            pc += 5;
+            continue;
+        }
+        // xor r32, r32 (31/33 mod=11)
+        if ((b0 == 0x31 || b0 == 0x33) && rem >= 2 &&
+            (data[pos + 1] & 0xC0U) == 0xC0U) {
+            if (clears_rdi_rm(0, data[pos + 1], b0 == 0x31)) {
+                has_rdi = false;
+            }
+            cursor += 2;
+            pc += 2;
+            continue;
+        }
+        // mov r32, r32 (89/8b mod=11)
+        if ((b0 == 0x89 || b0 == 0x8B) && rem >= 2 &&
+            (data[pos + 1] & 0xC0U) == 0xC0U) {
+            if (clears_rdi_rm(0, data[pos + 1], b0 == 0x89)) {
+                has_rdi = false;
+            }
+            cursor += 2;
+            pc += 2;
+            continue;
+        }
+        // REX-prefixed instructions common in _start
+        if (b0 >= 0x40 && b0 <= 0x4F && rem >= 2) {
+            uint8_t rex = b0;
+            uint8_t op = data[pos + 1];
+            // movabs r64, imm64
+            if (op >= 0xB8 && op <= 0xBF && rem >= 10) {
+                if ((rex & 0x08U) != 0 && (rex & 0x01U) == 0 && op == 0xBF) {
+                    rdi = read_u64(data, pos + 2, "ELF x86-64 _start movabs rdi");
+                    has_rdi = true;
+                }
+                cursor += 10;
+                pc += 10;
+                continue;
+            }
+            // xor/mov r, r (mod=11)
+            if ((op == 0x31 || op == 0x33 || op == 0x89 || op == 0x8B) &&
+                rem >= 3 && (data[pos + 2] & 0xC0U) == 0xC0U) {
+                if (clears_rdi_rm(rex, data[pos + 2],
+                                  op == 0x31 || op == 0x89)) {
+                    has_rdi = false;
+                }
+                cursor += 3;
+                pc += 3;
+                continue;
+            }
+            // alu r64, imm8 (e.g. and rsp, -16)
+            if (op == 0x83 && rem >= 4 && (data[pos + 2] & 0xC0U) == 0xC0U) {
+                if (clears_rdi_rm(rex, data[pos + 2], true)) {
+                    has_rdi = false;
+                }
+                cursor += 4;
+                pc += 4;
+                continue;
+            }
+            // mov r64, signext(imm32)
+            if (op == 0xC7 && rem >= 7 && (data[pos + 2] & 0xF8U) == 0xC0U) {
+                if (rex == 0x48 && data[pos + 2] == 0xC7) {
+                    int32_t imm = static_cast<int32_t>(
+                        read_u32(data, pos + 3, "ELF x86-64 _start mov rdi"));
+                    rdi = static_cast<uint64_t>(static_cast<int64_t>(imm));
+                    has_rdi = true;
+                } else if (clears_rdi_rm(rex, data[pos + 2], true)) {
+                    has_rdi = false;
+                }
+                cursor += 7;
+                pc += 7;
+                continue;
+            }
+            // lea r64, [rip + disp32]
+            if (op == 0x8D && rem >= 7 && (data[pos + 2] & 0xC7U) == 0x05U) {
+                if (rex == 0x48 && data[pos + 2] == 0x3D) {
+                    int32_t disp = static_cast<int32_t>(
+                        read_u32(data, pos + 3, "ELF x86-64 _start lea rdi"));
+                    rdi = (pc + 7) +
+                          static_cast<uint64_t>(static_cast<int64_t>(disp));
+                    has_rdi = true;
+                } else if (clears_rdi_rm(rex, data[pos + 2], false)) {
+                    has_rdi = false;
+                }
+                cursor += 7;
+                pc += 7;
+                continue;
+            }
+            // mov r64, [rip + disp32] (e.g. GOTPCREL): clear rdi rather than
+            // returning a GOT slot address.
+            if (op == 0x8B && rem >= 7 && (data[pos + 2] & 0xC7U) == 0x05U) {
+                if (clears_rdi_rm(rex, data[pos + 2], false)) {
+                    has_rdi = false;
+                }
+                cursor += 7;
+                pc += 7;
+                continue;
+            }
+        }
+        break;
+    }
+    return 0;
+}
+
+uint64_t recover_elf_arm64_main(
+    std::span<const uint8_t> data,
+    const BinaryInfo& info,
+    const std::vector<uint32_t>& section_types,
+    const std::vector<ElfLoadSegment>& load_segments) {
+    if ((info.entry_point & 3U) != 0) {
+        return 0;
+    }
+    size_t start_offset = 0;
+    size_t end_offset = 0;
+    if (!elf_exec_window(data, info, section_types, load_segments,
+                         info.entry_point, start_offset, end_offset)) {
+        return 0;
+    }
+
+    const size_t limit = std::min<size_t>(end_offset - start_offset, 128);
+    uint64_t x0 = 0;
+    uint64_t x0_page = 0;
+    bool has_x0 = false;
+    bool has_x0_page = false;
+
+    auto sign_extend_21 = [](uint32_t value) -> int64_t {
+        value &= 0x1FFFFFU;
+        if ((value & 0x100000U) != 0) {
+            return static_cast<int64_t>(value) - (1LL << 21);
+        }
+        return static_cast<int64_t>(value);
+    };
+
+    for (size_t offset = 0; offset + 4 <= limit; offset += 4) {
+        uint64_t pc = info.entry_point + offset;
+        uint32_t insn = read_u32(data, start_offset + offset,
+                                 "ELF ARM64 _start instruction");
+        // HINT (nop, bti, etc.)
+        if ((insn & 0xFFFFF01FU) == 0xD503201FU) {
+            continue;
+        }
+        // BL rel26 / B rel26
+        if ((insn & 0xFC000000U) == 0x94000000U ||
+            (insn & 0xFC000000U) == 0x14000000U) {
+            size_t target_offset = 0;
+            size_t target_end = 0;
+            if (has_x0 &&
+                elf_exec_window(data, info, section_types, load_segments,
+                                x0, target_offset, target_end)) {
+                return x0;
+            }
+            return 0;
+        }
+        // RET / BRK / HLT
+        if (insn == 0xD65F03C0U || (insn & 0xFFE0001FU) == 0xD4200000U ||
+            (insn & 0xFFE0001FU) == 0xD4400000U) {
+            return 0;
+        }
+        // ADRP x0, page
+        if ((insn & 0x9F00001FU) == 0x90000000U) {
+            uint32_t immlo = (insn >> 29) & 0x3U;
+            uint32_t immhi = (insn >> 5) & 0x7FFFFU;
+            int64_t imm21 = sign_extend_21((immhi << 2) | immlo);
+            x0_page = (pc & ~uint64_t{0xFFF}) +
+                      (static_cast<uint64_t>(imm21) << 12);
+            has_x0 = false;
+            has_x0_page = true;
+            continue;
+        }
+        // ADR x0, target
+        if ((insn & 0x9F00001FU) == 0x10000000U) {
+            uint32_t immlo = (insn >> 29) & 0x3U;
+            uint32_t immhi = (insn >> 5) & 0x7FFFFU;
+            int64_t imm21 = sign_extend_21((immhi << 2) | immlo);
+            x0 = pc + static_cast<uint64_t>(imm21);
+            has_x0 = true;
+            has_x0_page = false;
+            continue;
+        }
+        // ADD x0, x0, #imm12[, lsl #12]
+        if ((insn & 0xFF8003FFU) == 0x91000000U) {
+            uint64_t imm12 = (insn >> 10) & 0xFFFU;
+            if ((insn & (1U << 22)) != 0) {
+                imm12 <<= 12;
+            }
+            if (has_x0_page) {
+                x0 = x0_page + imm12;
+                has_x0 = true;
+                has_x0_page = false;
+            } else if (has_x0) {
+                x0 += imm12;
+            }
+            continue;
+        }
+        // MOVZ x0, #imm16[, lsl #hw*16]
+        if ((insn & 0xFF80001FU) == 0xD2800000U) {
+            uint32_t hw = (insn >> 21) & 0x3U;
+            uint64_t imm16 = (insn >> 5) & 0xFFFFU;
+            x0 = imm16 << (hw * 16U);
+            has_x0 = true;
+            has_x0_page = false;
+            continue;
+        }
+        // MOVK x0, #imm16[, lsl #hw*16]
+        if ((insn & 0xFF80001FU) == 0xF2800000U) {
+            uint32_t hw = (insn >> 21) & 0x3U;
+            uint64_t imm16 = (insn >> 5) & 0xFFFFU;
+            if (has_x0) {
+                uint64_t shift = hw * 16U;
+                x0 = (x0 & ~(uint64_t{0xFFFF} << shift)) | (imm16 << shift);
+            }
+            continue;
+        }
+        // Any other instruction targeting Rd=0 (including LDR x0, [x0, #got_lo12])
+        // invalidates the tracked x0 address.
+        if ((insn & 0x1FU) == 0U) {
+            has_x0 = false;
+            has_x0_page = false;
+        }
+    }
+    return 0;
+}
+
 void parse_elf(std::span<const uint8_t> data, BinaryInfo& info) {
     require_range(data, 0, 52, "ELF header");
     if (data[0] != 0x7F || data[1] != 'E' || data[2] != 'L' || data[3] != 'F') {
@@ -507,6 +871,7 @@ void parse_elf(std::span<const uint8_t> data, BinaryInfo& info) {
     info.file_size = data.size();
 
     uint64_t base = std::numeric_limits<uint64_t>::max();
+    std::vector<ElfLoadSegment> load_segments;
     if (phoff != 0 && phnum > 0) {
         const uint16_t expected_phentsize = elf64 ? 56 : 32;
         if (phentsize < expected_phentsize) {
@@ -519,10 +884,20 @@ void parse_elf(std::span<const uint8_t> data, BinaryInfo& info) {
             require_range(data, base_offset, phentsize, "ELF program header");
             uint32_t type = read_u32(data, base_offset, "ELF segment type");
             if (type == 1) {  // PT_LOAD
-                uint64_t vaddr = elf64
-                    ? read_u64(data, base_offset + 16, "ELF segment address")
-                    : read_u32(data, base_offset + 8, "ELF segment address");
-                base = std::min(base, vaddr);
+                ElfLoadSegment segment;
+                if (elf64) {
+                    segment.flags = read_u32(data, base_offset + 4, "ELF segment flags");
+                    segment.offset = read_u64(data, base_offset + 8, "ELF segment offset");
+                    segment.vaddr = read_u64(data, base_offset + 16, "ELF segment address");
+                    segment.filesz = read_u64(data, base_offset + 32, "ELF segment file size");
+                } else {
+                    segment.offset = read_u32(data, base_offset + 4, "ELF segment offset");
+                    segment.vaddr = read_u32(data, base_offset + 8, "ELF segment address");
+                    segment.filesz = read_u32(data, base_offset + 16, "ELF segment file size");
+                    segment.flags = read_u32(data, base_offset + 24, "ELF segment flags");
+                }
+                base = std::min(base, segment.vaddr);
+                load_segments.push_back(segment);
             }
         }
     }
@@ -709,6 +1084,19 @@ void parse_elf(std::span<const uint8_t> data, BinaryInfo& info) {
         if (exported.name == "main" || exported.name == "_main") {
             info.main_entry_point = exported.address;
             break;
+        }
+    }
+
+    // Stripped ELFs omit .symtab, so recover main() from the CRT _start stub
+    // when it passes main as the first argument to __libc_start_main.
+    if (info.main_entry_point == 0 && info.is_executable && info.is_64 &&
+        info.entry_point != 0) {
+        if (info.architecture == Architecture::X86_64) {
+            info.main_entry_point = recover_elf_x86_64_main(
+                data, info, section_types, load_segments);
+        } else if (info.architecture == Architecture::ARM_64) {
+            info.main_entry_point = recover_elf_arm64_main(
+                data, info, section_types, load_segments);
         }
     }
 }

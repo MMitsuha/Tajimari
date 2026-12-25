@@ -1043,6 +1043,14 @@ void test_sdk_licensing_and_virtual_files(TestContext& context) {
     if (pack.exit_code != 0) {
         throw Error("pack SDK sample failed: " + pack.err);
     }
+#if defined(__APPLE__) || defined(__linux__)
+    check(contains(pack.out, "target-virtualization"),
+          "pack virtualizes target user code for sdk_sample (output: " +
+              pack.out + " stderr: " + pack.err + ")");
+    check(!contains(pack.err, "translation unavailable"),
+          "pack has no translator fallback warning for sdk_sample (stderr: " +
+              pack.err + ")");
+#endif
     check(contains(pack.out, "licensing"), "SDK pack enables licensing");
     check(contains(pack.out, "virtual-files"),
           "SDK pack enables virtual files");
@@ -1138,6 +1146,14 @@ void test_sdk_licensing_and_virtual_files(TestContext& context) {
     if (ed_pack.exit_code != 0) {
         throw Error("pack Ed25519 SDK sample failed: " + ed_pack.err);
     }
+#if defined(__APPLE__) || defined(__linux__)
+    check(contains(ed_pack.out, "target-virtualization"),
+          "pack virtualizes target user code for sdk_sample Ed25519 (output: " +
+              ed_pack.out + " stderr: " + ed_pack.err + ")");
+    check(!contains(ed_pack.err, "translation unavailable"),
+          "pack has no translator fallback warning for sdk_sample Ed25519 (stderr: " +
+              ed_pack.err + ")");
+#endif
     RunResult ed_run = context.run(ed_path, {ed_serial});
     if (ed_run.exit_code != 0) {
         throw Error("protected Ed25519 SDK sample failed: exit=" +

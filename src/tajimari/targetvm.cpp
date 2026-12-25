@@ -5444,7 +5444,8 @@ constexpr uint8_t X86_TEMP_C = 23;
 constexpr uint8_t X86_TEMP_D = 24;
 constexpr uint8_t X86_TEMP_E = 25;
 constexpr uint8_t X86_TLS_REG = 26;    // host FS base for segment-override loads
-constexpr uint8_t X86_XMM_BASE = 32;  // low qword of xmmN = base + 2*N
+constexpr uint8_t X86_XMM_BASE = 32;     // low qword of xmmN = base + 2*N
+constexpr uint8_t X86_YMM_HI_BASE = 64;  // upper 128 bits of ymmN = base + 2*N
 
 struct X86Operand {
     bool is_register = false;
@@ -5871,6 +5872,16 @@ Translation translate_x86_entry(std::span<const uint8_t> target,
         };
         auto xmm_high_index = [](uint8_t xmm) -> uint8_t {
             return static_cast<uint8_t>(X86_XMM_BASE + xmm * 2U + 1U);
+        };
+        auto ymm_hi_low_index = [](uint8_t ymm) -> uint8_t {
+            return static_cast<uint8_t>(X86_YMM_HI_BASE + ymm * 2U);
+        };
+        auto ymm_hi_high_index = [](uint8_t ymm) -> uint8_t {
+            return static_cast<uint8_t>(X86_YMM_HI_BASE + ymm * 2U + 1U);
+        };
+        auto emit_zero_ymm_upper = [&](uint8_t ymm) {
+            lines.push_back("mov " + vm_reg(ymm_hi_low_index(ymm)) + ", 0");
+            lines.push_back("mov " + vm_reg(ymm_hi_high_index(ymm)) + ", 0");
         };
         auto emit_load_mem128 = [&](uint8_t lo_vm, uint8_t hi_vm,
                                     const X86Operand& operand) {
@@ -9607,6 +9618,3305 @@ Translation translate_x86_entry(std::span<const uint8_t> target,
 
             throw Error("unsupported x86-64 0F opcode 0x" + hex_u64(second) +
                         " at 0x" + hex_u64(pc));
+        }
+
+        // VEX-encoded AVX / AVX2 / FMA / BMI1 / BMI2 instructions (C5 / C4).
+        if (opcode == 0xC5 || opcode == 0xC4) {
+            if (rex_seen || prefix66 || prefixF2 || prefixF3 || lock_prefix) {
+                throw Error("invalid legacy prefix before VEX at 0x" +
+                            hex_u64(pc));
+            }
+            uint8_t vex_r = 0;
+            uint8_t vex_x = 0;
+            uint8_t vex_b = 0;
+            uint8_t vex_w = 0;
+            uint8_t vex_m = 1;
+            uint8_t vex_vvvv = 0;
+            uint8_t vex_l = 0;
+            uint8_t vex_pp = 0;  // 0=none, 1=66, 2=F3, 3=F2
+            if (opcode == 0xC5) {
+                uint8_t b1 = byte_at(pc + len);
+                ++len;
+                vex_r = static_cast<uint8_t>((~(b1 >> 7)) & 1U);
+                vex_m = 1U;
+                vex_vvvv = static_cast<uint8_t>((~(b1 >> 3)) & 0x0FU);
+                vex_l = static_cast<uint8_t>((b1 >> 2) & 1U);
+                vex_pp = static_cast<uint8_t>(b1 & 3U);
+            } else {
+                uint8_t b1 = byte_at(pc + len);
+                uint8_t b2 = byte_at(pc + len + 1);
+                len += 2;
+                vex_r = static_cast<uint8_t>((~(b1 >> 7)) & 1U);
+                vex_x = static_cast<uint8_t>((~(b1 >> 6)) & 1U);
+                vex_b = static_cast<uint8_t>((~(b1 >> 5)) & 1U);
+                vex_m = static_cast<uint8_t>(b1 & 0x1FU);
+                vex_w = static_cast<uint8_t>((b2 >> 7) & 1U);
+                vex_vvvv = static_cast<uint8_t>((~(b2 >> 3)) & 0x0FU);
+                vex_l = static_cast<uint8_t>((b2 >> 2) & 1U);
+                vex_pp = static_cast<uint8_t>(b2 & 3U);
+            }
+            uint32_t vex_rex = (vex_w ? 8U : 0U) | (vex_r ? 4U : 0U) |
+                               (vex_x ? 2U : 0U) | (vex_b ? 1U : 0U);
+            uint8_t vex_op = byte_at(pc + len);
+            ++len;
+            const bool v66 = vex_pp == 1U;
+            const bool vF3 = vex_pp == 2U;
+            const bool vF2 = vex_pp == 3U;
+            const bool vNone = vex_pp == 0U;
+            const uint32_t num_lanes = vex_l ? 2U : 1U;
+
+            auto vec_q = [&](uint8_t reg, uint32_t q_idx) -> uint8_t {
+                return q_idx < 2U
+                    ? static_cast<uint8_t>(X86_XMM_BASE + reg * 2U + q_idx)
+                    : static_cast<uint8_t>(X86_YMM_HI_BASE + reg * 2U +
+                                           (q_idx - 2U));
+            };
+            auto finish_vex_dst = [&](uint8_t dst_reg) {
+                if (!vex_l) {
+                    emit_zero_ymm_upper(dst_reg);
+                }
+            };
+            auto load_src2_lane = [&](const X86Operand& op, uint32_t lane,
+                                      uint8_t tmp_lo, uint8_t tmp_hi)
+                -> std::pair<uint8_t, uint8_t> {
+                if (op.is_register) {
+                    return {vec_q(op.register_index, lane * 2U),
+                            vec_q(op.register_index, lane * 2U + 1U)};
+                }
+                X86Operand lane_op = op;
+                lane_op.displacement += static_cast<int64_t>(lane) * 16LL;
+                emit_load_mem128(tmp_lo, tmp_hi, lane_op);
+                return {tmp_lo, tmp_hi};
+            };
+            auto store_vec_mem256 = [&](uint8_t reg, const X86Operand& op) {
+                std::string address = emit_address(op);
+                std::string off = vm_reg(X86_TEMP_E);
+                lines.push_back("store64 " + address + ", " +
+                                vm_reg(vec_q(reg, 0)) + ", " +
+                                vm_reg(X86_ZERO_REG));
+                lines.push_back("mov " + off + ", 8");
+                lines.push_back("store64 " + address + ", " +
+                                vm_reg(vec_q(reg, 1)) + ", " + off);
+                lines.push_back("mov " + off + ", 16");
+                lines.push_back("store64 " + address + ", " +
+                                vm_reg(vec_q(reg, 2)) + ", " + off);
+                lines.push_back("mov " + off + ", 24");
+                lines.push_back("store64 " + address + ", " +
+                                vm_reg(vec_q(reg, 3)) + ", " + off);
+            };
+            auto load_vec_mem256 = [&](uint8_t reg, const X86Operand& op) {
+                std::string address = emit_address(op);
+                std::string off = vm_reg(X86_TEMP_E);
+                lines.push_back("load64 " + vm_reg(vec_q(reg, 0)) + ", " +
+                                address + ", " + vm_reg(X86_ZERO_REG));
+                lines.push_back("mov " + off + ", 8");
+                lines.push_back("load64 " + vm_reg(vec_q(reg, 1)) + ", " +
+                                address + ", " + off);
+                lines.push_back("mov " + off + ", 16");
+                lines.push_back("load64 " + vm_reg(vec_q(reg, 2)) + ", " +
+                                address + ", " + off);
+                lines.push_back("mov " + off + ", 24");
+                lines.push_back("load64 " + vm_reg(vec_q(reg, 3)) + ", " +
+                                address + ", " + off);
+            };
+            auto emit_vex_scalar_merge = [&](uint8_t dst, uint8_t src1,
+                                             uint8_t result_lo_vm,
+                                             bool is_single) {
+                std::string src1_hi = vm_reg(xmm_high_index(src1));
+                std::string res = vm_reg(X86_TEMP_D);
+                if (result_lo_vm != X86_TEMP_D) {
+                    lines.push_back("mov " + res + ", " + vm_reg(result_lo_vm));
+                }
+                if (is_single) {
+                    std::string keep = vm_reg(X86_TEMP_C);
+                    lines.push_back("mov " + keep + ", " +
+                                    vm_reg(xmm_low_index(src1)));
+                    lines.push_back("and " + keep + ", 0xffffffff00000000");
+                    lines.push_back("and " + res + ", 0xffffffff");
+                    lines.push_back("or " + res + ", " + keep);
+                }
+                lines.push_back("mov " + vm_reg(xmm_high_index(dst)) + ", " +
+                                src1_hi);
+                lines.push_back("mov " + vm_reg(xmm_low_index(dst)) + ", " +
+                                res);
+                emit_zero_ymm_upper(dst);
+            };
+            auto emit_bmi_cf_zf_sf_no_of = [&](const std::string& val_r,
+                                               uint32_t width,
+                                               const std::string& cf_r) {
+                // Pack flags: bit0=CF, bit1=OF(0), bit2=ZF, bit3=SF.
+                uint64_t mask = bit_mask(width);
+                std::string v = vm_reg(X86_TEMP_B);
+                std::string flags = vm_reg(X86_TEMP_C);
+                std::string tag = "BMIF_" + hex_u64(pc);
+                lines.push_back("mov " + v + ", " + val_r);
+                lines.push_back("and " + v + ", " + hex_imm(mask));
+                lines.push_back("mov " + flags + ", " + cf_r);
+                lines.push_back("and " + flags + ", 1");
+                lines.push_back("cmp " + v + ", 0");
+                lines.push_back("jne " + tag + "_nz");
+                lines.push_back("or " + flags + ", 4");
+                lines.push_back(tag + "_nz:");
+                lines.push_back("shr " + v + ", " +
+                                std::to_string(width - 1U));
+                lines.push_back("and " + v + ", 1");
+                lines.push_back("shl " + v + ", 3");
+                lines.push_back("or " + flags + ", " + v);
+                lines.push_back("push " + flags);
+                lines.push_back("popflags");
+            };
+
+            if (vex_m == 1U) {
+                // VZEROUPPER (VEX.128.0F 77) / VZEROALL (VEX.256.0F 77).
+                if (vex_op == 0x77 && vNone) {
+                    if (vex_l) {
+                        for (uint8_t r = 0; r < 16U; ++r) {
+                            lines.push_back("mov " + vm_reg(xmm_low_index(r)) +
+                                            ", 0");
+                            lines.push_back("mov " + vm_reg(xmm_high_index(r)) +
+                                            ", 0");
+                            emit_zero_ymm_upper(r);
+                        }
+                    } else {
+                        for (uint8_t r = 0; r < 16U; ++r) {
+                            emit_zero_ymm_upper(r);
+                        }
+                    }
+                    return finish(false, false, 0);
+                }
+
+                // VMOVUPS/PD/SS/SD (10/11), VMOVAPS/PD (28/29),
+                // VMOVDQA/DQU (6F/7F).
+                if ((vex_op == 0x10 || vex_op == 0x11) ||
+                    ((vex_op == 0x28 || vex_op == 0x29) && (vNone || v66)) ||
+                    ((vex_op == 0x6F || vex_op == 0x7F) && (v66 || vF3))) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    bool is_store = vex_op == 0x11 || vex_op == 0x29 ||
+                                    vex_op == 0x7F;
+                    bool scalar = (vex_op == 0x10 || vex_op == 0x11) &&
+                                  (vF2 || vF3);
+                    if (scalar) {
+                        uint32_t scalar_bits = vF3 ? 32U : 64U;
+                        if (!is_store) {
+                            uint8_t dst = modrm.reg_field;
+                            if (modrm.operand.is_register) {
+                                lines.push_back("mov " + vm_reg(X86_TEMP_D) +
+                                                ", " + vm_reg(xmm_low_index(
+                                                    modrm.operand.register_index)));
+                                emit_vex_scalar_merge(dst, vex_vvvv, X86_TEMP_D,
+                                                      vF3);
+                            } else {
+                                emit_load_scalar_mem(X86_TEMP_A, modrm.operand,
+                                                     scalar_bits);
+                                lines.push_back("mov " +
+                                                vm_reg(xmm_low_index(dst)) +
+                                                ", " + vm_reg(X86_TEMP_A));
+                                lines.push_back("mov " +
+                                                vm_reg(xmm_high_index(dst)) +
+                                                ", 0");
+                                emit_zero_ymm_upper(dst);
+                            }
+                        } else if (modrm.operand.is_register) {
+                            uint8_t dst = modrm.operand.register_index;
+                            lines.push_back("mov " + vm_reg(X86_TEMP_D) + ", " +
+                                            vm_reg(xmm_low_index(
+                                                modrm.reg_field)));
+                            emit_vex_scalar_merge(dst, vex_vvvv, X86_TEMP_D,
+                                                  vF3);
+                        } else {
+                            emit_store_scalar_mem(
+                                xmm_low_index(modrm.reg_field), modrm.operand,
+                                scalar_bits);
+                        }
+                    } else if (!is_store) {
+                        uint8_t dst = modrm.reg_field;
+                        if (modrm.operand.is_register) {
+                            uint8_t src = modrm.operand.register_index;
+                            uint32_t qs = vex_l ? 4U : 2U;
+                            for (uint32_t q = 0; q < qs; ++q) {
+                                lines.push_back("mov " + vm_reg(vec_q(dst, q)) +
+                                                ", " + vm_reg(vec_q(src, q)));
+                            }
+                        } else if (vex_l) {
+                            load_vec_mem256(dst, modrm.operand);
+                        } else {
+                            emit_load_mem128(xmm_low_index(dst),
+                                             xmm_high_index(dst),
+                                             modrm.operand);
+                        }
+                        finish_vex_dst(dst);
+                    } else {
+                        uint8_t src = modrm.reg_field;
+                        if (modrm.operand.is_register) {
+                            uint8_t dst = modrm.operand.register_index;
+                            uint32_t qs = vex_l ? 4U : 2U;
+                            for (uint32_t q = 0; q < qs; ++q) {
+                                lines.push_back("mov " + vm_reg(vec_q(dst, q)) +
+                                                ", " + vm_reg(vec_q(src, q)));
+                            }
+                            finish_vex_dst(dst);
+                        } else if (vex_l) {
+                            store_vec_mem256(src, modrm.operand);
+                        } else {
+                            emit_store_mem128(xmm_low_index(src),
+                                              xmm_high_index(src),
+                                              modrm.operand);
+                        }
+                    }
+                    return finish(false, false, 0);
+                }
+
+                // VMOVLPS/LPD/HLPS (12), VMOVHPS/HPD/LHPS (16),
+                // VMOVLPS/LPD store (13), VMOVHPS/HPD store (17).
+                if ((vex_op == 0x12 || vex_op == 0x16 || vex_op == 0x13 ||
+                     vex_op == 0x17) && (vNone || v66)) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    bool high_half = vex_op == 0x16 || vex_op == 0x17;
+                    bool is_store = vex_op == 0x13 || vex_op == 0x17;
+                    if (is_store) {
+                        uint8_t src_q = high_half
+                            ? xmm_high_index(modrm.reg_field)
+                            : xmm_low_index(modrm.reg_field);
+                        emit_store_scalar_mem(src_q, modrm.operand, 64U);
+                    } else {
+                        uint8_t dst = modrm.reg_field;
+                        if (modrm.operand.is_register) {
+                            uint8_t src = modrm.operand.register_index;
+                            if (high_half) {
+                                // VMOVLHPS: {src[63:0], vvvv[63:0]}
+                                lines.push_back("mov " + vm_reg(X86_TEMP_A) +
+                                                ", " +
+                                                vm_reg(xmm_low_index(vex_vvvv)));
+                                lines.push_back("mov " + vm_reg(X86_TEMP_B) +
+                                                ", " +
+                                                vm_reg(xmm_low_index(src)));
+                            } else {
+                                // VMOVHLPS: {vvvv[127:64], src[127:64]}
+                                lines.push_back("mov " + vm_reg(X86_TEMP_A) +
+                                                ", " +
+                                                vm_reg(xmm_high_index(src)));
+                                lines.push_back("mov " + vm_reg(X86_TEMP_B) +
+                                                ", " +
+                                                vm_reg(xmm_high_index(vex_vvvv)));
+                            }
+                        } else {
+                            emit_load_scalar_mem(X86_TEMP_C, modrm.operand,
+                                                 64U);
+                            if (high_half) {
+                                lines.push_back("mov " + vm_reg(X86_TEMP_A) +
+                                                ", " +
+                                                vm_reg(xmm_low_index(vex_vvvv)));
+                                lines.push_back("mov " + vm_reg(X86_TEMP_B) +
+                                                ", " + vm_reg(X86_TEMP_C));
+                            } else {
+                                lines.push_back("mov " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(X86_TEMP_C));
+                                lines.push_back("mov " + vm_reg(X86_TEMP_B) +
+                                                ", " +
+                                                vm_reg(xmm_high_index(vex_vvvv)));
+                            }
+                        }
+                        lines.push_back("mov " + vm_reg(xmm_low_index(dst)) +
+                                        ", " + vm_reg(X86_TEMP_A));
+                        lines.push_back("mov " + vm_reg(xmm_high_index(dst)) +
+                                        ", " + vm_reg(X86_TEMP_B));
+                        emit_zero_ymm_upper(dst);
+                    }
+                    return finish(false, false, 0);
+                }
+
+                // VMOVSLDUP (F3 0F 12), VMOVSHDUP (F3 0F 16),
+                // VMOVDDUP (F2 0F 12).
+                if ((vex_op == 0x12 || vex_op == 0x16) &&
+                    (vF3 || (vF2 && vex_op == 0x12))) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint8_t dst = modrm.reg_field;
+                    for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+                        uint8_t d_lo = vec_q(dst, lane * 2U);
+                        uint8_t d_hi = vec_q(dst, lane * 2U + 1U);
+                        if (vF2) {
+                            if (modrm.operand.is_register) {
+                                lines.push_back("mov " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(vec_q(
+                                                    modrm.operand.register_index,
+                                                    lane * 2U)));
+                            } else {
+                                X86Operand lane_op = modrm.operand;
+                                lane_op.displacement +=
+                                    static_cast<int64_t>(lane) * 16LL;
+                                emit_load_scalar_mem(X86_TEMP_A, lane_op, 64U);
+                            }
+                            lines.push_back("mov " + vm_reg(d_lo) + ", " +
+                                            vm_reg(X86_TEMP_A));
+                            lines.push_back("mov " + vm_reg(d_hi) + ", " +
+                                            vm_reg(X86_TEMP_A));
+                        } else {
+                            auto src = load_src2_lane(modrm.operand, lane,
+                                                      X86_TEMP_C, X86_TEMP_D);
+                            bool odd = vex_op == 0x16;
+                            auto dup_q = [&](uint8_t out_q, uint8_t in_q) {
+                                lines.push_back("mov " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(in_q));
+                                if (odd) {
+                                    lines.push_back("shr " +
+                                                    vm_reg(X86_TEMP_A) +
+                                                    ", 32");
+                                }
+                                lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                                ", 0xffffffff");
+                                lines.push_back("mov " + vm_reg(X86_TEMP_B) +
+                                                ", " + vm_reg(X86_TEMP_A));
+                                lines.push_back("shl " + vm_reg(X86_TEMP_B) +
+                                                ", 32");
+                                lines.push_back("or " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(X86_TEMP_B));
+                                lines.push_back("mov " + vm_reg(out_q) + ", " +
+                                                vm_reg(X86_TEMP_A));
+                            };
+                            dup_q(d_lo, src.first);
+                            dup_q(d_hi, src.second);
+                        }
+                    }
+                    finish_vex_dst(dst);
+                    return finish(false, false, 0);
+                }
+
+                // VUNPCKLPS/HPS (0F 14/15) and VUNPCKLPD/HPD (66 0F 14/15).
+                if ((vex_op == 0x14 || vex_op == 0x15) && (vNone || v66)) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    bool high = vex_op == 0x15;
+                    uint8_t dst = modrm.reg_field;
+                    for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+                        uint8_t s1_lo = vec_q(vex_vvvv, lane * 2U);
+                        uint8_t s1_hi = vec_q(vex_vvvv, lane * 2U + 1U);
+                        auto s2 = load_src2_lane(modrm.operand, lane,
+                                                 X86_TEMP_C, X86_TEMP_D);
+                        uint8_t d_lo = vec_q(dst, lane * 2U);
+                        uint8_t d_hi = vec_q(dst, lane * 2U + 1U);
+                        if (v66) {
+                            uint8_t a_q = high ? s1_hi : s1_lo;
+                            uint8_t b_q = high ? s2.second : s2.first;
+                            lines.push_back("mov " + vm_reg(X86_TEMP_A) + ", " +
+                                            vm_reg(a_q));
+                            lines.push_back("mov " + vm_reg(X86_TEMP_B) + ", " +
+                                            vm_reg(b_q));
+                            lines.push_back("mov " + vm_reg(d_lo) + ", " +
+                                            vm_reg(X86_TEMP_A));
+                            lines.push_back("mov " + vm_reg(d_hi) + ", " +
+                                            vm_reg(X86_TEMP_B));
+                        } else {
+                            uint8_t a_q = high ? s1_hi : s1_lo;
+                            uint8_t b_q = high ? s2.second : s2.first;
+                            lines.push_back("mov " + vm_reg(X86_TEMP_A) + ", " +
+                                            vm_reg(a_q));
+                            lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                            ", 0xffffffff");
+                            lines.push_back("mov " + vm_reg(X86_TEMP_B) + ", " +
+                                            vm_reg(b_q));
+                            lines.push_back("and " + vm_reg(X86_TEMP_B) +
+                                            ", 0xffffffff");
+                            lines.push_back("shl " + vm_reg(X86_TEMP_B) +
+                                            ", 32");
+                            lines.push_back("or " + vm_reg(X86_TEMP_A) + ", " +
+                                            vm_reg(X86_TEMP_B));
+                            lines.push_back("mov " + vm_reg(X86_TEMP_E) + ", " +
+                                            vm_reg(a_q));
+                            lines.push_back("shr " + vm_reg(X86_TEMP_E) +
+                                            ", 32");
+                            lines.push_back("mov " + vm_reg(X86_TEMP_B) + ", " +
+                                            vm_reg(b_q));
+                            lines.push_back("and " + vm_reg(X86_TEMP_B) +
+                                            ", 0xffffffff00000000");
+                            lines.push_back("or " + vm_reg(X86_TEMP_E) + ", " +
+                                            vm_reg(X86_TEMP_B));
+                            lines.push_back("mov " + vm_reg(d_lo) + ", " +
+                                            vm_reg(X86_TEMP_A));
+                            lines.push_back("mov " + vm_reg(d_hi) + ", " +
+                                            vm_reg(X86_TEMP_E));
+                        }
+                    }
+                    finish_vex_dst(dst);
+                    return finish(false, false, 0);
+                }
+
+                // Packed integer add/sub/mul/bitwise (66 0F FC..EF).
+                {
+                    struct VecBinOp { int width; const char* op; bool bitwise; };
+                    VecBinOp vec_op{0, nullptr, false};
+                    if (v66) {
+                        switch (vex_op) {
+                            case 0xFC: vec_op = {1, "add", false}; break;
+                            case 0xFD: vec_op = {2, "add", false}; break;
+                            case 0xFE: vec_op = {4, "add", false}; break;
+                            case 0xD4: vec_op = {8, "add", false}; break;
+                            case 0xF8: vec_op = {1, "sub", false}; break;
+                            case 0xF9: vec_op = {2, "sub", false}; break;
+                            case 0xFA: vec_op = {4, "sub", false}; break;
+                            case 0xFB: vec_op = {8, "sub", false}; break;
+                            case 0xD5: vec_op = {2, "mul", false}; break;
+                            case 0xDB: vec_op = {0, "and", true}; break;
+                            case 0xEB: vec_op = {0, "or", true}; break;
+                            case 0xEF: vec_op = {0, "xor", true}; break;
+                            default: break;
+                        }
+                    }
+                    if (vec_op.op != nullptr) {
+                        ModRmDecoded modrm = parse_modrm(vex_rex);
+                        uint8_t dst = modrm.reg_field;
+                        std::string result = vm_reg(X86_TEMP_A);
+                        std::string lane_a = vm_reg(X86_TEMP_B);
+                        std::string lane_b = vm_reg(X86_TEMP_C);
+                        uint64_t lane_mask = vec_op.width == 8
+                            ? ~0ULL
+                            : ((uint64_t{1} << (vec_op.width * 8)) - 1ULL);
+                        auto emit_q = [&](uint8_t out_q, uint8_t lhs_q,
+                                          uint8_t rhs_q) {
+                            if (vec_op.bitwise) {
+                                lines.push_back("mov " + result + ", " +
+                                                vm_reg(lhs_q));
+                                lines.push_back(std::string(vec_op.op) + " " +
+                                                result + ", " + vm_reg(rhs_q));
+                                lines.push_back("mov " + vm_reg(out_q) + ", " +
+                                                result);
+                                return;
+                            }
+                            if (vec_op.width == 8) {
+                                lines.push_back("mov " + result + ", " +
+                                                vm_reg(lhs_q));
+                                lines.push_back(std::string(vec_op.op) + " " +
+                                                result + ", " + vm_reg(rhs_q));
+                                lines.push_back("mov " + vm_reg(out_q) + ", " +
+                                                result);
+                                return;
+                            }
+                            int lanes = 8 / vec_op.width;
+                            lines.push_back("push " + vm_reg(rhs_q));
+                            lines.push_back("push " + vm_reg(lhs_q));
+                            lines.push_back("pop " + vm_reg(X86_VAL_REG));
+                            lines.push_back("pop " + vm_reg(X86_EXTRA_REG));
+                            for (int i = 0; i < lanes; ++i) {
+                                unsigned shift = static_cast<unsigned>(
+                                    i * vec_op.width * 8);
+                                lines.push_back("mov " + lane_a + ", " +
+                                                vm_reg(X86_VAL_REG));
+                                lines.push_back("mov " + lane_b + ", " +
+                                                vm_reg(X86_EXTRA_REG));
+                                if (shift != 0) {
+                                    lines.push_back("shr " + lane_a + ", " +
+                                                    std::to_string(shift));
+                                    lines.push_back("shr " + lane_b + ", " +
+                                                    std::to_string(shift));
+                                }
+                                lines.push_back("and " + lane_a + ", " +
+                                                hex_imm(lane_mask));
+                                lines.push_back("and " + lane_b + ", " +
+                                                hex_imm(lane_mask));
+                                lines.push_back(std::string(vec_op.op) + " " +
+                                                lane_a + ", " + lane_b);
+                                lines.push_back("and " + lane_a + ", " +
+                                                hex_imm(lane_mask));
+                                if (shift != 0) {
+                                    lines.push_back("shl " + lane_a + ", " +
+                                                    std::to_string(shift));
+                                }
+                                if (i == 0) {
+                                    lines.push_back("mov " + result + ", " +
+                                                    lane_a);
+                                } else {
+                                    lines.push_back("or " + result + ", " +
+                                                    lane_a);
+                                }
+                            }
+                            lines.push_back("mov " + vm_reg(out_q) + ", " +
+                                            result);
+                        };
+                        for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+                            auto s2 = load_src2_lane(modrm.operand, lane,
+                                                     X86_TEMP_D, X86_TEMP_E);
+                            emit_q(vec_q(dst, lane * 2U),
+                                   vec_q(vex_vvvv, lane * 2U), s2.first);
+                            emit_q(vec_q(dst, lane * 2U + 1U),
+                                   vec_q(vex_vvvv, lane * 2U + 1U), s2.second);
+                        }
+                        finish_vex_dst(dst);
+                        return finish(false, false, 0);
+                    }
+                }
+
+                // VAND/VANDN/VOR/VXOR PS/PD (54..57) and VPANDN (DF).
+                if (((vex_op == 0x54 || vex_op == 0x55 || vex_op == 0x56 ||
+                      vex_op == 0x57) && (vNone || v66)) ||
+                    (vex_op == 0xDF && v66)) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint8_t dst = modrm.reg_field;
+                    for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+                        auto s2 = load_src2_lane(modrm.operand, lane,
+                                                 X86_TEMP_C, X86_TEMP_D);
+                        for (uint32_t h = 0; h < 2U; ++h) {
+                            uint8_t s1_q = vec_q(vex_vvvv, lane * 2U + h);
+                            uint8_t s2_q = h == 0 ? s2.first : s2.second;
+                            uint8_t d_q = vec_q(dst, lane * 2U + h);
+                            lines.push_back("mov " + vm_reg(X86_TEMP_A) + ", " +
+                                            vm_reg(s1_q));
+                            if (vex_op == 0x54) {
+                                lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(s2_q));
+                            } else if (vex_op == 0x56) {
+                                lines.push_back("or " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(s2_q));
+                            } else if (vex_op == 0x57) {
+                                lines.push_back("xor " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(s2_q));
+                            } else {
+                                // VANDN / VPANDN: (~src1) & src2
+                                lines.push_back("nor " + vm_reg(X86_TEMP_A) +
+                                                ", 0");
+                                lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(s2_q));
+                            }
+                            lines.push_back("mov " + vm_reg(d_q) + ", " +
+                                            vm_reg(X86_TEMP_A));
+                        }
+                    }
+                    finish_vex_dst(dst);
+                    return finish(false, false, 0);
+                }
+
+                // VPMULHUW (E4), VPMULHW (E5), VPMULUDQ (F4).
+                if (v66 && (vex_op == 0xE4 || vex_op == 0xE5 ||
+                            vex_op == 0xF4)) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint8_t dst = modrm.reg_field;
+                    for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+                        auto s2 = load_src2_lane(modrm.operand, lane,
+                                                 X86_TEMP_C, X86_TEMP_D);
+                        for (uint32_t h = 0; h < 2U; ++h) {
+                            uint8_t s1_q = vec_q(vex_vvvv, lane * 2U + h);
+                            uint8_t s2_q = h == 0 ? s2.first : s2.second;
+                            uint8_t d_q = vec_q(dst, lane * 2U + h);
+                            if (vex_op == 0xF4) {
+                                lines.push_back("mov " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(s1_q));
+                                lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                                ", 0xffffffff");
+                                lines.push_back("mov " + vm_reg(X86_TEMP_B) +
+                                                ", " + vm_reg(s2_q));
+                                lines.push_back("and " + vm_reg(X86_TEMP_B) +
+                                                ", 0xffffffff");
+                                lines.push_back("mul " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(X86_TEMP_B));
+                                lines.push_back("mov " + vm_reg(d_q) + ", " +
+                                                vm_reg(X86_TEMP_A));
+                            } else {
+                                bool is_signed = vex_op == 0xE5;
+                                lines.push_back("mov " + vm_reg(X86_TEMP_E) +
+                                                ", 0");
+                                for (uint32_t w = 0; w < 4U; ++w) {
+                                    uint32_t shift = w * 16U;
+                                    lines.push_back("mov " +
+                                                    vm_reg(X86_TEMP_A) + ", " +
+                                                    vm_reg(s1_q));
+                                    lines.push_back("mov " +
+                                                    vm_reg(X86_TEMP_B) + ", " +
+                                                    vm_reg(s2_q));
+                                    if (shift != 0) {
+                                        lines.push_back("shr " +
+                                                        vm_reg(X86_TEMP_A) +
+                                                        ", " +
+                                                        std::to_string(shift));
+                                        lines.push_back("shr " +
+                                                        vm_reg(X86_TEMP_B) +
+                                                        ", " +
+                                                        std::to_string(shift));
+                                    }
+                                    lines.push_back("and " +
+                                                    vm_reg(X86_TEMP_A) +
+                                                    ", 0xffff");
+                                    lines.push_back("and " +
+                                                    vm_reg(X86_TEMP_B) +
+                                                    ", 0xffff");
+                                    if (is_signed) {
+                                        lines.push_back("shl " +
+                                                        vm_reg(X86_TEMP_A) +
+                                                        ", 48");
+                                        lines.push_back("sar " +
+                                                        vm_reg(X86_TEMP_A) +
+                                                        ", 48");
+                                        lines.push_back("shl " +
+                                                        vm_reg(X86_TEMP_B) +
+                                                        ", 48");
+                                        lines.push_back("sar " +
+                                                        vm_reg(X86_TEMP_B) +
+                                                        ", 48");
+                                    }
+                                    lines.push_back("mul " +
+                                                    vm_reg(X86_TEMP_A) + ", " +
+                                                    vm_reg(X86_TEMP_B));
+                                    lines.push_back("shr " +
+                                                    vm_reg(X86_TEMP_A) +
+                                                    ", 16");
+                                    lines.push_back("and " +
+                                                    vm_reg(X86_TEMP_A) +
+                                                    ", 0xffff");
+                                    if (shift != 0) {
+                                        lines.push_back("shl " +
+                                                        vm_reg(X86_TEMP_A) +
+                                                        ", " +
+                                                        std::to_string(shift));
+                                    }
+                                    lines.push_back("or " + vm_reg(X86_TEMP_E) +
+                                                    ", " + vm_reg(X86_TEMP_A));
+                                }
+                                lines.push_back("mov " + vm_reg(d_q) + ", " +
+                                                vm_reg(X86_TEMP_E));
+                            }
+                        }
+                    }
+                    finish_vex_dst(dst);
+                    return finish(false, false, 0);
+                }
+
+                // VPCMPGTB/W/D (64/65/66) and VPCMPEQB/W/D (74/75/76).
+                if (v66 && (vex_op == 0x64 || vex_op == 0x65 ||
+                            vex_op == 0x66 || vex_op == 0x74 ||
+                            vex_op == 0x75 || vex_op == 0x76)) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    bool is_eq = vex_op >= 0x74;
+                    uint32_t lane_bits = 8U << (vex_op & 3U);
+                    uint32_t lanes_per_q = 64U / lane_bits;
+                    uint64_t lane_mask = (uint64_t{1} << lane_bits) - 1ULL;
+                    uint8_t dst = modrm.reg_field;
+                    lines.push_back("pushflags");
+                    for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+                        auto s2 = load_src2_lane(modrm.operand, lane,
+                                                 X86_TEMP_C, X86_TEMP_D);
+                        for (uint32_t h = 0; h < 2U; ++h) {
+                            uint8_t s1_q = vec_q(vex_vvvv, lane * 2U + h);
+                            uint8_t s2_q = h == 0 ? s2.first : s2.second;
+                            uint8_t d_q = vec_q(dst, lane * 2U + h);
+                            lines.push_back("mov " + vm_reg(X86_TEMP_E) +
+                                            ", 0");
+                            for (uint32_t i = 0; i < lanes_per_q; ++i) {
+                                uint32_t shift = i * lane_bits;
+                                lines.push_back("mov " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(s1_q));
+                                lines.push_back("mov " + vm_reg(X86_TEMP_B) +
+                                                ", " + vm_reg(s2_q));
+                                if (shift != 0) {
+                                    lines.push_back("shr " +
+                                                    vm_reg(X86_TEMP_A) + ", " +
+                                                    std::to_string(shift));
+                                    lines.push_back("shr " +
+                                                    vm_reg(X86_TEMP_B) + ", " +
+                                                    std::to_string(shift));
+                                }
+                                lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                                ", " + hex_imm(lane_mask));
+                                lines.push_back("and " + vm_reg(X86_TEMP_B) +
+                                                ", " + hex_imm(lane_mask));
+                                if (!is_eq) {
+                                    uint32_t ext = 64U - lane_bits;
+                                    lines.push_back("shl " +
+                                                    vm_reg(X86_TEMP_A) + ", " +
+                                                    std::to_string(ext));
+                                    lines.push_back("sar " +
+                                                    vm_reg(X86_TEMP_A) + ", " +
+                                                    std::to_string(ext));
+                                    lines.push_back("shl " +
+                                                    vm_reg(X86_TEMP_B) + ", " +
+                                                    std::to_string(ext));
+                                    lines.push_back("sar " +
+                                                    vm_reg(X86_TEMP_B) + ", " +
+                                                    std::to_string(ext));
+                                }
+                                std::string tag = "VPCMP_" + hex_u64(pc) + "_" +
+                                                  std::to_string(lane * 2U + h) +
+                                                  "_" + std::to_string(i);
+                                lines.push_back("cmp " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(X86_TEMP_B));
+                                lines.push_back("mov " + vm_reg(X86_TEMP_A) +
+                                                ", 0");
+                                lines.push_back(
+                                    std::string(is_eq ? "je " : "jsgt ") +
+                                    tag + "_t");
+                                lines.push_back("jmp " + tag + "_e");
+                                lines.push_back(tag + "_t:");
+                                lines.push_back("mov " + vm_reg(X86_TEMP_A) +
+                                                ", " + hex_imm(lane_mask));
+                                lines.push_back(tag + "_e:");
+                                if (shift != 0) {
+                                    lines.push_back("shl " +
+                                                    vm_reg(X86_TEMP_A) + ", " +
+                                                    std::to_string(shift));
+                                }
+                                lines.push_back("or " + vm_reg(X86_TEMP_E) +
+                                                ", " + vm_reg(X86_TEMP_A));
+                            }
+                            lines.push_back("mov " + vm_reg(d_q) + ", " +
+                                            vm_reg(X86_TEMP_E));
+                        }
+                    }
+                    lines.push_back("popflags");
+                    finish_vex_dst(dst);
+                    return finish(false, false, 0);
+                }
+
+                // VPMINUB(DA)/VPMAXUB(DE)/VPMINSW(EA)/VPMAXSW(EE).
+                if (v66 && (vex_op == 0xDA || vex_op == 0xDE ||
+                            vex_op == 0xEA || vex_op == 0xEE)) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    bool is_max = vex_op == 0xDE || vex_op == 0xEE;
+                    bool is_unsigned = vex_op == 0xDA || vex_op == 0xDE;
+                    uint32_t lane_bits = is_unsigned ? 8U : 16U;
+                    uint32_t lanes_per_q = 64U / lane_bits;
+                    uint64_t lane_mask = (uint64_t{1} << lane_bits) - 1ULL;
+                    uint8_t dst = modrm.reg_field;
+                    lines.push_back("pushflags");
+                    for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+                        auto s2 = load_src2_lane(modrm.operand, lane,
+                                                 X86_TEMP_C, X86_TEMP_D);
+                        for (uint32_t h = 0; h < 2U; ++h) {
+                            uint8_t s1_q = vec_q(vex_vvvv, lane * 2U + h);
+                            uint8_t s2_q = h == 0 ? s2.first : s2.second;
+                            uint8_t d_q = vec_q(dst, lane * 2U + h);
+                            lines.push_back("mov " + vm_reg(X86_TEMP_E) +
+                                            ", 0");
+                            for (uint32_t i = 0; i < lanes_per_q; ++i) {
+                                uint32_t shift = i * lane_bits;
+                                lines.push_back("mov " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(s1_q));
+                                lines.push_back("mov " + vm_reg(X86_TEMP_B) +
+                                                ", " + vm_reg(s2_q));
+                                if (shift != 0) {
+                                    lines.push_back("shr " +
+                                                    vm_reg(X86_TEMP_A) + ", " +
+                                                    std::to_string(shift));
+                                    lines.push_back("shr " +
+                                                    vm_reg(X86_TEMP_B) + ", " +
+                                                    std::to_string(shift));
+                                }
+                                lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                                ", " + hex_imm(lane_mask));
+                                lines.push_back("and " + vm_reg(X86_TEMP_B) +
+                                                ", " + hex_imm(lane_mask));
+                                if (!is_unsigned) {
+                                    uint32_t ext = 64U - lane_bits;
+                                    lines.push_back("shl " +
+                                                    vm_reg(X86_TEMP_A) + ", " +
+                                                    std::to_string(ext));
+                                    lines.push_back("sar " +
+                                                    vm_reg(X86_TEMP_A) + ", " +
+                                                    std::to_string(ext));
+                                    lines.push_back("shl " +
+                                                    vm_reg(X86_TEMP_B) + ", " +
+                                                    std::to_string(ext));
+                                    lines.push_back("sar " +
+                                                    vm_reg(X86_TEMP_B) + ", " +
+                                                    std::to_string(ext));
+                                }
+                                std::string tag = "VPMM_" + hex_u64(pc) + "_" +
+                                                  std::to_string(lane * 2U + h) +
+                                                  "_" + std::to_string(i);
+                                lines.push_back("cmp " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(X86_TEMP_B));
+                                std::string keep_a = is_max
+                                    ? (is_unsigned ? "jge" : "jsge")
+                                    : (is_unsigned ? "jle" : "jsle");
+                                lines.push_back(keep_a + " " + tag + "_k");
+                                lines.push_back("mov " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(X86_TEMP_B));
+                                lines.push_back(tag + "_k:");
+                                lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                                ", " + hex_imm(lane_mask));
+                                if (shift != 0) {
+                                    lines.push_back("shl " +
+                                                    vm_reg(X86_TEMP_A) + ", " +
+                                                    std::to_string(shift));
+                                }
+                                lines.push_back("or " + vm_reg(X86_TEMP_E) +
+                                                ", " + vm_reg(X86_TEMP_A));
+                            }
+                            lines.push_back("mov " + vm_reg(d_q) + ", " +
+                                            vm_reg(X86_TEMP_E));
+                        }
+                    }
+                    lines.push_back("popflags");
+                    finish_vex_dst(dst);
+                    return finish(false, false, 0);
+                }
+
+                // Packed integer immediate shifts: 66 0F 71/72/73
+                // (dst = vvvv, src = r/m register).
+                if (v66 && (vex_op == 0x71 || vex_op == 0x72 ||
+                            vex_op == 0x73)) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint8_t imm = byte_at(pc + len);
+                    ++len;
+                    if (!modrm.operand.is_register) {
+                        throw Error("VEX packed shift requires register at 0x" +
+                                    hex_u64(pc));
+                    }
+                    uint8_t dst = vex_vvvv;
+                    uint8_t src = modrm.operand.register_index;
+                    if (vex_op == 0x73 &&
+                        (modrm.selector == 3U || modrm.selector == 7U)) {
+                        uint32_t bytes = imm > 16U ? 16U : imm;
+                        for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+                            uint8_t s_lo = vec_q(src, lane * 2U);
+                            uint8_t s_hi = vec_q(src, lane * 2U + 1U);
+                            uint8_t d_lo = vec_q(dst, lane * 2U);
+                            uint8_t d_hi = vec_q(dst, lane * 2U + 1U);
+                            if (bytes == 16U) {
+                                lines.push_back("mov " + vm_reg(d_lo) + ", 0");
+                                lines.push_back("mov " + vm_reg(d_hi) + ", 0");
+                            } else if (bytes == 0U) {
+                                lines.push_back("mov " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(s_lo));
+                                lines.push_back("mov " + vm_reg(X86_TEMP_B) +
+                                                ", " + vm_reg(s_hi));
+                                lines.push_back("mov " + vm_reg(d_lo) + ", " +
+                                                vm_reg(X86_TEMP_A));
+                                lines.push_back("mov " + vm_reg(d_hi) + ", " +
+                                                vm_reg(X86_TEMP_B));
+                            } else if (modrm.selector == 3U) {
+                                // VPSRLDQ
+                                if (bytes >= 8U) {
+                                    lines.push_back("mov " + vm_reg(X86_TEMP_A) +
+                                                    ", " + vm_reg(s_hi));
+                                    if (bytes > 8U) {
+                                        lines.push_back(
+                                            "shr " + vm_reg(X86_TEMP_A) + ", " +
+                                            std::to_string((bytes - 8U) * 8U));
+                                    }
+                                    lines.push_back("mov " + vm_reg(d_lo) +
+                                                    ", " + vm_reg(X86_TEMP_A));
+                                    lines.push_back("mov " + vm_reg(d_hi) +
+                                                    ", 0");
+                                } else {
+                                    lines.push_back("mov " + vm_reg(X86_TEMP_A) +
+                                                    ", " + vm_reg(s_lo));
+                                    lines.push_back("shr " + vm_reg(X86_TEMP_A) +
+                                                    ", " +
+                                                    std::to_string(bytes * 8U));
+                                    lines.push_back("mov " + vm_reg(X86_TEMP_B) +
+                                                    ", " + vm_reg(s_hi));
+                                    lines.push_back("shl " + vm_reg(X86_TEMP_B) +
+                                                    ", " +
+                                                    std::to_string((8U - bytes) *
+                                                                   8U));
+                                    lines.push_back("or " + vm_reg(X86_TEMP_A) +
+                                                    ", " + vm_reg(X86_TEMP_B));
+                                    lines.push_back("mov " + vm_reg(X86_TEMP_B) +
+                                                    ", " + vm_reg(s_hi));
+                                    lines.push_back("shr " + vm_reg(X86_TEMP_B) +
+                                                    ", " +
+                                                    std::to_string(bytes * 8U));
+                                    lines.push_back("mov " + vm_reg(d_lo) +
+                                                    ", " + vm_reg(X86_TEMP_A));
+                                    lines.push_back("mov " + vm_reg(d_hi) +
+                                                    ", " + vm_reg(X86_TEMP_B));
+                                }
+                            } else {
+                                // VPSLLDQ
+                                if (bytes >= 8U) {
+                                    lines.push_back("mov " + vm_reg(X86_TEMP_B) +
+                                                    ", " + vm_reg(s_lo));
+                                    if (bytes > 8U) {
+                                        lines.push_back(
+                                            "shl " + vm_reg(X86_TEMP_B) + ", " +
+                                            std::to_string((bytes - 8U) * 8U));
+                                    }
+                                    lines.push_back("mov " + vm_reg(d_lo) +
+                                                    ", 0");
+                                    lines.push_back("mov " + vm_reg(d_hi) +
+                                                    ", " + vm_reg(X86_TEMP_B));
+                                } else {
+                                    lines.push_back("mov " + vm_reg(X86_TEMP_B) +
+                                                    ", " + vm_reg(s_hi));
+                                    lines.push_back("shl " + vm_reg(X86_TEMP_B) +
+                                                    ", " +
+                                                    std::to_string(bytes * 8U));
+                                    lines.push_back("mov " + vm_reg(X86_TEMP_A) +
+                                                    ", " + vm_reg(s_lo));
+                                    lines.push_back("shr " + vm_reg(X86_TEMP_A) +
+                                                    ", " +
+                                                    std::to_string((8U - bytes) *
+                                                                   8U));
+                                    lines.push_back("or " + vm_reg(X86_TEMP_B) +
+                                                    ", " + vm_reg(X86_TEMP_A));
+                                    lines.push_back("mov " + vm_reg(X86_TEMP_A) +
+                                                    ", " + vm_reg(s_lo));
+                                    lines.push_back("shl " + vm_reg(X86_TEMP_A) +
+                                                    ", " +
+                                                    std::to_string(bytes * 8U));
+                                    lines.push_back("mov " + vm_reg(d_lo) +
+                                                    ", " + vm_reg(X86_TEMP_A));
+                                    lines.push_back("mov " + vm_reg(d_hi) +
+                                                    ", " + vm_reg(X86_TEMP_B));
+                                }
+                            }
+                        }
+                        finish_vex_dst(dst);
+                        return finish(false, false, 0);
+                    }
+                    if (modrm.selector == 2U || modrm.selector == 4U ||
+                        modrm.selector == 6U) {
+                        uint32_t lane_bits = vex_op == 0x71 ? 16U
+                                           : (vex_op == 0x72 ? 32U : 64U);
+                        uint32_t lanes_per_q = 64U / lane_bits;
+                        uint64_t lane_mask = lane_bits == 64U
+                            ? ~0ULL : ((uint64_t{1} << lane_bits) - 1ULL);
+                        uint32_t qs = vex_l ? 4U : 2U;
+                        for (uint32_t q = 0; q < qs; ++q) {
+                            uint8_t s_q = vec_q(src, q);
+                            uint8_t d_q = vec_q(dst, q);
+                            lines.push_back("mov " + vm_reg(X86_TEMP_E) +
+                                            ", 0");
+                            for (uint32_t i = 0; i < lanes_per_q; ++i) {
+                                uint32_t pos = i * lane_bits;
+                                lines.push_back("mov " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(s_q));
+                                if (pos != 0) {
+                                    lines.push_back("shr " +
+                                                    vm_reg(X86_TEMP_A) + ", " +
+                                                    std::to_string(pos));
+                                }
+                                lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                                ", " + hex_imm(lane_mask));
+                                if (modrm.selector == 6U) {
+                                    if (imm >= lane_bits) {
+                                        lines.push_back("mov " +
+                                                        vm_reg(X86_TEMP_A) +
+                                                        ", 0");
+                                    } else if (imm != 0) {
+                                        lines.push_back("shl " +
+                                                        vm_reg(X86_TEMP_A) +
+                                                        ", " +
+                                                        std::to_string(imm));
+                                    }
+                                } else if (modrm.selector == 2U) {
+                                    if (imm >= lane_bits) {
+                                        lines.push_back("mov " +
+                                                        vm_reg(X86_TEMP_A) +
+                                                        ", 0");
+                                    } else if (imm != 0) {
+                                        lines.push_back("shr " +
+                                                        vm_reg(X86_TEMP_A) +
+                                                        ", " +
+                                                        std::to_string(imm));
+                                    }
+                                } else {
+                                    if (lane_bits < 64U) {
+                                        uint32_t ext = 64U - lane_bits;
+                                        lines.push_back("shl " +
+                                                        vm_reg(X86_TEMP_A) +
+                                                        ", " +
+                                                        std::to_string(ext));
+                                        lines.push_back("sar " +
+                                                        vm_reg(X86_TEMP_A) +
+                                                        ", " +
+                                                        std::to_string(ext));
+                                    }
+                                    uint32_t s = imm >= lane_bits
+                                        ? lane_bits - 1U : imm;
+                                    if (s != 0) {
+                                        lines.push_back("sar " +
+                                                        vm_reg(X86_TEMP_A) +
+                                                        ", " +
+                                                        std::to_string(s));
+                                    }
+                                }
+                                lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                                ", " + hex_imm(lane_mask));
+                                if (pos != 0) {
+                                    lines.push_back("shl " +
+                                                    vm_reg(X86_TEMP_A) + ", " +
+                                                    std::to_string(pos));
+                                }
+                                lines.push_back("or " + vm_reg(X86_TEMP_E) +
+                                                ", " + vm_reg(X86_TEMP_A));
+                            }
+                            lines.push_back("mov " + vm_reg(d_q) + ", " +
+                                            vm_reg(X86_TEMP_E));
+                        }
+                        finish_vex_dst(dst);
+                        return finish(false, false, 0);
+                    }
+                    throw Error("unsupported VEX packed shift selector at 0x" +
+                                hex_u64(pc));
+                }
+
+                // VPSHUFD (66 0F 70), VPSHUFLW (F2 0F 70), VPSHUFHW (F3 0F 70).
+                if (vex_op == 0x70 && (v66 || vF2 || vF3)) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint8_t immediate = byte_at(pc + len);
+                    ++len;
+                    uint8_t dst = modrm.reg_field;
+                    for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+                        auto src = load_src2_lane(modrm.operand, lane,
+                                                  X86_TEMP_D, X86_TEMP_E);
+                        uint8_t d_lo = vec_q(dst, lane * 2U);
+                        uint8_t d_hi = vec_q(dst, lane * 2U + 1U);
+                        std::string result_low = vm_reg(X86_TEMP_A);
+                        std::string result_high = vm_reg(X86_TEMP_B);
+                        std::string work = vm_reg(X86_TEMP_C);
+                        if (vF2 || vF3) {
+                            uint8_t shuf_src = vF2 ? src.first : src.second;
+                            uint8_t copy_src = vF2 ? src.second : src.first;
+                            lines.push_back("mov " + result_low + ", 0");
+                            for (int w = 0; w < 4; ++w) {
+                                uint32_t s_lane =
+                                    (immediate >> (w * 2)) & 3U;
+                                lines.push_back("mov " + work + ", " +
+                                                vm_reg(shuf_src));
+                                if (s_lane != 0) {
+                                    lines.push_back("shr " + work + ", " +
+                                                    std::to_string(s_lane *
+                                                                   16U));
+                                }
+                                lines.push_back("and " + work + ", 0xffff");
+                                if (w != 0) {
+                                    lines.push_back("shl " + work + ", " +
+                                                    std::to_string(w * 16U));
+                                }
+                                lines.push_back("or " + result_low + ", " +
+                                                work);
+                            }
+                            lines.push_back("mov " + result_high + ", " +
+                                            vm_reg(copy_src));
+                            if (vF2) {
+                                lines.push_back("mov " + vm_reg(d_lo) + ", " +
+                                                result_low);
+                                lines.push_back("mov " + vm_reg(d_hi) + ", " +
+                                                result_high);
+                            } else {
+                                lines.push_back("mov " + vm_reg(d_lo) + ", " +
+                                                result_high);
+                                lines.push_back("mov " + vm_reg(d_hi) + ", " +
+                                                result_low);
+                            }
+                        } else {
+                            for (int w = 0; w < 4; ++w) {
+                                uint32_t s_lane =
+                                    (immediate >> (w * 2)) & 3U;
+                                uint8_t s_reg = s_lane < 2 ? src.first
+                                                           : src.second;
+                                unsigned s_shift = (s_lane & 1U) * 32U;
+                                unsigned o_shift =
+                                    (static_cast<unsigned>(w) & 1U) * 32U;
+                                lines.push_back("mov " + work + ", " +
+                                                vm_reg(s_reg));
+                                if (s_shift != 0) {
+                                    lines.push_back("shr " + work + ", " +
+                                                    std::to_string(s_shift));
+                                }
+                                lines.push_back("and " + work +
+                                                ", 0xffffffff");
+                                if (o_shift != 0) {
+                                    lines.push_back("shl " + work + ", " +
+                                                    std::to_string(o_shift));
+                                }
+                                std::string& acc = w < 2 ? result_low
+                                                         : result_high;
+                                if ((w & 1) == 0) {
+                                    lines.push_back("mov " + acc + ", " + work);
+                                } else {
+                                    lines.push_back("or " + acc + ", " + work);
+                                }
+                            }
+                            lines.push_back("mov " + vm_reg(d_lo) + ", " +
+                                            result_low);
+                            lines.push_back("mov " + vm_reg(d_hi) + ", " +
+                                            result_high);
+                        }
+                    }
+                    finish_vex_dst(dst);
+                    return finish(false, false, 0);
+                }
+
+                // VSHUFPS (0F C6) / VSHUFPD (66 0F C6).
+                if (vex_op == 0xC6 && (vNone || v66)) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint8_t imm = byte_at(pc + len);
+                    ++len;
+                    uint8_t dst = modrm.reg_field;
+                    for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+                        uint8_t s1_lo = vec_q(vex_vvvv, lane * 2U);
+                        uint8_t s1_hi = vec_q(vex_vvvv, lane * 2U + 1U);
+                        auto s2 = load_src2_lane(modrm.operand, lane,
+                                                 X86_TEMP_D, X86_TEMP_E);
+                        uint8_t d_lo = vec_q(dst, lane * 2U);
+                        uint8_t d_hi = vec_q(dst, lane * 2U + 1U);
+                        if (v66) {
+                            uint8_t lane_imm =
+                                static_cast<uint8_t>(imm >> (lane * 2U));
+                            lines.push_back("mov " + vm_reg(X86_TEMP_A) + ", " +
+                                            vm_reg((lane_imm & 1U) ? s1_hi
+                                                                   : s1_lo));
+                            lines.push_back("mov " + vm_reg(X86_TEMP_B) + ", " +
+                                            vm_reg((lane_imm & 2U) ? s2.second
+                                                                   : s2.first));
+                            lines.push_back("mov " + vm_reg(d_lo) + ", " +
+                                            vm_reg(X86_TEMP_A));
+                            lines.push_back("mov " + vm_reg(d_hi) + ", " +
+                                            vm_reg(X86_TEMP_B));
+                        } else {
+                            auto pick32 = [&](uint8_t lo_q, uint8_t hi_q,
+                                              uint32_t idx,
+                                              const std::string& out_r) {
+                                lines.push_back("mov " + out_r + ", " +
+                                                vm_reg(idx < 2U ? lo_q : hi_q));
+                                if ((idx & 1U) != 0) {
+                                    lines.push_back("shr " + out_r + ", 32");
+                                }
+                                lines.push_back("and " + out_r +
+                                                ", 0xffffffff");
+                            };
+                            pick32(s1_lo, s1_hi, imm & 3U, vm_reg(X86_TEMP_A));
+                            pick32(s1_lo, s1_hi, (imm >> 2) & 3U,
+                                   vm_reg(X86_TEMP_C));
+                            lines.push_back("shl " + vm_reg(X86_TEMP_C) +
+                                            ", 32");
+                            lines.push_back("or " + vm_reg(X86_TEMP_A) + ", " +
+                                            vm_reg(X86_TEMP_C));
+                            pick32(s2.first, s2.second, (imm >> 4) & 3U,
+                                   vm_reg(X86_TEMP_B));
+                            pick32(s2.first, s2.second, (imm >> 6) & 3U,
+                                   vm_reg(X86_TEMP_C));
+                            lines.push_back("shl " + vm_reg(X86_TEMP_C) +
+                                            ", 32");
+                            lines.push_back("or " + vm_reg(X86_TEMP_B) + ", " +
+                                            vm_reg(X86_TEMP_C));
+                            lines.push_back("mov " + vm_reg(d_lo) + ", " +
+                                            vm_reg(X86_TEMP_A));
+                            lines.push_back("mov " + vm_reg(d_hi) + ", " +
+                                            vm_reg(X86_TEMP_B));
+                        }
+                    }
+                    finish_vex_dst(dst);
+                    return finish(false, false, 0);
+                }
+
+                // VCMPPS/PD/SS/SD (0F C2 imm8, full 32 AVX predicates).
+                if (vex_op == 0xC2) {
+                    static constexpr uint8_t kVcmpMask[16] = {
+                        // bit0=eq, bit1=lt, bit2=gt, bit3=unord
+                        0x01, 0x02, 0x03, 0x08, 0x0E, 0x0D, 0x0C, 0x07,
+                        0x09, 0x0A, 0x0B, 0x00, 0x06, 0x05, 0x04, 0x0F,
+                    };
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint8_t mask = kVcmpMask[byte_at(pc + len) & 15U];
+                    ++len;
+                    bool is_double = vF2 || v66;
+                    uint64_t cmp_sel = is_double ? vm::ext::ArmCmpSD
+                                                 : vm::ext::ArmCmpSS;
+                    uint8_t dst = modrm.reg_field;
+                    lines.push_back("pushflags");
+                    auto emit_pred = [&](const std::string& lhs_r,
+                                         const std::string& rhs_r,
+                                         const std::string& out_r,
+                                         uint64_t true_val, int lane_id) {
+                        if (mask == 0x00) {
+                            lines.push_back("mov " + out_r + ", 0");
+                            return;
+                        }
+                        if (mask == 0x0F) {
+                            lines.push_back("mov " + out_r + ", " +
+                                            hex_imm(true_val));
+                            return;
+                        }
+                        std::string tag = "VFPC_" + hex_u64(pc) + "_" +
+                                          std::to_string(lane_id);
+                        lines.push_back("push " + lhs_r);
+                        lines.push_back("push " + rhs_r);
+                        lines.push_back("extop " + std::to_string(cmp_sel));
+                        lines.push_back("mov " + out_r + ", 0");
+                        lines.push_back(std::string("jvs ") +
+                                        ((mask & 8U) ? tag + "_t" : tag + "_e"));
+                        lines.push_back(std::string("je ") +
+                                        ((mask & 1U) ? tag + "_t" : tag + "_e"));
+                        lines.push_back(std::string("jmi ") +
+                                        ((mask & 2U) ? tag + "_t" : tag + "_e"));
+                        lines.push_back(std::string("jmp ") +
+                                        ((mask & 4U) ? tag + "_t" : tag + "_e"));
+                        lines.push_back(tag + "_t:");
+                        lines.push_back("mov " + out_r + ", " +
+                                        hex_imm(true_val));
+                        lines.push_back(tag + "_e:");
+                    };
+                    if (vF3 || vF2) {
+                        std::string src2_v = vm_reg(X86_TEMP_A);
+                        if (modrm.operand.is_register) {
+                            lines.push_back("mov " + src2_v + ", " +
+                                            vm_reg(xmm_low_index(
+                                                modrm.operand.register_index)));
+                        } else {
+                            emit_load_scalar_mem(X86_TEMP_A, modrm.operand,
+                                                 vF2 ? 64U : 32U);
+                        }
+                        if (vF2) {
+                            emit_pred(vm_reg(xmm_low_index(vex_vvvv)), src2_v,
+                                      vm_reg(X86_TEMP_D), ~0ULL, 0);
+                        } else {
+                            lines.push_back("mov " + vm_reg(X86_TEMP_B) + ", " +
+                                            vm_reg(xmm_low_index(vex_vvvv)));
+                            lines.push_back("and " + vm_reg(X86_TEMP_B) +
+                                            ", 0xffffffff");
+                            lines.push_back("and " + src2_v + ", 0xffffffff");
+                            emit_pred(vm_reg(X86_TEMP_B), src2_v,
+                                      vm_reg(X86_TEMP_D), 0xFFFFFFFFULL, 0);
+                        }
+                        lines.push_back("popflags");
+                        emit_vex_scalar_merge(dst, vex_vvvv, X86_TEMP_D, vF3);
+                        return finish(false, false, 0);
+                    }
+                    for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+                        auto s2 = load_src2_lane(modrm.operand, lane,
+                                                 X86_TEMP_C, X86_TEMP_D);
+                        uint8_t s1_lo = vec_q(vex_vvvv, lane * 2U);
+                        uint8_t s1_hi = vec_q(vex_vvvv, lane * 2U + 1U);
+                        uint8_t d_lo = vec_q(dst, lane * 2U);
+                        uint8_t d_hi = vec_q(dst, lane * 2U + 1U);
+                        if (is_double) {
+                            emit_pred(vm_reg(s1_lo), vm_reg(s2.first),
+                                      vm_reg(X86_TEMP_E), ~0ULL,
+                                      static_cast<int>(lane * 2U));
+                            emit_pred(vm_reg(s1_hi), vm_reg(s2.second),
+                                      vm_reg(d_hi), ~0ULL,
+                                      static_cast<int>(lane * 2U + 1U));
+                            lines.push_back("mov " + vm_reg(d_lo) + ", " +
+                                            vm_reg(X86_TEMP_E));
+                        } else {
+                            auto cmp_pair32 = [&](uint8_t a_q, uint8_t b_q,
+                                                  const std::string& out_r,
+                                                  int base_id) {
+                                lines.push_back("mov " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(a_q));
+                                lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                                ", 0xffffffff");
+                                lines.push_back("mov " + vm_reg(X86_TEMP_B) +
+                                                ", " + vm_reg(b_q));
+                                lines.push_back("and " + vm_reg(X86_TEMP_B) +
+                                                ", 0xffffffff");
+                                emit_pred(vm_reg(X86_TEMP_A),
+                                          vm_reg(X86_TEMP_B),
+                                          vm_reg(X86_VAL_REG), 0xFFFFFFFFULL,
+                                          base_id);
+                                lines.push_back("mov " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(a_q));
+                                lines.push_back("shr " + vm_reg(X86_TEMP_A) +
+                                                ", 32");
+                                lines.push_back("mov " + vm_reg(X86_TEMP_B) +
+                                                ", " + vm_reg(b_q));
+                                lines.push_back("shr " + vm_reg(X86_TEMP_B) +
+                                                ", 32");
+                                emit_pred(vm_reg(X86_TEMP_A),
+                                          vm_reg(X86_TEMP_B),
+                                          vm_reg(X86_EXTRA_REG), 0xFFFFFFFFULL,
+                                          base_id + 1);
+                                lines.push_back("shl " + vm_reg(X86_EXTRA_REG) +
+                                                ", 32");
+                                lines.push_back("or " + vm_reg(X86_VAL_REG) +
+                                                ", " + vm_reg(X86_EXTRA_REG));
+                                lines.push_back("mov " + out_r + ", " +
+                                                vm_reg(X86_VAL_REG));
+                            };
+                            cmp_pair32(s1_lo, s2.first, vm_reg(X86_TEMP_E),
+                                       static_cast<int>(lane * 4U));
+                            cmp_pair32(s1_hi, s2.second, vm_reg(d_hi),
+                                       static_cast<int>(lane * 4U + 2U));
+                            lines.push_back("mov " + vm_reg(d_lo) + ", " +
+                                            vm_reg(X86_TEMP_E));
+                        }
+                    }
+                    lines.push_back("popflags");
+                    finish_vex_dst(dst);
+                    return finish(false, false, 0);
+                }
+
+                // VPUNPCKLBW/WD/DQ (60..62), VPUNPCKHBW/WD/DQ (68..6A),
+                // VPUNPCKLQDQ/HQDQ (6C/6D).
+                if (v66 && ((vex_op >= 0x60 && vex_op <= 0x62) ||
+                            (vex_op >= 0x68 && vex_op <= 0x6A) ||
+                            vex_op == 0x6C || vex_op == 0x6D)) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint8_t dst = modrm.reg_field;
+                    if (vex_op == 0x6C || vex_op == 0x6D) {
+                        bool high = vex_op == 0x6D;
+                        for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+                            auto s2 = load_src2_lane(modrm.operand, lane,
+                                                     X86_TEMP_C, X86_TEMP_D);
+                            uint8_t s1_q = vec_q(vex_vvvv,
+                                                 lane * 2U + (high ? 1U : 0U));
+                            uint8_t s2_q = high ? s2.second : s2.first;
+                            lines.push_back("mov " + vm_reg(X86_TEMP_A) + ", " +
+                                            vm_reg(s1_q));
+                            lines.push_back("mov " + vm_reg(X86_TEMP_B) + ", " +
+                                            vm_reg(s2_q));
+                            lines.push_back("mov " +
+                                            vm_reg(vec_q(dst, lane * 2U)) +
+                                            ", " + vm_reg(X86_TEMP_A));
+                            lines.push_back("mov " +
+                                            vm_reg(vec_q(dst, lane * 2U + 1U)) +
+                                            ", " + vm_reg(X86_TEMP_B));
+                        }
+                    } else {
+                        bool high = vex_op >= 0x68;
+                        uint32_t lane_bits = 8U << (vex_op & 3U);
+                        uint64_t lane_mask = (uint64_t{1} << lane_bits) - 1ULL;
+                        uint32_t pairs_per_q = (64U / lane_bits) / 2U;
+                        for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+                            auto s2 = load_src2_lane(modrm.operand, lane,
+                                                     X86_TEMP_C, X86_TEMP_D);
+                            uint8_t s1_q = vec_q(vex_vvvv,
+                                                 lane * 2U + (high ? 1U : 0U));
+                            uint8_t s2_q = high ? s2.second : s2.first;
+                            lines.push_back("mov " + vm_reg(X86_VAL_REG) +
+                                            ", " + vm_reg(s1_q));
+                            lines.push_back("mov " + vm_reg(X86_EXTRA_REG) +
+                                            ", " + vm_reg(s2_q));
+                            for (uint32_t half = 0; half < 2U; ++half) {
+                                uint32_t base_pair = half * pairs_per_q;
+                                lines.push_back("mov " + vm_reg(X86_TEMP_E) +
+                                                ", 0");
+                                for (uint32_t p = 0; p < pairs_per_q; ++p) {
+                                    uint32_t in_shift =
+                                        (base_pair + p) * lane_bits;
+                                    lines.push_back("mov " +
+                                                    vm_reg(X86_TEMP_A) + ", " +
+                                                    vm_reg(X86_VAL_REG));
+                                    lines.push_back("mov " +
+                                                    vm_reg(X86_TEMP_B) + ", " +
+                                                    vm_reg(X86_EXTRA_REG));
+                                    if (in_shift != 0) {
+                                        lines.push_back(
+                                            "shr " + vm_reg(X86_TEMP_A) + ", " +
+                                            std::to_string(in_shift));
+                                        lines.push_back(
+                                            "shr " + vm_reg(X86_TEMP_B) + ", " +
+                                            std::to_string(in_shift));
+                                    }
+                                    lines.push_back("and " +
+                                                    vm_reg(X86_TEMP_A) + ", " +
+                                                    hex_imm(lane_mask));
+                                    lines.push_back("and " +
+                                                    vm_reg(X86_TEMP_B) + ", " +
+                                                    hex_imm(lane_mask));
+                                    uint32_t out_a = p * 2U * lane_bits;
+                                    uint32_t out_b = (p * 2U + 1U) * lane_bits;
+                                    if (out_a != 0) {
+                                        lines.push_back(
+                                            "shl " + vm_reg(X86_TEMP_A) + ", " +
+                                            std::to_string(out_a));
+                                    }
+                                    lines.push_back(
+                                        "shl " + vm_reg(X86_TEMP_B) + ", " +
+                                        std::to_string(out_b));
+                                    lines.push_back("or " + vm_reg(X86_TEMP_E) +
+                                                    ", " + vm_reg(X86_TEMP_A));
+                                    lines.push_back("or " + vm_reg(X86_TEMP_E) +
+                                                    ", " + vm_reg(X86_TEMP_B));
+                                }
+                                lines.push_back(
+                                    "mov " +
+                                    vm_reg(vec_q(dst, lane * 2U + half)) +
+                                    ", " + vm_reg(X86_TEMP_E));
+                            }
+                        }
+                    }
+                    finish_vex_dst(dst);
+                    return finish(false, false, 0);
+                }
+
+                // VPACKSSDW (66 0F 6B).
+                if (v66 && vex_op == 0x6B) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint8_t dst = modrm.reg_field;
+                    uint32_t lane_counter = 0;
+                    auto emit_pack = [&](const std::string& source,
+                                         bool high_dword,
+                                         const std::string& dest,
+                                         uint32_t out_shift) {
+                        std::string tag = "VPACKSSDW_" + hex_u64(pc) + "_" +
+                                          std::to_string(lane_counter++);
+                        lines.push_back("mov " + vm_reg(X86_TEMP_C) + ", " +
+                                        source);
+                        if (!high_dword) {
+                            lines.push_back("shl " + vm_reg(X86_TEMP_C) +
+                                            ", 32");
+                        }
+                        lines.push_back("sar " + vm_reg(X86_TEMP_C) + ", 32");
+                        lines.push_back("mov " + vm_reg(X86_TEMP_D) +
+                                        ", 0x7fff");
+                        lines.push_back("cmp " + vm_reg(X86_TEMP_C) + ", " +
+                                        vm_reg(X86_TEMP_D));
+                        lines.push_back("jsle " + tag + "_lo");
+                        lines.push_back("mov " + vm_reg(X86_TEMP_C) + ", " +
+                                        vm_reg(X86_TEMP_D));
+                        lines.push_back("jmp " + tag + "_done");
+                        lines.push_back(tag + "_lo:");
+                        lines.push_back("mov " + vm_reg(X86_TEMP_D) +
+                                        ", 0xffffffffffff8000");
+                        lines.push_back("cmp " + vm_reg(X86_TEMP_C) + ", " +
+                                        vm_reg(X86_TEMP_D));
+                        lines.push_back("jsge " + tag + "_done");
+                        lines.push_back("mov " + vm_reg(X86_TEMP_C) + ", " +
+                                        vm_reg(X86_TEMP_D));
+                        lines.push_back(tag + "_done:");
+                        lines.push_back("and " + vm_reg(X86_TEMP_C) +
+                                        ", 0xffff");
+                        if (out_shift != 0) {
+                            lines.push_back("shl " + vm_reg(X86_TEMP_C) + ", " +
+                                            std::to_string(out_shift));
+                        }
+                        lines.push_back("or " + dest + ", " +
+                                        vm_reg(X86_TEMP_C));
+                    };
+                    lines.push_back("pushflags");
+                    for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+                        uint8_t s1_lo = vec_q(vex_vvvv, lane * 2U);
+                        uint8_t s1_hi = vec_q(vex_vvvv, lane * 2U + 1U);
+                        lines.push_back("mov " + vm_reg(X86_TEMP_A) + ", 0");
+                        lines.push_back("mov " + vm_reg(X86_TEMP_B) + ", 0");
+                        emit_pack(vm_reg(s1_lo), false, vm_reg(X86_TEMP_A), 0);
+                        emit_pack(vm_reg(s1_lo), true, vm_reg(X86_TEMP_A), 16);
+                        emit_pack(vm_reg(s1_hi), false, vm_reg(X86_TEMP_A), 32);
+                        emit_pack(vm_reg(s1_hi), true, vm_reg(X86_TEMP_A), 48);
+                        if (modrm.operand.is_register) {
+                            uint8_t s2_lo = vec_q(modrm.operand.register_index,
+                                                  lane * 2U);
+                            uint8_t s2_hi = vec_q(modrm.operand.register_index,
+                                                  lane * 2U + 1U);
+                            emit_pack(vm_reg(s2_lo), false,
+                                      vm_reg(X86_TEMP_B), 0);
+                            emit_pack(vm_reg(s2_lo), true,
+                                      vm_reg(X86_TEMP_B), 16);
+                            emit_pack(vm_reg(s2_hi), false,
+                                      vm_reg(X86_TEMP_B), 32);
+                            emit_pack(vm_reg(s2_hi), true,
+                                      vm_reg(X86_TEMP_B), 48);
+                        } else {
+                            X86Operand op_lo = modrm.operand;
+                            op_lo.displacement +=
+                                static_cast<int64_t>(lane) * 16LL;
+                            emit_load_scalar_mem(X86_TEMP_E, op_lo, 64U);
+                            emit_pack(vm_reg(X86_TEMP_E), false,
+                                      vm_reg(X86_TEMP_B), 0);
+                            emit_pack(vm_reg(X86_TEMP_E), true,
+                                      vm_reg(X86_TEMP_B), 16);
+                            X86Operand op_hi = op_lo;
+                            op_hi.displacement += 8;
+                            emit_load_scalar_mem(X86_TEMP_E, op_hi, 64U);
+                            emit_pack(vm_reg(X86_TEMP_E), false,
+                                      vm_reg(X86_TEMP_B), 32);
+                            emit_pack(vm_reg(X86_TEMP_E), true,
+                                      vm_reg(X86_TEMP_B), 48);
+                        }
+                        lines.push_back("mov " + vm_reg(vec_q(dst, lane * 2U)) +
+                                        ", " + vm_reg(X86_TEMP_A));
+                        lines.push_back("mov " +
+                                        vm_reg(vec_q(dst, lane * 2U + 1U)) +
+                                        ", " + vm_reg(X86_TEMP_B));
+                    }
+                    lines.push_back("popflags");
+                    finish_vex_dst(dst);
+                    return finish(false, false, 0);
+                }
+
+                // VPMOVMSKB (66 0F D7, 128-bit -> 16b, 256-bit -> 32b).
+                if (vex_op == 0xD7 && v66) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    if (!modrm.operand.is_register) {
+                        throw Error("VPMOVMSKB requires register at 0x" +
+                                    hex_u64(pc));
+                    }
+                    uint8_t src = modrm.operand.register_index;
+                    uint32_t total_bytes = vex_l ? 32U : 16U;
+                    lines.push_back("mov " + vm_reg(X86_TEMP_A) + ", 0");
+                    for (uint32_t bi = 0; bi < total_bytes; ++bi) {
+                        uint8_t sq = vec_q(src, bi / 8U);
+                        uint32_t within = bi & 7U;
+                        lines.push_back("mov " + vm_reg(X86_TEMP_B) + ", " +
+                                        vm_reg(sq));
+                        lines.push_back("shr " + vm_reg(X86_TEMP_B) + ", " +
+                                        std::to_string(within * 8U + 7U));
+                        lines.push_back("and " + vm_reg(X86_TEMP_B) + ", 1");
+                        if (bi != 0) {
+                            lines.push_back("shl " + vm_reg(X86_TEMP_B) + ", " +
+                                            std::to_string(bi));
+                        }
+                        lines.push_back("or " + vm_reg(X86_TEMP_A) + ", " +
+                                        vm_reg(X86_TEMP_B));
+                    }
+                    emit_write_reg(modrm.reg_field, vm_reg(X86_TEMP_A), 32U);
+                    return finish(false, false, 0);
+                }
+
+                // VMOVD / VMOVQ (6E, 7E, D6).
+                if (vex_op == 0x6E && v66) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint32_t width = vex_w ? 64U : 32U;
+                    if (modrm.operand.is_register) {
+                        lines.push_back("mov " + vm_reg(X86_VAL_REG) + ", " +
+                                        reg_vm(modrm.operand.register_index));
+                        if (width == 32U) {
+                            lines.push_back("and " + vm_reg(X86_VAL_REG) +
+                                            ", 0xffffffff");
+                        }
+                    } else {
+                        emit_load_scalar_mem(X86_VAL_REG, modrm.operand, width);
+                    }
+                    uint8_t dst = modrm.reg_field;
+                    lines.push_back("mov " + vm_reg(xmm_low_index(dst)) + ", " +
+                                    vm_reg(X86_VAL_REG));
+                    lines.push_back("mov " + vm_reg(xmm_high_index(dst)) +
+                                    ", 0");
+                    emit_zero_ymm_upper(dst);
+                    return finish(false, false, 0);
+                }
+                if (vex_op == 0x7E && (vF3 || v66)) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    if (vF3) {
+                        uint8_t dst = modrm.reg_field;
+                        if (modrm.operand.is_register) {
+                            lines.push_back(
+                                "mov " + vm_reg(xmm_low_index(dst)) + ", " +
+                                vm_reg(xmm_low_index(
+                                    modrm.operand.register_index)));
+                        } else {
+                            emit_load_scalar_mem(xmm_low_index(dst),
+                                                 modrm.operand, 64U);
+                        }
+                        lines.push_back("mov " + vm_reg(xmm_high_index(dst)) +
+                                        ", 0");
+                        emit_zero_ymm_upper(dst);
+                    } else {
+                        uint32_t width = vex_w ? 64U : 32U;
+                        uint8_t src_lo = xmm_low_index(modrm.reg_field);
+                        if (modrm.operand.is_register) {
+                            emit_write_reg(modrm.operand.register_index,
+                                           vm_reg(src_lo), width);
+                        } else {
+                            emit_store_scalar_mem(src_lo, modrm.operand, width);
+                        }
+                    }
+                    return finish(false, false, 0);
+                }
+                if (vex_op == 0xD6 && v66) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint8_t src_lo = xmm_low_index(modrm.reg_field);
+                    if (modrm.operand.is_register) {
+                        uint8_t dst = modrm.operand.register_index;
+                        lines.push_back("mov " + vm_reg(xmm_low_index(dst)) +
+                                        ", " + vm_reg(src_lo));
+                        lines.push_back("mov " + vm_reg(xmm_high_index(dst)) +
+                                        ", 0");
+                        emit_zero_ymm_upper(dst);
+                    } else {
+                        emit_store_scalar_mem(src_lo, modrm.operand, 64U);
+                    }
+                    return finish(false, false, 0);
+                }
+
+                // FP arithmetic, min/max, sqrt (51, 58, 59, 5C, 5D, 5E, 5F).
+                if (vex_op == 0x51 || vex_op == 0x58 || vex_op == 0x59 ||
+                    vex_op == 0x5C || vex_op == 0x5D || vex_op == 0x5E ||
+                    vex_op == 0x5F) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint64_t ss_sel = 0;
+                    uint64_t sd_sel = 0;
+                    uint64_t packed_sel = 0;
+                    switch (vex_op) {
+                        case 0x58: ss_sel = vm::ext::AddSS;
+                                   sd_sel = vm::ext::AddSD;
+                                   packed_sel = vm::ext::Add2F; break;
+                        case 0x59: ss_sel = vm::ext::MulSS;
+                                   sd_sel = vm::ext::MulSD;
+                                   packed_sel = vm::ext::Mul2F; break;
+                        case 0x5C: ss_sel = vm::ext::SubSS;
+                                   sd_sel = vm::ext::SubSD;
+                                   packed_sel = vm::ext::Sub2F; break;
+                        case 0x5E: ss_sel = vm::ext::DivSS;
+                                   sd_sel = vm::ext::DivSD;
+                                   packed_sel = vm::ext::Div2F; break;
+                        case 0x5D: ss_sel = vm::ext::MinSS;
+                                   sd_sel = vm::ext::MinSD;
+                                   packed_sel = vm::ext::Min2F; break;
+                        case 0x5F: ss_sel = vm::ext::MaxSS;
+                                   sd_sel = vm::ext::MaxSD;
+                                   packed_sel = vm::ext::Max2F; break;
+                        default:   ss_sel = vm::ext::SqrtSS;
+                                   sd_sel = vm::ext::SqrtSD;
+                                   packed_sel = vm::ext::Sqrt2F; break;
+                    }
+                    bool is_unary = vex_op == 0x51;
+                    uint8_t dst = modrm.reg_field;
+                    if (vF3 || vF2) {
+                        uint8_t src2_lo = 0;
+                        if (modrm.operand.is_register) {
+                            src2_lo =
+                                xmm_low_index(modrm.operand.register_index);
+                        } else {
+                            emit_load_scalar_mem(X86_TEMP_A, modrm.operand,
+                                                 vF3 ? 32U : 64U);
+                            src2_lo = X86_TEMP_A;
+                        }
+                        uint64_t selector = vF3 ? ss_sel : sd_sel;
+                        if (!is_unary) {
+                            lines.push_back("push " +
+                                            vm_reg(xmm_low_index(vex_vvvv)));
+                        }
+                        lines.push_back("push " + vm_reg(src2_lo));
+                        lines.push_back("extop " + std::to_string(selector));
+                        lines.push_back("pop " + vm_reg(X86_TEMP_D));
+                        emit_vex_scalar_merge(dst, vex_vvvv, X86_TEMP_D, vF3);
+                    } else {
+                        for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+                            auto s2 = load_src2_lane(modrm.operand, lane,
+                                                     X86_TEMP_A, X86_TEMP_B);
+                            for (uint32_t h = 0; h < 2U; ++h) {
+                                uint8_t s1_q = vec_q(vex_vvvv, lane * 2U + h);
+                                uint8_t s2_q = h == 0 ? s2.first : s2.second;
+                                uint8_t d_q = vec_q(dst, lane * 2U + h);
+                                if (vNone) {
+                                    if (is_unary) {
+                                        lines.push_back("push " + vm_reg(s2_q));
+                                        lines.push_back("push " + vm_reg(s2_q));
+                                    } else {
+                                        lines.push_back("push " + vm_reg(s1_q));
+                                        lines.push_back("push " + vm_reg(s2_q));
+                                    }
+                                    lines.push_back(
+                                        "extop " + std::to_string(packed_sel));
+                                    lines.push_back("pop " + vm_reg(d_q));
+                                } else {
+                                    if (is_unary) {
+                                        emit_extop_unary(sd_sel, d_q, s2_q);
+                                    } else {
+                                        lines.push_back("push " + vm_reg(s1_q));
+                                        lines.push_back("push " + vm_reg(s2_q));
+                                        lines.push_back("extop " +
+                                                        std::to_string(sd_sel));
+                                        lines.push_back("pop " + vm_reg(d_q));
+                                    }
+                                }
+                            }
+                        }
+                        finish_vex_dst(dst);
+                    }
+                    return finish(false, false, 0);
+                }
+
+                // VUCOMISS/D, VCOMISS/D (2E/2F).
+                if ((vex_op == 0x2E || vex_op == 0x2F) && (vNone || v66)) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint8_t src2_lo = 0;
+                    if (modrm.operand.is_register) {
+                        src2_lo = xmm_low_index(modrm.operand.register_index);
+                    } else {
+                        emit_load_scalar_mem(X86_TEMP_A, modrm.operand,
+                                             v66 ? 64U : 32U);
+                        src2_lo = X86_TEMP_A;
+                    }
+                    lines.push_back("push " +
+                                    vm_reg(xmm_low_index(modrm.reg_field)));
+                    lines.push_back("push " + vm_reg(src2_lo));
+                    lines.push_back("extop " + std::to_string(
+                        v66 ? vm::ext::CmpSD : vm::ext::CmpSS));
+                    return finish(false, false, 0);
+                }
+
+                // VCVTSS2SD/SD2SS/PS2PD/PD2PS (0F 5A).
+                if (vex_op == 0x5A) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint8_t dst = modrm.reg_field;
+                    if (vF3 || vF2) {
+                        bool to_double = vF3;
+                        uint8_t src2_lo = 0;
+                        if (modrm.operand.is_register) {
+                            src2_lo =
+                                xmm_low_index(modrm.operand.register_index);
+                        } else {
+                            emit_load_scalar_mem(X86_TEMP_A, modrm.operand,
+                                                 to_double ? 32U : 64U);
+                            src2_lo = X86_TEMP_A;
+                        }
+                        uint64_t selector = to_double ? vm::ext::CvtSS2SD
+                                                      : vm::ext::CvtSD2SS;
+                        lines.push_back("push " + vm_reg(src2_lo));
+                        lines.push_back("extop " + std::to_string(selector));
+                        lines.push_back("pop " + vm_reg(X86_TEMP_D));
+                        emit_vex_scalar_merge(dst, vex_vvvv, X86_TEMP_D,
+                                              !to_double);
+                    } else if (v66) {
+                        // VCVTPD2PS: 128->2S in low64; 256->4S in low128.
+                        for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+                            auto s = load_src2_lane(modrm.operand, lane,
+                                                    X86_TEMP_C, X86_TEMP_D);
+                            lines.push_back("push " + vm_reg(s.first));
+                            lines.push_back("extop " +
+                                            std::to_string(vm::ext::CvtSD2SS));
+                            lines.push_back("pop " + vm_reg(X86_TEMP_A));
+                            lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                            ", 0xffffffff");
+                            lines.push_back("push " + vm_reg(s.second));
+                            lines.push_back("extop " +
+                                            std::to_string(vm::ext::CvtSD2SS));
+                            lines.push_back("pop " + vm_reg(X86_TEMP_B));
+                            lines.push_back("and " + vm_reg(X86_TEMP_B) +
+                                            ", 0xffffffff");
+                            lines.push_back("shl " + vm_reg(X86_TEMP_B) +
+                                            ", 32");
+                            lines.push_back("or " + vm_reg(X86_TEMP_A) + ", " +
+                                            vm_reg(X86_TEMP_B));
+                            lines.push_back("push " + vm_reg(X86_TEMP_A));
+                        }
+                        if (vex_l) {
+                            lines.push_back("pop " +
+                                            vm_reg(xmm_high_index(dst)));
+                            lines.push_back("pop " +
+                                            vm_reg(xmm_low_index(dst)));
+                        } else {
+                            lines.push_back("pop " +
+                                            vm_reg(xmm_low_index(dst)));
+                            lines.push_back("mov " +
+                                            vm_reg(xmm_high_index(dst)) + ", 0");
+                        }
+                        emit_zero_ymm_upper(dst);
+                    } else {
+                        // VCVTPS2PD: 128->2D; 256->4D.
+                        if (modrm.operand.is_register) {
+                            for (uint32_t i = 0; i < num_lanes; ++i) {
+                                lines.push_back("push " + vm_reg(vec_q(
+                                    modrm.operand.register_index, i)));
+                            }
+                        } else if (vex_l) {
+                            emit_load_mem128(X86_TEMP_C, X86_TEMP_D,
+                                             modrm.operand);
+                            lines.push_back("push " + vm_reg(X86_TEMP_C));
+                            lines.push_back("push " + vm_reg(X86_TEMP_D));
+                        } else {
+                            emit_load_scalar_mem(X86_TEMP_C, modrm.operand,
+                                                 64U);
+                            lines.push_back("push " + vm_reg(X86_TEMP_C));
+                        }
+                        for (int i = static_cast<int>(num_lanes) - 1; i >= 0;
+                             --i) {
+                            lines.push_back("pop " + vm_reg(X86_TEMP_C));
+                            lines.push_back("mov " + vm_reg(X86_TEMP_A) + ", " +
+                                            vm_reg(X86_TEMP_C));
+                            lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                            ", 0xffffffff");
+                            lines.push_back("mov " + vm_reg(X86_TEMP_B) + ", " +
+                                            vm_reg(X86_TEMP_C));
+                            lines.push_back("shr " + vm_reg(X86_TEMP_B) +
+                                            ", 32");
+                            lines.push_back("push " + vm_reg(X86_TEMP_A));
+                            lines.push_back("extop " +
+                                            std::to_string(vm::ext::CvtSS2SD));
+                            lines.push_back("pop " +
+                                            vm_reg(vec_q(dst, i * 2U)));
+                            lines.push_back("push " + vm_reg(X86_TEMP_B));
+                            lines.push_back("extop " +
+                                            std::to_string(vm::ext::CvtSS2SD));
+                            lines.push_back("pop " +
+                                            vm_reg(vec_q(dst, i * 2U + 1U)));
+                        }
+                        finish_vex_dst(dst);
+                    }
+                    return finish(false, false, 0);
+                }
+
+                // VCVTDQ2PD (F3), VCVTTPD2DQ (66), VCVTPD2DQ (F2) (0F E6).
+                if (vex_op == 0xE6 && (vF3 || v66 || vF2)) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint8_t dst = modrm.reg_field;
+                    if (vF3) {
+                        if (modrm.operand.is_register) {
+                            for (uint32_t i = 0; i < num_lanes; ++i) {
+                                lines.push_back("push " + vm_reg(vec_q(
+                                    modrm.operand.register_index, i)));
+                            }
+                        } else if (vex_l) {
+                            emit_load_mem128(X86_TEMP_C, X86_TEMP_D,
+                                             modrm.operand);
+                            lines.push_back("push " + vm_reg(X86_TEMP_C));
+                            lines.push_back("push " + vm_reg(X86_TEMP_D));
+                        } else {
+                            emit_load_scalar_mem(X86_TEMP_C, modrm.operand,
+                                                 64U);
+                            lines.push_back("push " + vm_reg(X86_TEMP_C));
+                        }
+                        for (int i = static_cast<int>(num_lanes) - 1; i >= 0;
+                             --i) {
+                            lines.push_back("pop " + vm_reg(X86_TEMP_C));
+                            lines.push_back("mov " + vm_reg(X86_TEMP_A) + ", " +
+                                            vm_reg(X86_TEMP_C));
+                            lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                            ", 0xffffffff");
+                            lines.push_back("mov " + vm_reg(X86_TEMP_B) + ", " +
+                                            vm_reg(X86_TEMP_C));
+                            lines.push_back("shr " + vm_reg(X86_TEMP_B) +
+                                            ", 32");
+                            lines.push_back("push " + vm_reg(X86_TEMP_A));
+                            lines.push_back(
+                                "extop " +
+                                std::to_string(vm::ext::Cvtsi2SD32));
+                            lines.push_back("pop " +
+                                            vm_reg(vec_q(dst, i * 2U)));
+                            lines.push_back("push " + vm_reg(X86_TEMP_B));
+                            lines.push_back(
+                                "extop " +
+                                std::to_string(vm::ext::Cvtsi2SD32));
+                            lines.push_back("pop " +
+                                            vm_reg(vec_q(dst, i * 2U + 1U)));
+                        }
+                        finish_vex_dst(dst);
+                    } else {
+                        uint64_t sel = v66 ? vm::ext::CvttSD2SI32
+                                           : vm::ext::CvtSD2SI32;
+                        for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+                            auto s = load_src2_lane(modrm.operand, lane,
+                                                    X86_TEMP_C, X86_TEMP_D);
+                            lines.push_back("push " + vm_reg(s.first));
+                            lines.push_back("extop " + std::to_string(sel));
+                            lines.push_back("pop " + vm_reg(X86_TEMP_A));
+                            lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                            ", 0xffffffff");
+                            lines.push_back("push " + vm_reg(s.second));
+                            lines.push_back("extop " + std::to_string(sel));
+                            lines.push_back("pop " + vm_reg(X86_TEMP_B));
+                            lines.push_back("and " + vm_reg(X86_TEMP_B) +
+                                            ", 0xffffffff");
+                            lines.push_back("shl " + vm_reg(X86_TEMP_B) +
+                                            ", 32");
+                            lines.push_back("or " + vm_reg(X86_TEMP_A) + ", " +
+                                            vm_reg(X86_TEMP_B));
+                            lines.push_back("push " + vm_reg(X86_TEMP_A));
+                        }
+                        if (vex_l) {
+                            lines.push_back("pop " +
+                                            vm_reg(xmm_high_index(dst)));
+                            lines.push_back("pop " +
+                                            vm_reg(xmm_low_index(dst)));
+                        } else {
+                            lines.push_back("pop " +
+                                            vm_reg(xmm_low_index(dst)));
+                            lines.push_back("mov " +
+                                            vm_reg(xmm_high_index(dst)) + ", 0");
+                        }
+                        emit_zero_ymm_upper(dst);
+                    }
+                    return finish(false, false, 0);
+                }
+
+                // VCVTDQ2PS (none), VCVTPS2DQ (66), VCVTTPS2DQ (F3) (0F 5B).
+                if (vex_op == 0x5B && !vF2) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint64_t sel = vF3 ? vm::ext::CvttSS2SI32
+                        : (v66 ? vm::ext::CvtSS2SI32 : vm::ext::Cvtsi2SS32);
+                    uint8_t dst = modrm.reg_field;
+                    for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+                        auto s = load_src2_lane(modrm.operand, lane,
+                                                X86_TEMP_C, X86_TEMP_D);
+                        for (uint32_t h = 0; h < 2U; ++h) {
+                            uint8_t sq = h == 0 ? s.first : s.second;
+                            lines.push_back("mov " + vm_reg(X86_TEMP_A) + ", " +
+                                            vm_reg(sq));
+                            lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                            ", 0xffffffff");
+                            lines.push_back("push " + vm_reg(X86_TEMP_A));
+                            lines.push_back("extop " + std::to_string(sel));
+                            lines.push_back("pop " + vm_reg(X86_TEMP_A));
+                            lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                            ", 0xffffffff");
+                            lines.push_back("mov " + vm_reg(X86_TEMP_B) + ", " +
+                                            vm_reg(sq));
+                            lines.push_back("shr " + vm_reg(X86_TEMP_B) +
+                                            ", 32");
+                            lines.push_back("push " + vm_reg(X86_TEMP_B));
+                            lines.push_back("extop " + std::to_string(sel));
+                            lines.push_back("pop " + vm_reg(X86_TEMP_B));
+                            lines.push_back("and " + vm_reg(X86_TEMP_B) +
+                                            ", 0xffffffff");
+                            lines.push_back("shl " + vm_reg(X86_TEMP_B) +
+                                            ", 32");
+                            lines.push_back("or " + vm_reg(X86_TEMP_A) + ", " +
+                                            vm_reg(X86_TEMP_B));
+                            lines.push_back(
+                                "mov " + vm_reg(vec_q(dst, lane * 2U + h)) +
+                                ", " + vm_reg(X86_TEMP_A));
+                        }
+                    }
+                    finish_vex_dst(dst);
+                    return finish(false, false, 0);
+                }
+
+                // VCVTSI2SS / VCVTSI2SD (0F 2A).
+                if (vex_op == 0x2A && (vF3 || vF2)) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint32_t width = vex_w ? 64U : 32U;
+                    if (modrm.operand.is_register) {
+                        lines.push_back("mov " + vm_reg(X86_TEMP_A) + ", " +
+                                        reg_vm(modrm.operand.register_index));
+                        if (width == 32U) {
+                            lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                            ", 0xffffffff");
+                        }
+                    } else {
+                        emit_load_scalar_mem(X86_TEMP_A, modrm.operand, width);
+                    }
+                    uint64_t selector = vF3
+                        ? (vex_w ? vm::ext::Cvtsi2SS64 : vm::ext::Cvtsi2SS32)
+                        : (vex_w ? vm::ext::Cvtsi2SD64 : vm::ext::Cvtsi2SD32);
+                    lines.push_back("push " + vm_reg(X86_TEMP_A));
+                    lines.push_back("extop " + std::to_string(selector));
+                    lines.push_back("pop " + vm_reg(X86_TEMP_D));
+                    emit_vex_scalar_merge(modrm.reg_field, vex_vvvv, X86_TEMP_D,
+                                          vF3);
+                    return finish(false, false, 0);
+                }
+
+                // VCVTTSS2SI/SD2SI (2C), VCVTSS2SI/SD2SI (2D).
+                if ((vex_op == 0x2C || vex_op == 0x2D) && (vF3 || vF2)) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint8_t src_lo = 0;
+                    if (modrm.operand.is_register) {
+                        src_lo = xmm_low_index(modrm.operand.register_index);
+                    } else {
+                        emit_load_scalar_mem(X86_TEMP_A, modrm.operand,
+                                             vF3 ? 32U : 64U);
+                        src_lo = X86_TEMP_A;
+                    }
+                    uint64_t selector = vex_op == 0x2C
+                        ? (vF3 ? (vex_w ? vm::ext::CvttSS2SI64
+                                        : vm::ext::CvttSS2SI32)
+                               : (vex_w ? vm::ext::CvttSD2SI64
+                                        : vm::ext::CvttSD2SI32))
+                        : (vF3 ? (vex_w ? vm::ext::CvtSS2SI64
+                                        : vm::ext::CvtSS2SI32)
+                               : (vex_w ? vm::ext::CvtSD2SI64
+                                        : vm::ext::CvtSD2SI32));
+                    lines.push_back("push " + vm_reg(src_lo));
+                    lines.push_back("extop " + std::to_string(selector));
+                    lines.push_back("pop " + vm_reg(X86_TEMP_D));
+                    emit_write_reg(modrm.reg_field, vm_reg(X86_TEMP_D),
+                                   vex_w ? 64U : 32U);
+                    return finish(false, false, 0);
+                }
+
+                // VPINSRW (VEX.128.66.0F C4 imm8).
+                if (vex_op == 0xC4 && v66 && !vex_l) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint32_t idx = byte_at(pc + len) & 7U;
+                    ++len;
+                    if (modrm.operand.is_register) {
+                        lines.push_back("mov " + vm_reg(X86_TEMP_A) + ", " +
+                                        reg_vm(modrm.operand.register_index));
+                    } else {
+                        emit_load_mem_value(X86_TEMP_A, modrm.operand, 16U);
+                    }
+                    lines.push_back("and " + vm_reg(X86_TEMP_A) + ", 0xffff");
+                    uint8_t dst = modrm.reg_field;
+                    lines.push_back("mov " + vm_reg(xmm_low_index(dst)) + ", " +
+                                    vm_reg(xmm_low_index(vex_vvvv)));
+                    lines.push_back("mov " + vm_reg(xmm_high_index(dst)) +
+                                    ", " + vm_reg(xmm_high_index(vex_vvvv)));
+                    uint8_t target_q = idx < 4U ? xmm_low_index(dst)
+                                                : xmm_high_index(dst);
+                    uint32_t shift = (idx & 3U) * 16U;
+                    uint64_t keep = ~(0xFFFFULL << shift);
+                    if (shift != 0) {
+                        lines.push_back("shl " + vm_reg(X86_TEMP_A) + ", " +
+                                        std::to_string(shift));
+                    }
+                    lines.push_back("and " + vm_reg(target_q) + ", " +
+                                    hex_imm(keep));
+                    lines.push_back("or " + vm_reg(target_q) + ", " +
+                                    vm_reg(X86_TEMP_A));
+                    emit_zero_ymm_upper(dst);
+                    return finish(false, false, 0);
+                }
+
+                // VPEXTRW reg, xmm, imm8 (VEX.128.66.0F C5 imm8).
+                if (vex_op == 0xC5 && v66 && !vex_l) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint32_t idx = byte_at(pc + len) & 7U;
+                    ++len;
+                    if (!modrm.operand.is_register) {
+                        throw Error("VPEXTRW 0F C5 requires reg at 0x" +
+                                    hex_u64(pc));
+                    }
+                    uint8_t src_q = idx < 4U ? xmm_low_index(modrm.reg_field)
+                                             : xmm_high_index(modrm.reg_field);
+                    uint32_t shift = (idx & 3U) * 16U;
+                    lines.push_back("mov " + vm_reg(X86_TEMP_A) + ", " +
+                                    vm_reg(src_q));
+                    if (shift != 0) {
+                        lines.push_back("shr " + vm_reg(X86_TEMP_A) + ", " +
+                                        std::to_string(shift));
+                    }
+                    lines.push_back("and " + vm_reg(X86_TEMP_A) + ", 0xffff");
+                    emit_write_reg(modrm.operand.register_index,
+                                   vm_reg(X86_TEMP_A), 32U);
+                    return finish(false, false, 0);
+                }
+
+                throw Error("unsupported x86-64 VEX 0F opcode 0x" +
+                            hex_u64(vex_op) + " at 0x" + hex_u64(pc));
+            }
+
+            if (vex_m == 2U) {
+                // Map 2 (0F 38): AVX2 / FMA3 / BMI1 / BMI2.
+
+                // VPSHUFB (66 0F 38 00).
+                if (vex_op == 0x00 && v66) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint8_t dst = modrm.reg_field;
+                    for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+                        auto s2 = load_src2_lane(modrm.operand, lane,
+                                                 X86_TEMP_C, X86_TEMP_D);
+                        lines.push_back("push " + vm_reg(s2.second));
+                        lines.push_back("push " + vm_reg(s2.first));
+                        lines.push_back("push " +
+                                        vm_reg(vec_q(vex_vvvv, lane * 2U + 1U)));
+                        lines.push_back("push " +
+                                        vm_reg(vec_q(vex_vvvv, lane * 2U)));
+                        // Stack top: src1_lo, src1_hi, ctrl_lo, ctrl_hi.
+                        lines.push_back("pop " + vm_reg(X86_VAL_REG));
+                        lines.push_back("pop " + vm_reg(X86_EXTRA_REG));
+                        lines.push_back("pop " + vm_reg(X86_TEMP_C));
+                        lines.push_back("pop " + vm_reg(X86_TEMP_D));
+                        for (uint32_t half = 0; half < 2U; ++half) {
+                            uint8_t ctrl_q = half == 0 ? X86_TEMP_C
+                                                       : X86_TEMP_D;
+                            lines.push_back("mov " + vm_reg(X86_TEMP_E) +
+                                            ", 0");
+                            for (uint32_t bi = 0; bi < 8U; ++bi) {
+                                std::string tag = "VPSHFB_" + hex_u64(pc) +
+                                                  "_" + std::to_string(lane) +
+                                                  "_" + std::to_string(half) +
+                                                  "_" + std::to_string(bi);
+                                lines.push_back("mov " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(ctrl_q));
+                                if (bi != 0) {
+                                    lines.push_back("shr " +
+                                                    vm_reg(X86_TEMP_A) + ", " +
+                                                    std::to_string(bi * 8U));
+                                }
+                                lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                                ", 0x8f");
+                                lines.push_back("cmp " + vm_reg(X86_TEMP_A) +
+                                                ", 0x80");
+                                lines.push_back("jge " + tag + "_z");
+                                lines.push_back("mov " + vm_reg(X86_TEMP_B) +
+                                                ", " + vm_reg(X86_TEMP_A));
+                                lines.push_back("and " + vm_reg(X86_TEMP_B) +
+                                                ", 7");
+                                lines.push_back("shl " + vm_reg(X86_TEMP_B) +
+                                                ", 3");
+                                lines.push_back("cmp " + vm_reg(X86_TEMP_A) +
+                                                ", 8");
+                                lines.push_back("jge " + tag + "_hi");
+                                lines.push_back("mov " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(X86_VAL_REG));
+                                lines.push_back("jmp " + tag + "_sh");
+                                lines.push_back(tag + "_hi:");
+                                lines.push_back("mov " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(X86_EXTRA_REG));
+                                lines.push_back(tag + "_sh:");
+                                lines.push_back("shr " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(X86_TEMP_B));
+                                lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                                ", 0xff");
+                                if (bi != 0) {
+                                    lines.push_back("shl " +
+                                                    vm_reg(X86_TEMP_A) + ", " +
+                                                    std::to_string(bi * 8U));
+                                }
+                                lines.push_back("or " + vm_reg(X86_TEMP_E) +
+                                                ", " + vm_reg(X86_TEMP_A));
+                                lines.push_back(tag + "_z:");
+                            }
+                            lines.push_back(
+                                "mov " + vm_reg(vec_q(dst, lane * 2U + half)) +
+                                ", " + vm_reg(X86_TEMP_E));
+                        }
+                    }
+                    finish_vex_dst(dst);
+                    return finish(false, false, 0);
+                }
+
+                // VBROADCASTSS (18), VBROADCASTSD (19),
+                // VPBROADCASTB (78), VPBROADCASTW (79),
+                // VPBROADCASTD (58), VPBROADCASTQ (59).
+                if (v66 && (vex_op == 0x18 || vex_op == 0x19 ||
+                            vex_op == 0x78 || vex_op == 0x79 ||
+                            vex_op == 0x58 || vex_op == 0x59)) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint32_t elem_bits = (vex_op == 0x78) ? 8U
+                        : (vex_op == 0x79 ? 16U
+                        : ((vex_op == 0x18 || vex_op == 0x58) ? 32U : 64U));
+                    if (modrm.operand.is_register) {
+                        lines.push_back("mov " + vm_reg(X86_TEMP_A) + ", " +
+                                        vm_reg(xmm_low_index(
+                                            modrm.operand.register_index)));
+                    } else {
+                        emit_load_mem_value(X86_TEMP_A, modrm.operand,
+                                            elem_bits);
+                    }
+                    if (elem_bits < 64U) {
+                        lines.push_back("and " + vm_reg(X86_TEMP_A) + ", " +
+                                        hex_imm(bit_mask(elem_bits)));
+                        for (uint32_t sh = elem_bits; sh < 64U; sh *= 2U) {
+                            lines.push_back("mov " + vm_reg(X86_TEMP_B) + ", " +
+                                            vm_reg(X86_TEMP_A));
+                            lines.push_back("shl " + vm_reg(X86_TEMP_B) + ", " +
+                                            std::to_string(sh));
+                            lines.push_back("or " + vm_reg(X86_TEMP_A) + ", " +
+                                            vm_reg(X86_TEMP_B));
+                        }
+                    }
+                    uint8_t dst = modrm.reg_field;
+                    uint32_t qs = vex_l ? 4U : 2U;
+                    for (uint32_t q = 0; q < qs; ++q) {
+                        lines.push_back("mov " + vm_reg(vec_q(dst, q)) + ", " +
+                                        vm_reg(X86_TEMP_A));
+                    }
+                    finish_vex_dst(dst);
+                    return finish(false, false, 0);
+                }
+
+                // VPABSB (1C), VPABSW (1D), VPABSD (1E).
+                if (v66 && (vex_op == 0x1C || vex_op == 0x1D ||
+                            vex_op == 0x1E)) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint32_t lane_bits = vex_op == 0x1C ? 8U
+                                       : (vex_op == 0x1D ? 16U : 32U);
+                    uint32_t lanes_per_q = 64U / lane_bits;
+                    uint64_t lane_mask = (uint64_t{1} << lane_bits) - 1ULL;
+                    uint8_t dst = modrm.reg_field;
+                    for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+                        auto s2 = load_src2_lane(modrm.operand, lane,
+                                                 X86_TEMP_C, X86_TEMP_D);
+                        for (uint32_t h = 0; h < 2U; ++h) {
+                            uint8_t s_q = h == 0 ? s2.first : s2.second;
+                            uint8_t d_q = vec_q(dst, lane * 2U + h);
+                            lines.push_back("mov " + vm_reg(X86_TEMP_E) +
+                                            ", 0");
+                            for (uint32_t i = 0; i < lanes_per_q; ++i) {
+                                uint32_t shift = i * lane_bits;
+                                lines.push_back("mov " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(s_q));
+                                if (shift != 0) {
+                                    lines.push_back("shr " +
+                                                    vm_reg(X86_TEMP_A) + ", " +
+                                                    std::to_string(shift));
+                                }
+                                lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                                ", " + hex_imm(lane_mask));
+                                uint32_t ext = 64U - lane_bits;
+                                lines.push_back("mov " + vm_reg(X86_TEMP_B) +
+                                                ", " + vm_reg(X86_TEMP_A));
+                                lines.push_back("shl " + vm_reg(X86_TEMP_B) +
+                                                ", " + std::to_string(ext));
+                                lines.push_back("sar " + vm_reg(X86_TEMP_B) +
+                                                ", 63");
+                                lines.push_back("xor " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(X86_TEMP_B));
+                                lines.push_back("sub " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(X86_TEMP_B));
+                                lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                                ", " + hex_imm(lane_mask));
+                                if (shift != 0) {
+                                    lines.push_back("shl " +
+                                                    vm_reg(X86_TEMP_A) + ", " +
+                                                    std::to_string(shift));
+                                }
+                                lines.push_back("or " + vm_reg(X86_TEMP_E) +
+                                                ", " + vm_reg(X86_TEMP_A));
+                            }
+                            lines.push_back("mov " + vm_reg(d_q) + ", " +
+                                            vm_reg(X86_TEMP_E));
+                        }
+                    }
+                    finish_vex_dst(dst);
+                    return finish(false, false, 0);
+                }
+
+                // VPMOVSX* (20..25) and VPMOVZX* (30..35).
+                if (v66 && ((vex_op >= 0x20 && vex_op <= 0x25) ||
+                            (vex_op >= 0x30 && vex_op <= 0x35))) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    bool is_signed = vex_op < 0x30;
+                    uint8_t variant = static_cast<uint8_t>(vex_op & 0x0FU);
+                    static constexpr uint32_t kSrcBits[6] = {8, 8, 8, 16, 16, 32};
+                    static constexpr uint32_t kDstBits[6] = {16, 32, 64, 32, 64, 64};
+                    uint32_t src_bits = kSrcBits[variant];
+                    uint32_t dst_bits = kDstBits[variant];
+                    uint32_t total_dst_bits = vex_l ? 256U : 128U;
+                    uint32_t total_lanes = total_dst_bits / dst_bits;
+                    uint32_t mem_bits = total_lanes * src_bits;
+                    uint64_t src_mask = (uint64_t{1} << src_bits) - 1ULL;
+                    uint64_t dst_mask = dst_bits == 64U
+                        ? ~0ULL : ((uint64_t{1} << dst_bits) - 1ULL);
+                    if (modrm.operand.is_register) {
+                        uint8_t sr = modrm.operand.register_index;
+                        lines.push_back("mov " + vm_reg(X86_TEMP_C) + ", " +
+                                        vm_reg(xmm_low_index(sr)));
+                        lines.push_back("mov " + vm_reg(X86_TEMP_D) + ", " +
+                                        vm_reg(xmm_high_index(sr)));
+                    } else if (mem_bits == 128U) {
+                        emit_load_mem128(X86_TEMP_C, X86_TEMP_D, modrm.operand);
+                    } else {
+                        emit_load_mem_value(X86_TEMP_C, modrm.operand,
+                                            mem_bits);
+                        lines.push_back("mov " + vm_reg(X86_TEMP_D) + ", 0");
+                    }
+                    uint8_t dst = modrm.reg_field;
+                    uint32_t num_dst_q = total_dst_bits / 64U;
+                    uint32_t lanes_per_dst_q = 64U / dst_bits;
+                    for (uint32_t q = 0; q < num_dst_q; ++q) {
+                        lines.push_back("mov " + vm_reg(X86_TEMP_E) + ", 0");
+                        for (uint32_t i = 0; i < lanes_per_dst_q; ++i) {
+                            uint32_t bit_off = (q * lanes_per_dst_q + i) *
+                                               src_bits;
+                            uint8_t src_q = bit_off < 64U ? X86_TEMP_C
+                                                          : X86_TEMP_D;
+                            uint32_t in_shift = bit_off & 63U;
+                            lines.push_back("mov " + vm_reg(X86_TEMP_A) + ", " +
+                                            vm_reg(src_q));
+                            if (in_shift != 0) {
+                                lines.push_back("shr " + vm_reg(X86_TEMP_A) +
+                                                ", " +
+                                                std::to_string(in_shift));
+                            }
+                            lines.push_back("and " + vm_reg(X86_TEMP_A) + ", " +
+                                            hex_imm(src_mask));
+                            if (is_signed) {
+                                uint32_t ext = 64U - src_bits;
+                                lines.push_back("shl " + vm_reg(X86_TEMP_A) +
+                                                ", " + std::to_string(ext));
+                                lines.push_back("sar " + vm_reg(X86_TEMP_A) +
+                                                ", " + std::to_string(ext));
+                                lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                                ", " + hex_imm(dst_mask));
+                            }
+                            uint32_t out_shift = i * dst_bits;
+                            if (out_shift != 0) {
+                                lines.push_back("shl " + vm_reg(X86_TEMP_A) +
+                                                ", " +
+                                                std::to_string(out_shift));
+                            }
+                            lines.push_back("or " + vm_reg(X86_TEMP_E) + ", " +
+                                            vm_reg(X86_TEMP_A));
+                        }
+                        lines.push_back("mov " + vm_reg(vec_q(dst, q)) + ", " +
+                                        vm_reg(X86_TEMP_E));
+                    }
+                    finish_vex_dst(dst);
+                    return finish(false, false, 0);
+                }
+
+                // VPCMPEQQ (29) / VPCMPGTQ (37).
+                if (v66 && (vex_op == 0x29 || vex_op == 0x37)) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    bool is_eq = vex_op == 0x29;
+                    uint8_t dst = modrm.reg_field;
+                    lines.push_back("pushflags");
+                    for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+                        auto s2 = load_src2_lane(modrm.operand, lane,
+                                                 X86_TEMP_C, X86_TEMP_D);
+                        for (uint32_t h = 0; h < 2U; ++h) {
+                            uint8_t s1_q = vec_q(vex_vvvv, lane * 2U + h);
+                            uint8_t s2_q = h == 0 ? s2.first : s2.second;
+                            uint8_t d_q = vec_q(dst, lane * 2U + h);
+                            std::string tag = "VPCMPQ_" + hex_u64(pc) + "_" +
+                                              std::to_string(lane * 2U + h);
+                            lines.push_back("cmp " + vm_reg(s1_q) + ", " +
+                                            vm_reg(s2_q));
+                            lines.push_back("mov " + vm_reg(d_q) + ", 0");
+                            lines.push_back(
+                                std::string(is_eq ? "je " : "jsgt ") + tag +
+                                "_t");
+                            lines.push_back("jmp " + tag + "_e");
+                            lines.push_back(tag + "_t:");
+                            lines.push_back("mov " + vm_reg(d_q) +
+                                            ", 0xffffffffffffffff");
+                            lines.push_back(tag + "_e:");
+                        }
+                    }
+                    lines.push_back("popflags");
+                    finish_vex_dst(dst);
+                    return finish(false, false, 0);
+                }
+
+                // VPMINSB/SD/UW/UD (38..3B), VPMAXSB/SD/UW/UD (3C..3F).
+                if (v66 && vex_op >= 0x38 && vex_op <= 0x3F) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    bool is_max = vex_op >= 0x3C;
+                    uint8_t sub = static_cast<uint8_t>(vex_op & 3U);
+                    bool is_unsigned = sub >= 2U;
+                    uint32_t lane_bits = sub == 0 ? 8U
+                                       : (sub == 2 ? 16U : 32U);
+                    uint32_t lanes_per_q = 64U / lane_bits;
+                    uint64_t lane_mask = (uint64_t{1} << lane_bits) - 1ULL;
+                    uint8_t dst = modrm.reg_field;
+                    lines.push_back("pushflags");
+                    for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+                        auto s2 = load_src2_lane(modrm.operand, lane,
+                                                 X86_TEMP_C, X86_TEMP_D);
+                        for (uint32_t h = 0; h < 2U; ++h) {
+                            uint8_t s1_q = vec_q(vex_vvvv, lane * 2U + h);
+                            uint8_t s2_q = h == 0 ? s2.first : s2.second;
+                            uint8_t d_q = vec_q(dst, lane * 2U + h);
+                            lines.push_back("mov " + vm_reg(X86_TEMP_E) +
+                                            ", 0");
+                            for (uint32_t i = 0; i < lanes_per_q; ++i) {
+                                uint32_t shift = i * lane_bits;
+                                lines.push_back("mov " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(s1_q));
+                                lines.push_back("mov " + vm_reg(X86_TEMP_B) +
+                                                ", " + vm_reg(s2_q));
+                                if (shift != 0) {
+                                    lines.push_back("shr " +
+                                                    vm_reg(X86_TEMP_A) + ", " +
+                                                    std::to_string(shift));
+                                    lines.push_back("shr " +
+                                                    vm_reg(X86_TEMP_B) + ", " +
+                                                    std::to_string(shift));
+                                }
+                                lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                                ", " + hex_imm(lane_mask));
+                                lines.push_back("and " + vm_reg(X86_TEMP_B) +
+                                                ", " + hex_imm(lane_mask));
+                                if (!is_unsigned) {
+                                    uint32_t ext = 64U - lane_bits;
+                                    lines.push_back("shl " +
+                                                    vm_reg(X86_TEMP_A) + ", " +
+                                                    std::to_string(ext));
+                                    lines.push_back("sar " +
+                                                    vm_reg(X86_TEMP_A) + ", " +
+                                                    std::to_string(ext));
+                                    lines.push_back("shl " +
+                                                    vm_reg(X86_TEMP_B) + ", " +
+                                                    std::to_string(ext));
+                                    lines.push_back("sar " +
+                                                    vm_reg(X86_TEMP_B) + ", " +
+                                                    std::to_string(ext));
+                                }
+                                std::string tag = "VPMM4_" + hex_u64(pc) + "_" +
+                                                  std::to_string(lane * 2U + h) +
+                                                  "_" + std::to_string(i);
+                                lines.push_back("cmp " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(X86_TEMP_B));
+                                std::string keep_a = is_max
+                                    ? (is_unsigned ? "jge" : "jsge")
+                                    : (is_unsigned ? "jle" : "jsle");
+                                lines.push_back(keep_a + " " + tag + "_k");
+                                lines.push_back("mov " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(X86_TEMP_B));
+                                lines.push_back(tag + "_k:");
+                                lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                                ", " + hex_imm(lane_mask));
+                                if (shift != 0) {
+                                    lines.push_back("shl " +
+                                                    vm_reg(X86_TEMP_A) + ", " +
+                                                    std::to_string(shift));
+                                }
+                                lines.push_back("or " + vm_reg(X86_TEMP_E) +
+                                                ", " + vm_reg(X86_TEMP_A));
+                            }
+                            lines.push_back("mov " + vm_reg(d_q) + ", " +
+                                            vm_reg(X86_TEMP_E));
+                        }
+                    }
+                    lines.push_back("popflags");
+                    finish_vex_dst(dst);
+                    return finish(false, false, 0);
+                }
+
+                // VPMULLD (66 0F 38 40).
+                if (v66 && vex_op == 0x40) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint8_t dst = modrm.reg_field;
+                    for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+                        auto s2 = load_src2_lane(modrm.operand, lane,
+                                                 X86_TEMP_C, X86_TEMP_D);
+                        for (uint32_t h = 0; h < 2U; ++h) {
+                            uint8_t s1_q = vec_q(vex_vvvv, lane * 2U + h);
+                            uint8_t s2_q = h == 0 ? s2.first : s2.second;
+                            uint8_t d_q = vec_q(dst, lane * 2U + h);
+                            lines.push_back("mov " + vm_reg(X86_TEMP_A) + ", " +
+                                            vm_reg(s1_q));
+                            lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                            ", 0xffffffff");
+                            lines.push_back("mov " + vm_reg(X86_TEMP_B) + ", " +
+                                            vm_reg(s2_q));
+                            lines.push_back("and " + vm_reg(X86_TEMP_B) +
+                                            ", 0xffffffff");
+                            lines.push_back("mul " + vm_reg(X86_TEMP_A) + ", " +
+                                            vm_reg(X86_TEMP_B));
+                            lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                            ", 0xffffffff");
+                            lines.push_back("mov " + vm_reg(X86_TEMP_E) + ", " +
+                                            vm_reg(s1_q));
+                            lines.push_back("shr " + vm_reg(X86_TEMP_E) +
+                                            ", 32");
+                            lines.push_back("mov " + vm_reg(X86_TEMP_B) + ", " +
+                                            vm_reg(s2_q));
+                            lines.push_back("shr " + vm_reg(X86_TEMP_B) +
+                                            ", 32");
+                            lines.push_back("mul " + vm_reg(X86_TEMP_E) + ", " +
+                                            vm_reg(X86_TEMP_B));
+                            lines.push_back("shl " + vm_reg(X86_TEMP_E) +
+                                            ", 32");
+                            lines.push_back("or " + vm_reg(X86_TEMP_A) + ", " +
+                                            vm_reg(X86_TEMP_E));
+                            lines.push_back("mov " + vm_reg(d_q) + ", " +
+                                            vm_reg(X86_TEMP_A));
+                        }
+                    }
+                    finish_vex_dst(dst);
+                    return finish(false, false, 0);
+                }
+
+                // FMA3: VFMADD/VFMSUB/VFNMADD/VFNMSUB 132/213/231 PS/PD/SS/SD.
+                if (v66 && ((vex_op >= 0x98 && vex_op <= 0x9F) ||
+                            (vex_op >= 0xA8 && vex_op <= 0xAF) ||
+                            (vex_op >= 0xB8 && vex_op <= 0xBF))) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    bool is_scalar = (vex_op & 1U) != 0U;
+                    bool is_double = vex_w != 0U;
+                    uint8_t order = static_cast<uint8_t>((vex_op >> 4) & 3U);
+                    // order: 1=132 (a*m+v), 2=213 (a*v+m), 3=231 (v*m+a)
+                    uint8_t kind = static_cast<uint8_t>(vex_op & 6U);
+                    // Map x86 FMA semantics to vm::ext's ARM64-named selectors:
+                    //   0 FMADD  (rn*rm + ra)  -> Fma
+                    //   2 FMSUB  (rn*rm - ra)  -> Fnmsub
+                    //   4 FNMADD (-(rn*rm)+ra) -> Fms
+                    //   6 FNMSUB (-(rn*rm)-ra) -> Fnmadd
+                    uint64_t fma_sel = 0;
+                    if (kind == 0U) {
+                        fma_sel = is_double ? vm::ext::FmaSD : vm::ext::FmaSS;
+                    } else if (kind == 2U) {
+                        fma_sel = is_double ? vm::ext::FnmsubSD
+                                            : vm::ext::FnmsubSS;
+                    } else if (kind == 4U) {
+                        fma_sel = is_double ? vm::ext::FmsSD : vm::ext::FmsSS;
+                    } else {
+                        fma_sel = is_double ? vm::ext::FnmaddSD
+                                            : vm::ext::FnmaddSS;
+                    }
+                    auto push_fma_args = [&](const std::string& a_v,
+                                             const std::string& v_v,
+                                             const std::string& m_v) {
+                        if (order == 1U) {
+                            // 132: ra=v, rn=a, rm=m
+                            lines.push_back("push " + v_v);
+                            lines.push_back("push " + a_v);
+                            lines.push_back("push " + m_v);
+                        } else if (order == 2U) {
+                            // 213: ra=m, rn=a, rm=v
+                            lines.push_back("push " + m_v);
+                            lines.push_back("push " + a_v);
+                            lines.push_back("push " + v_v);
+                        } else {
+                            // 231: ra=a, rn=v, rm=m
+                            lines.push_back("push " + a_v);
+                            lines.push_back("push " + v_v);
+                            lines.push_back("push " + m_v);
+                        }
+                    };
+                    uint8_t dst = modrm.reg_field;
+                    if (is_scalar) {
+                        uint8_t src2_lo = 0;
+                        if (modrm.operand.is_register) {
+                            src2_lo =
+                                xmm_low_index(modrm.operand.register_index);
+                        } else {
+                            emit_load_scalar_mem(X86_TEMP_A, modrm.operand,
+                                                 is_double ? 64U : 32U);
+                            src2_lo = X86_TEMP_A;
+                        }
+                        push_fma_args(vm_reg(xmm_low_index(dst)),
+                                      vm_reg(xmm_low_index(vex_vvvv)),
+                                      vm_reg(src2_lo));
+                        lines.push_back("extop " + std::to_string(fma_sel));
+                        lines.push_back("pop " + vm_reg(X86_TEMP_D));
+                        // All scalar FMA instructions preserve dst[127:width].
+                        emit_vex_scalar_merge(dst, dst, X86_TEMP_D, !is_double);
+                    } else {
+                        for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+                            auto s2 = load_src2_lane(modrm.operand, lane,
+                                                     X86_TEMP_C, X86_TEMP_D);
+                            for (uint32_t h = 0; h < 2U; ++h) {
+                                uint8_t a_q = vec_q(dst, lane * 2U + h);
+                                uint8_t v_q = vec_q(vex_vvvv, lane * 2U + h);
+                                uint8_t m_q = h == 0 ? s2.first : s2.second;
+                                if (is_double) {
+                                    push_fma_args(vm_reg(a_q), vm_reg(v_q),
+                                                  vm_reg(m_q));
+                                    lines.push_back("extop " +
+                                                    std::to_string(fma_sel));
+                                    lines.push_back("pop " + vm_reg(a_q));
+                                } else {
+                                    auto emit_f32_lane = [&](bool hi) {
+                                        lines.push_back("mov " +
+                                                        vm_reg(X86_TEMP_A) +
+                                                        ", " + vm_reg(a_q));
+                                        lines.push_back("mov " +
+                                                        vm_reg(X86_TEMP_B) +
+                                                        ", " + vm_reg(v_q));
+                                        lines.push_back("mov " +
+                                                        vm_reg(X86_TEMP_E) +
+                                                        ", " + vm_reg(m_q));
+                                        if (hi) {
+                                            lines.push_back(
+                                                "shr " + vm_reg(X86_TEMP_A) +
+                                                ", 32");
+                                            lines.push_back(
+                                                "shr " + vm_reg(X86_TEMP_B) +
+                                                ", 32");
+                                            lines.push_back(
+                                                "shr " + vm_reg(X86_TEMP_E) +
+                                                ", 32");
+                                        }
+                                        push_fma_args(vm_reg(X86_TEMP_A),
+                                                      vm_reg(X86_TEMP_B),
+                                                      vm_reg(X86_TEMP_E));
+                                        lines.push_back("extop " +
+                                                        std::to_string(fma_sel));
+                                    };
+                                    emit_f32_lane(false);
+                                    emit_f32_lane(true);
+                                    lines.push_back("pop " +
+                                                    vm_reg(X86_TEMP_B));
+                                    lines.push_back("pop " +
+                                                    vm_reg(X86_TEMP_A));
+                                    lines.push_back("and " +
+                                                    vm_reg(X86_TEMP_A) +
+                                                    ", 0xffffffff");
+                                    lines.push_back("and " +
+                                                    vm_reg(X86_TEMP_B) +
+                                                    ", 0xffffffff");
+                                    lines.push_back("shl " +
+                                                    vm_reg(X86_TEMP_B) +
+                                                    ", 32");
+                                    lines.push_back("or " + vm_reg(X86_TEMP_A) +
+                                                    ", " + vm_reg(X86_TEMP_B));
+                                    lines.push_back("mov " + vm_reg(a_q) +
+                                                    ", " + vm_reg(X86_TEMP_A));
+                                }
+                            }
+                        }
+                        finish_vex_dst(dst);
+                    }
+                    return finish(false, false, 0);
+                }
+
+                // BMI1: ANDN (0F 38 F2), BLSR/BLSMSK/BLSI (0F 38 F3 /1,/2,/3).
+                if (vex_op == 0xF2 && vNone && !vex_l) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint32_t width = vex_w ? 64U : 32U;
+                    if (modrm.operand.is_register) {
+                        lines.push_back("mov " + vm_reg(X86_TEMP_A) + ", " +
+                                        reg_vm(modrm.operand.register_index));
+                    } else {
+                        emit_load_mem_value(X86_TEMP_A, modrm.operand, width);
+                    }
+                    lines.push_back("mov " + vm_reg(X86_TEMP_B) + ", " +
+                                    reg_vm(vex_vvvv));
+                    lines.push_back("nor " + vm_reg(X86_TEMP_B) + ", 0");
+                    lines.push_back("push " + vm_reg(X86_TEMP_B));
+                    lines.push_back("push " + vm_reg(X86_TEMP_A));
+                    lines.push_back("andf" + std::to_string(width));
+                    lines.push_back("pop " + vm_reg(X86_TEMP_D));
+                    emit_write_reg(modrm.reg_field, vm_reg(X86_TEMP_D), width);
+                    return finish(false, false, 0);
+                }
+                if (vex_op == 0xF3 && vNone && !vex_l) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    if (modrm.selector < 1U || modrm.selector > 3U) {
+                        throw Error("unsupported BMI1 F3 selector at 0x" +
+                                    hex_u64(pc));
+                    }
+                    uint32_t width = vex_w ? 64U : 32U;
+                    uint64_t mask = bit_mask(width);
+                    if (modrm.operand.is_register) {
+                        lines.push_back("mov " + vm_reg(X86_TEMP_A) + ", " +
+                                        reg_vm(modrm.operand.register_index));
+                    } else {
+                        emit_load_mem_value(X86_TEMP_A, modrm.operand, width);
+                    }
+                    lines.push_back("and " + vm_reg(X86_TEMP_A) + ", " +
+                                    hex_imm(mask));
+                    std::string cf_r = vm_reg(X86_TEMP_E);
+                    std::string tag = "BMI1_" + hex_u64(pc);
+                    lines.push_back("cmp " + vm_reg(X86_TEMP_A) + ", 0");
+                    if (modrm.selector == 3U) {
+                        // BLSI: CF = (src != 0)
+                        lines.push_back("mov " + cf_r + ", 1");
+                        lines.push_back("jne " + tag + "_cf");
+                        lines.push_back("mov " + cf_r + ", 0");
+                    } else {
+                        // BLSR/BLSMSK: CF = (src == 0)
+                        lines.push_back("mov " + cf_r + ", 1");
+                        lines.push_back("je " + tag + "_cf");
+                        lines.push_back("mov " + cf_r + ", 0");
+                    }
+                    lines.push_back(tag + "_cf:");
+                    if (modrm.selector == 1U) {
+                        // BLSR: (src - 1) & src
+                        lines.push_back("mov " + vm_reg(X86_TEMP_D) + ", " +
+                                        vm_reg(X86_TEMP_A));
+                        lines.push_back("sub " + vm_reg(X86_TEMP_D) + ", 1");
+                        lines.push_back("and " + vm_reg(X86_TEMP_D) + ", " +
+                                        vm_reg(X86_TEMP_A));
+                    } else if (modrm.selector == 2U) {
+                        // BLSMSK: (src - 1) ^ src
+                        lines.push_back("mov " + vm_reg(X86_TEMP_D) + ", " +
+                                        vm_reg(X86_TEMP_A));
+                        lines.push_back("sub " + vm_reg(X86_TEMP_D) + ", 1");
+                        lines.push_back("xor " + vm_reg(X86_TEMP_D) + ", " +
+                                        vm_reg(X86_TEMP_A));
+                    } else {
+                        // BLSI: (-src) & src
+                        lines.push_back("mov " + vm_reg(X86_TEMP_D) + ", 0");
+                        lines.push_back("sub " + vm_reg(X86_TEMP_D) + ", " +
+                                        vm_reg(X86_TEMP_A));
+                        lines.push_back("and " + vm_reg(X86_TEMP_D) + ", " +
+                                        vm_reg(X86_TEMP_A));
+                    }
+                    lines.push_back("and " + vm_reg(X86_TEMP_D) + ", " +
+                                    hex_imm(mask));
+                    emit_bmi_cf_zf_sf_no_of(vm_reg(X86_TEMP_D), width, cf_r);
+                    emit_write_reg(vex_vvvv, vm_reg(X86_TEMP_D), width);
+                    return finish(false, false, 0);
+                }
+
+                // BMI2: BZHI (0F 38 F5).
+                if (vex_op == 0xF5 && vNone && !vex_l) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint32_t width = vex_w ? 64U : 32U;
+                    uint64_t mask = bit_mask(width);
+                    if (modrm.operand.is_register) {
+                        lines.push_back("mov " + vm_reg(X86_TEMP_A) + ", " +
+                                        reg_vm(modrm.operand.register_index));
+                    } else {
+                        emit_load_mem_value(X86_TEMP_A, modrm.operand, width);
+                    }
+                    lines.push_back("and " + vm_reg(X86_TEMP_A) + ", " +
+                                    hex_imm(mask));
+                    lines.push_back("mov " + vm_reg(X86_TEMP_B) + ", " +
+                                    reg_vm(vex_vvvv));
+                    lines.push_back("and " + vm_reg(X86_TEMP_B) + ", 0xff");
+                    std::string cf_r = vm_reg(X86_TEMP_E);
+                    std::string tag = "BZHI_" + hex_u64(pc);
+                    lines.push_back("cmp " + vm_reg(X86_TEMP_B) + ", " +
+                                    std::to_string(width));
+                    lines.push_back("jge " + tag + "_all");
+                    lines.push_back("mov " + cf_r + ", 0");
+                    lines.push_back("mov " + vm_reg(X86_TEMP_D) + ", 1");
+                    lines.push_back("shl " + vm_reg(X86_TEMP_D) + ", " +
+                                    vm_reg(X86_TEMP_B));
+                    lines.push_back("sub " + vm_reg(X86_TEMP_D) + ", 1");
+                    lines.push_back("and " + vm_reg(X86_TEMP_D) + ", " +
+                                    vm_reg(X86_TEMP_A));
+                    lines.push_back("jmp " + tag + "_end");
+                    lines.push_back(tag + "_all:");
+                    lines.push_back("mov " + cf_r + ", 1");
+                    lines.push_back("mov " + vm_reg(X86_TEMP_D) + ", " +
+                                    vm_reg(X86_TEMP_A));
+                    lines.push_back(tag + "_end:");
+                    emit_bmi_cf_zf_sf_no_of(vm_reg(X86_TEMP_D), width, cf_r);
+                    emit_write_reg(modrm.reg_field, vm_reg(X86_TEMP_D), width);
+                    return finish(false, false, 0);
+                }
+
+                // BMI2: MULX (VEX.LZ.F2.0F38.W0/W1 F6).
+                if (vex_op == 0xF6 && vF2 && !vex_l) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint32_t width = vex_w ? 64U : 32U;
+                    if (modrm.operand.is_register) {
+                        lines.push_back("mov " + vm_reg(X86_TEMP_A) + ", " +
+                                        reg_vm(modrm.operand.register_index));
+                    } else {
+                        emit_load_mem_value(X86_TEMP_A, modrm.operand, width);
+                    }
+                    lines.push_back("mov " + vm_reg(X86_TEMP_B) + ", " +
+                                    reg_vm(2));
+                    if (width == 32U) {
+                        lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                        ", 0xffffffff");
+                        lines.push_back("and " + vm_reg(X86_TEMP_B) +
+                                        ", 0xffffffff");
+                    }
+                    lines.push_back("pushflags");
+                    lines.push_back("push " + vm_reg(X86_TEMP_B));
+                    lines.push_back("push " + vm_reg(X86_TEMP_A));
+                    lines.push_back("mulextu" + std::to_string(width));
+                    lines.push_back("pop " + vm_reg(X86_TEMP_D));  // hi
+                    lines.push_back("pop " + vm_reg(X86_TEMP_C));  // lo
+                    lines.push_back("popflags");
+                    emit_write_reg(vex_vvvv, vm_reg(X86_TEMP_C), width);
+                    emit_write_reg(modrm.reg_field, vm_reg(X86_TEMP_D), width);
+                    return finish(false, false, 0);
+                }
+
+                // BMI2: SHLX (66), SARX (F3), SHRX (F2) (0F 38 F7).
+                if (vex_op == 0xF7 && (v66 || vF3 || vF2) && !vex_l) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint32_t width = vex_w ? 64U : 32U;
+                    if (modrm.operand.is_register) {
+                        lines.push_back("mov " + vm_reg(X86_TEMP_A) + ", " +
+                                        reg_vm(modrm.operand.register_index));
+                    } else {
+                        emit_load_mem_value(X86_TEMP_A, modrm.operand, width);
+                    }
+                    lines.push_back("mov " + vm_reg(X86_TEMP_B) + ", " +
+                                    reg_vm(vex_vvvv));
+                    lines.push_back("and " + vm_reg(X86_TEMP_B) + ", " +
+                                    hex_imm(width - 1U));
+                    if (v66) {
+                        lines.push_back("shl " + vm_reg(X86_TEMP_A) + ", " +
+                                        vm_reg(X86_TEMP_B));
+                    } else if (vF2) {
+                        if (width == 32U) {
+                            lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                            ", 0xffffffff");
+                        }
+                        lines.push_back("shr " + vm_reg(X86_TEMP_A) + ", " +
+                                        vm_reg(X86_TEMP_B));
+                    } else {
+                        if (width == 32U) {
+                            lines.push_back("shl " + vm_reg(X86_TEMP_A) +
+                                            ", 32");
+                            lines.push_back("sar " + vm_reg(X86_TEMP_A) +
+                                            ", 32");
+                        }
+                        lines.push_back("sar " + vm_reg(X86_TEMP_A) + ", " +
+                                        vm_reg(X86_TEMP_B));
+                    }
+                    emit_write_reg(modrm.reg_field, vm_reg(X86_TEMP_A), width);
+                    return finish(false, false, 0);
+                }
+
+                throw Error("unsupported x86-64 VEX 0F 38 opcode 0x" +
+                            hex_u64(vex_op) + " at 0x" + hex_u64(pc));
+            }
+
+            if (vex_m == 3U) {
+                // Map 3 (0F 3A): AVX / AVX2 / BMI2.
+
+                // VPERMQ (00) / VPERMPD (01) (66 W1 L1 0F 3A 00/01 imm8).
+                if (v66 && vex_w && vex_l &&
+                    (vex_op == 0x00 || vex_op == 0x01)) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint8_t imm = byte_at(pc + len);
+                    ++len;
+                    uint8_t dst = modrm.reg_field;
+                    uint8_t s_q[4];
+                    if (modrm.operand.is_register) {
+                        uint8_t sr = modrm.operand.register_index;
+                        for (uint32_t i = 0; i < 4U; ++i) {
+                            s_q[i] = vec_q(sr, i);
+                        }
+                    } else {
+                        emit_load_mem128(X86_TEMP_A, X86_TEMP_B, modrm.operand);
+                        X86Operand hi_op = modrm.operand;
+                        hi_op.displacement += 16;
+                        emit_load_mem128(X86_TEMP_C, X86_TEMP_D, hi_op);
+                        s_q[0] = X86_TEMP_A;
+                        s_q[1] = X86_TEMP_B;
+                        s_q[2] = X86_TEMP_C;
+                        s_q[3] = X86_TEMP_D;
+                    }
+                    for (uint32_t i = 0; i < 4U; ++i) {
+                        uint32_t sel = (imm >> (i * 2U)) & 3U;
+                        lines.push_back("push " + vm_reg(s_q[sel]));
+                    }
+                    for (int i = 3; i >= 0; --i) {
+                        lines.push_back("pop " + vm_reg(vec_q(dst, i)));
+                    }
+                    return finish(false, false, 0);
+                }
+
+                // VPERM2F128 (06) / VPERM2I128 (46) (66 L1 0F 3A 06/46 imm8).
+                if (v66 && vex_l && (vex_op == 0x06 || vex_op == 0x46)) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint8_t imm = byte_at(pc + len);
+                    ++len;
+                    uint8_t dst = modrm.reg_field;
+                    auto push_selected_lane = [&](uint8_t sel_nibble) {
+                        if (sel_nibble & 8U) {
+                            lines.push_back("push 0");
+                            lines.push_back("push 0");
+                            return;
+                        }
+                        uint32_t src_sel = sel_nibble & 3U;
+                        if (src_sel < 2U) {
+                            lines.push_back(
+                                "push " + vm_reg(vec_q(vex_vvvv, src_sel * 2U)));
+                            lines.push_back(
+                                "push " +
+                                vm_reg(vec_q(vex_vvvv, src_sel * 2U + 1U)));
+                        } else {
+                            auto s2 = load_src2_lane(modrm.operand, src_sel - 2U,
+                                                     X86_TEMP_C, X86_TEMP_D);
+                            lines.push_back("push " + vm_reg(s2.first));
+                            lines.push_back("push " + vm_reg(s2.second));
+                        }
+                    };
+                    push_selected_lane(static_cast<uint8_t>(imm & 0x0FU));
+                    push_selected_lane(
+                        static_cast<uint8_t>((imm >> 4) & 0x0FU));
+                    lines.push_back("pop " + vm_reg(vec_q(dst, 3)));
+                    lines.push_back("pop " + vm_reg(vec_q(dst, 2)));
+                    lines.push_back("pop " + vm_reg(vec_q(dst, 1)));
+                    lines.push_back("pop " + vm_reg(vec_q(dst, 0)));
+                    return finish(false, false, 0);
+                }
+
+                // VROUNDSS (0A) / VROUNDSD (0B).
+                if (v66 && (vex_op == 0x0A || vex_op == 0x0B)) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint8_t imm = byte_at(pc + len);
+                    ++len;
+                    bool single = vex_op == 0x0A;
+                    uint64_t selector = (single ? vm::ext::RoundSSNearest
+                                                : vm::ext::RoundSDNearest) +
+                                        (imm & 3U);
+                    if (modrm.operand.is_register) {
+                        lines.push_back("mov " + vm_reg(X86_TEMP_A) + ", " +
+                                        vm_reg(xmm_low_index(
+                                            modrm.operand.register_index)));
+                    } else {
+                        emit_load_scalar_mem(X86_TEMP_A, modrm.operand,
+                                             single ? 32U : 64U);
+                    }
+                    lines.push_back("push " + vm_reg(X86_TEMP_A));
+                    lines.push_back("extop " + std::to_string(selector));
+                    lines.push_back("pop " + vm_reg(X86_TEMP_D));
+                    emit_vex_scalar_merge(modrm.reg_field, vex_vvvv, X86_TEMP_D,
+                                          single);
+                    return finish(false, false, 0);
+                }
+
+                // VROUNDPS (08) / VROUNDPD (09).
+                if (v66 && (vex_op == 0x08 || vex_op == 0x09)) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint8_t imm = byte_at(pc + len);
+                    ++len;
+                    bool single = vex_op == 0x08;
+                    uint64_t selector = (single ? vm::ext::RoundSSNearest
+                                                : vm::ext::RoundSDNearest) +
+                                        (imm & 3U);
+                    uint8_t dst = modrm.reg_field;
+                    for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+                        auto s = load_src2_lane(modrm.operand, lane,
+                                                X86_TEMP_C, X86_TEMP_D);
+                        uint8_t d_lo = vec_q(dst, lane * 2U);
+                        uint8_t d_hi = vec_q(dst, lane * 2U + 1U);
+                        if (!single) {
+                            lines.push_back("push " + vm_reg(s.first));
+                            lines.push_back("extop " +
+                                            std::to_string(selector));
+                            lines.push_back("pop " + vm_reg(X86_TEMP_A));
+                            lines.push_back("push " + vm_reg(s.second));
+                            lines.push_back("extop " +
+                                            std::to_string(selector));
+                            lines.push_back("pop " + vm_reg(d_hi));
+                            lines.push_back("mov " + vm_reg(d_lo) + ", " +
+                                            vm_reg(X86_TEMP_A));
+                        } else {
+                            auto round_pair = [&](uint8_t s_q,
+                                                  const std::string& out_r) {
+                                lines.push_back("mov " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(s_q));
+                                lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                                ", 0xffffffff");
+                                lines.push_back("push " + vm_reg(X86_TEMP_A));
+                                lines.push_back("extop " +
+                                                std::to_string(selector));
+                                lines.push_back("pop " + vm_reg(X86_TEMP_A));
+                                lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                                ", 0xffffffff");
+                                lines.push_back("mov " + vm_reg(X86_TEMP_B) +
+                                                ", " + vm_reg(s_q));
+                                lines.push_back("shr " + vm_reg(X86_TEMP_B) +
+                                                ", 32");
+                                lines.push_back("push " + vm_reg(X86_TEMP_B));
+                                lines.push_back("extop " +
+                                                std::to_string(selector));
+                                lines.push_back("pop " + vm_reg(X86_TEMP_B));
+                                lines.push_back("and " + vm_reg(X86_TEMP_B) +
+                                                ", 0xffffffff");
+                                lines.push_back("shl " + vm_reg(X86_TEMP_B) +
+                                                ", 32");
+                                lines.push_back("or " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(X86_TEMP_B));
+                                lines.push_back("mov " + out_r + ", " +
+                                                vm_reg(X86_TEMP_A));
+                            };
+                            round_pair(s.first, vm_reg(X86_TEMP_E));
+                            round_pair(s.second, vm_reg(d_hi));
+                            lines.push_back("mov " + vm_reg(d_lo) + ", " +
+                                            vm_reg(X86_TEMP_E));
+                        }
+                    }
+                    finish_vex_dst(dst);
+                    return finish(false, false, 0);
+                }
+
+                // VBLENDPS (0C), VBLENDPD (0D), VPBLENDW (0E).
+                if (v66 && (vex_op == 0x0C || vex_op == 0x0D ||
+                            vex_op == 0x0E)) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint8_t imm = byte_at(pc + len);
+                    ++len;
+                    uint32_t lane_bits = vex_op == 0x0D ? 64U
+                                       : (vex_op == 0x0C ? 32U : 16U);
+                    uint32_t lanes_per_q = 64U / lane_bits;
+                    uint64_t lane_mask = lane_bits == 64U
+                        ? ~0ULL : ((uint64_t{1} << lane_bits) - 1ULL);
+                    uint8_t dst = modrm.reg_field;
+                    for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+                        auto s2 = load_src2_lane(modrm.operand, lane,
+                                                 X86_TEMP_C, X86_TEMP_D);
+                        uint8_t lane_imm = vex_op == 0x0E
+                            ? imm
+                            : static_cast<uint8_t>(
+                                  imm >> (lane * (128U / lane_bits)));
+                        for (uint32_t h = 0; h < 2U; ++h) {
+                            uint64_t take_src = 0;
+                            for (uint32_t i = 0; i < lanes_per_q; ++i) {
+                                if ((lane_imm >> (h * lanes_per_q + i)) & 1U) {
+                                    take_src |= lane_mask << (i * lane_bits);
+                                }
+                            }
+                            uint8_t s1_q = vec_q(vex_vvvv, lane * 2U + h);
+                            uint8_t s2_q = h == 0 ? s2.first : s2.second;
+                            uint8_t d_q = vec_q(dst, lane * 2U + h);
+                            lines.push_back("mov " + vm_reg(X86_TEMP_A) + ", " +
+                                            vm_reg(s2_q));
+                            lines.push_back("and " + vm_reg(X86_TEMP_A) + ", " +
+                                            hex_imm(take_src));
+                            lines.push_back("mov " + vm_reg(X86_TEMP_B) + ", " +
+                                            vm_reg(s1_q));
+                            lines.push_back("and " + vm_reg(X86_TEMP_B) + ", " +
+                                            hex_imm(~take_src));
+                            lines.push_back("or " + vm_reg(X86_TEMP_A) + ", " +
+                                            vm_reg(X86_TEMP_B));
+                            lines.push_back("mov " + vm_reg(d_q) + ", " +
+                                            vm_reg(X86_TEMP_A));
+                        }
+                    }
+                    finish_vex_dst(dst);
+                    return finish(false, false, 0);
+                }
+
+                // VPEXTRB (14), VPEXTRW (15), VPEXTRD/Q (16).
+                if (v66 && !vex_l && (vex_op == 0x14 || vex_op == 0x15 ||
+                                      vex_op == 0x16)) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint8_t imm = byte_at(pc + len);
+                    ++len;
+                    uint32_t elem_bits = vex_op == 0x14 ? 8U
+                        : (vex_op == 0x15 ? 16U : (vex_w ? 64U : 32U));
+                    uint32_t elems_per_q = 64U / elem_bits;
+                    uint32_t idx = imm & (128U / elem_bits - 1U);
+                    uint8_t src_q = idx < elems_per_q
+                        ? xmm_low_index(modrm.reg_field)
+                        : xmm_high_index(modrm.reg_field);
+                    uint32_t shift = (idx % elems_per_q) * elem_bits;
+                    lines.push_back("mov " + vm_reg(X86_TEMP_A) + ", " +
+                                    vm_reg(src_q));
+                    if (shift != 0) {
+                        lines.push_back("shr " + vm_reg(X86_TEMP_A) + ", " +
+                                        std::to_string(shift));
+                    }
+                    if (elem_bits < 64U) {
+                        lines.push_back("and " + vm_reg(X86_TEMP_A) + ", " +
+                                        hex_imm(bit_mask(elem_bits)));
+                    }
+                    if (modrm.operand.is_register) {
+                        emit_write_reg(modrm.operand.register_index,
+                                       vm_reg(X86_TEMP_A),
+                                       elem_bits == 64U ? 64U : 32U);
+                    } else {
+                        emit_store_vm_reg(X86_TEMP_A, modrm.operand, elem_bits);
+                    }
+                    return finish(false, false, 0);
+                }
+
+                // VINSERTF128 (18) / VINSERTI128 (38).
+                if (v66 && vex_l && (vex_op == 0x18 || vex_op == 0x38)) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint8_t sel = byte_at(pc + len) & 1U;
+                    ++len;
+                    auto s2 = load_src2_lane(modrm.operand, 0,
+                                             X86_TEMP_C, X86_TEMP_D);
+                    uint8_t dst = modrm.reg_field;
+                    lines.push_back("push " + vm_reg(s2.first));
+                    lines.push_back("push " + vm_reg(s2.second));
+                    if (sel == 0U) {
+                        lines.push_back("mov " + vm_reg(vec_q(dst, 2)) + ", " +
+                                        vm_reg(vec_q(vex_vvvv, 2)));
+                        lines.push_back("mov " + vm_reg(vec_q(dst, 3)) + ", " +
+                                        vm_reg(vec_q(vex_vvvv, 3)));
+                        lines.push_back("pop " + vm_reg(vec_q(dst, 1)));
+                        lines.push_back("pop " + vm_reg(vec_q(dst, 0)));
+                    } else {
+                        lines.push_back("mov " + vm_reg(vec_q(dst, 0)) + ", " +
+                                        vm_reg(vec_q(vex_vvvv, 0)));
+                        lines.push_back("mov " + vm_reg(vec_q(dst, 1)) + ", " +
+                                        vm_reg(vec_q(vex_vvvv, 1)));
+                        lines.push_back("pop " + vm_reg(vec_q(dst, 3)));
+                        lines.push_back("pop " + vm_reg(vec_q(dst, 2)));
+                    }
+                    return finish(false, false, 0);
+                }
+
+                // VEXTRACTF128 (19) / VEXTRACTI128 (39).
+                if (v66 && vex_l && (vex_op == 0x19 || vex_op == 0x39)) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint8_t sel = byte_at(pc + len) & 1U;
+                    ++len;
+                    uint8_t s_lo = vec_q(modrm.reg_field, sel * 2U);
+                    uint8_t s_hi = vec_q(modrm.reg_field, sel * 2U + 1U);
+                    if (modrm.operand.is_register) {
+                        uint8_t dst = modrm.operand.register_index;
+                        lines.push_back("mov " + vm_reg(xmm_low_index(dst)) +
+                                        ", " + vm_reg(s_lo));
+                        lines.push_back("mov " + vm_reg(xmm_high_index(dst)) +
+                                        ", " + vm_reg(s_hi));
+                        emit_zero_ymm_upper(dst);
+                    } else {
+                        emit_store_mem128(s_lo, s_hi, modrm.operand);
+                    }
+                    return finish(false, false, 0);
+                }
+
+                // VPINSRB (20), VPINSRD/Q (22).
+                if (v66 && !vex_l && (vex_op == 0x20 || vex_op == 0x22)) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint8_t imm = byte_at(pc + len);
+                    ++len;
+                    uint32_t elem_bits = vex_op == 0x20 ? 8U
+                                       : (vex_w ? 64U : 32U);
+                    uint32_t elems_per_q = 64U / elem_bits;
+                    uint32_t idx = imm & (128U / elem_bits - 1U);
+                    if (modrm.operand.is_register) {
+                        lines.push_back("mov " + vm_reg(X86_TEMP_A) + ", " +
+                                        reg_vm(modrm.operand.register_index));
+                    } else {
+                        emit_load_mem_value(X86_TEMP_A, modrm.operand,
+                                            elem_bits);
+                    }
+                    if (elem_bits < 64U) {
+                        lines.push_back("and " + vm_reg(X86_TEMP_A) + ", " +
+                                        hex_imm(bit_mask(elem_bits)));
+                    }
+                    uint8_t dst = modrm.reg_field;
+                    lines.push_back("mov " + vm_reg(xmm_low_index(dst)) + ", " +
+                                    vm_reg(xmm_low_index(vex_vvvv)));
+                    lines.push_back("mov " + vm_reg(xmm_high_index(dst)) +
+                                    ", " + vm_reg(xmm_high_index(vex_vvvv)));
+                    uint8_t target_q = idx < elems_per_q
+                        ? xmm_low_index(dst) : xmm_high_index(dst);
+                    if (elem_bits == 64U) {
+                        lines.push_back("mov " + vm_reg(target_q) + ", " +
+                                        vm_reg(X86_TEMP_A));
+                    } else {
+                        uint32_t shift = (idx % elems_per_q) * elem_bits;
+                        uint64_t keep = ~(bit_mask(elem_bits) << shift);
+                        if (shift != 0) {
+                            lines.push_back("shl " + vm_reg(X86_TEMP_A) + ", " +
+                                            std::to_string(shift));
+                        }
+                        lines.push_back("and " + vm_reg(target_q) + ", " +
+                                        hex_imm(keep));
+                        lines.push_back("or " + vm_reg(target_q) + ", " +
+                                        vm_reg(X86_TEMP_A));
+                    }
+                    emit_zero_ymm_upper(dst);
+                    return finish(false, false, 0);
+                }
+
+                // VINSERTPS (21).
+                if (v66 && !vex_l && vex_op == 0x21) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint8_t imm = byte_at(pc + len);
+                    ++len;
+                    if (modrm.operand.is_register) {
+                        uint32_t count_s = (imm >> 6) & 3U;
+                        uint8_t src_q = count_s < 2U
+                            ? xmm_low_index(modrm.operand.register_index)
+                            : xmm_high_index(modrm.operand.register_index);
+                        lines.push_back("mov " + vm_reg(X86_TEMP_A) + ", " +
+                                        vm_reg(src_q));
+                        if ((count_s & 1U) != 0) {
+                            lines.push_back("shr " + vm_reg(X86_TEMP_A) +
+                                            ", 32");
+                        }
+                        lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                        ", 0xffffffff");
+                    } else {
+                        emit_load_scalar_mem(X86_TEMP_A, modrm.operand, 32U);
+                        lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                        ", 0xffffffff");
+                    }
+                    uint8_t dst = modrm.reg_field;
+                    lines.push_back("mov " + vm_reg(xmm_low_index(dst)) + ", " +
+                                    vm_reg(xmm_low_index(vex_vvvv)));
+                    lines.push_back("mov " + vm_reg(xmm_high_index(dst)) +
+                                    ", " + vm_reg(xmm_high_index(vex_vvvv)));
+                    uint32_t count_d = (imm >> 4) & 3U;
+                    uint8_t target_q = count_d < 2U ? xmm_low_index(dst)
+                                                    : xmm_high_index(dst);
+                    uint64_t keep_mask = (count_d & 1U) == 0
+                        ? 0xFFFFFFFF00000000ULL : 0x00000000FFFFFFFFULL;
+                    if ((count_d & 1U) != 0) {
+                        lines.push_back("shl " + vm_reg(X86_TEMP_A) + ", 32");
+                    }
+                    lines.push_back("and " + vm_reg(target_q) + ", " +
+                                    hex_imm(keep_mask));
+                    lines.push_back("or " + vm_reg(target_q) + ", " +
+                                    vm_reg(X86_TEMP_A));
+                    uint64_t lo_keep = ~0ULL;
+                    uint64_t hi_keep = ~0ULL;
+                    if (imm & 1U) lo_keep &= 0xFFFFFFFF00000000ULL;
+                    if (imm & 2U) lo_keep &= 0x00000000FFFFFFFFULL;
+                    if (imm & 4U) hi_keep &= 0xFFFFFFFF00000000ULL;
+                    if (imm & 8U) hi_keep &= 0x00000000FFFFFFFFULL;
+                    if (lo_keep != ~0ULL) {
+                        lines.push_back("and " + vm_reg(xmm_low_index(dst)) +
+                                        ", " + hex_imm(lo_keep));
+                    }
+                    if (hi_keep != ~0ULL) {
+                        lines.push_back("and " + vm_reg(xmm_high_index(dst)) +
+                                        ", " + hex_imm(hi_keep));
+                    }
+                    emit_zero_ymm_upper(dst);
+                    return finish(false, false, 0);
+                }
+
+                // VBLENDVPS (4A), VBLENDVPD (4B), VPBLENDVB (4C).
+                if (v66 && (vex_op == 0x4A || vex_op == 0x4B ||
+                            vex_op == 0x4C)) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint8_t mask_reg = static_cast<uint8_t>(
+                        (byte_at(pc + len) >> 4) & 0x0FU);
+                    ++len;
+                    uint32_t lane_bits = vex_op == 0x4B ? 64U
+                                       : (vex_op == 0x4A ? 32U : 8U);
+                    uint32_t lanes_per_q = 64U / lane_bits;
+                    uint64_t lane_mask = lane_bits == 64U
+                        ? ~0ULL : ((uint64_t{1} << lane_bits) - 1ULL);
+                    uint8_t dst = modrm.reg_field;
+                    for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+                        auto s2 = load_src2_lane(modrm.operand, lane,
+                                                 X86_TEMP_C, X86_TEMP_D);
+                        for (uint32_t h = 0; h < 2U; ++h) {
+                            uint8_t s1_q = vec_q(vex_vvvv, lane * 2U + h);
+                            uint8_t s2_q = h == 0 ? s2.first : s2.second;
+                            uint8_t m_q = vec_q(mask_reg, lane * 2U + h);
+                            uint8_t d_q = vec_q(dst, lane * 2U + h);
+                            lines.push_back("mov " + vm_reg(X86_TEMP_E) +
+                                            ", 0");
+                            for (uint32_t i = 0; i < lanes_per_q; ++i) {
+                                uint32_t shift = i * lane_bits;
+                                lines.push_back("mov " + vm_reg(X86_TEMP_A) +
+                                                ", " + vm_reg(m_q));
+                                uint32_t top_shift = 64U - (shift + lane_bits);
+                                if (top_shift != 0) {
+                                    lines.push_back(
+                                        "shl " + vm_reg(X86_TEMP_A) + ", " +
+                                        std::to_string(top_shift));
+                                }
+                                lines.push_back("sar " + vm_reg(X86_TEMP_A) +
+                                                ", 63");
+                                lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                                ", " + hex_imm(lane_mask));
+                                lines.push_back("mov " + vm_reg(X86_TEMP_B) +
+                                                ", " + vm_reg(s2_q));
+                                if (shift != 0) {
+                                    lines.push_back(
+                                        "shr " + vm_reg(X86_TEMP_B) + ", " +
+                                        std::to_string(shift));
+                                }
+                                lines.push_back("and " + vm_reg(X86_TEMP_B) +
+                                                ", " + vm_reg(X86_TEMP_A));
+                                lines.push_back("nor " + vm_reg(X86_TEMP_A) +
+                                                ", 0");
+                                lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                                ", " + hex_imm(lane_mask));
+                                lines.push_back("mov " + vm_reg(X86_VAL_REG) +
+                                                ", " + vm_reg(s1_q));
+                                if (shift != 0) {
+                                    lines.push_back(
+                                        "shr " + vm_reg(X86_VAL_REG) + ", " +
+                                        std::to_string(shift));
+                                }
+                                lines.push_back("and " + vm_reg(X86_VAL_REG) +
+                                                ", " + vm_reg(X86_TEMP_A));
+                                lines.push_back("or " + vm_reg(X86_TEMP_B) +
+                                                ", " + vm_reg(X86_VAL_REG));
+                                if (shift != 0) {
+                                    lines.push_back(
+                                        "shl " + vm_reg(X86_TEMP_B) + ", " +
+                                        std::to_string(shift));
+                                }
+                                lines.push_back("or " + vm_reg(X86_TEMP_E) +
+                                                ", " + vm_reg(X86_TEMP_B));
+                            }
+                            lines.push_back("mov " + vm_reg(d_q) + ", " +
+                                            vm_reg(X86_TEMP_E));
+                        }
+                    }
+                    finish_vex_dst(dst);
+                    return finish(false, false, 0);
+                }
+
+                // BMI2: RORX (VEX.LZ.F2.0F3A.W0/W1 F0 imm8).
+                if (vex_op == 0xF0 && vF2 && !vex_l) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint8_t imm = byte_at(pc + len);
+                    ++len;
+                    uint32_t width = vex_w ? 64U : 32U;
+                    if (modrm.operand.is_register) {
+                        lines.push_back("mov " + vm_reg(X86_TEMP_A) + ", " +
+                                        reg_vm(modrm.operand.register_index));
+                    } else {
+                        emit_load_mem_value(X86_TEMP_A, modrm.operand, width);
+                    }
+                    uint32_t count = imm & (width - 1U);
+                    if (width == 32U) {
+                        lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                        ", 0xffffffff");
+                    }
+                    if (count != 0U) {
+                        lines.push_back("mov " + vm_reg(X86_TEMP_B) + ", " +
+                                        vm_reg(X86_TEMP_A));
+                        lines.push_back("shr " + vm_reg(X86_TEMP_A) + ", " +
+                                        std::to_string(count));
+                        lines.push_back("shl " + vm_reg(X86_TEMP_B) + ", " +
+                                        std::to_string(width - count));
+                        lines.push_back("or " + vm_reg(X86_TEMP_A) + ", " +
+                                        vm_reg(X86_TEMP_B));
+                    }
+                    emit_write_reg(modrm.reg_field, vm_reg(X86_TEMP_A), width);
+                    return finish(false, false, 0);
+                }
+
+                throw Error("unsupported x86-64 VEX 0F 3A opcode 0x" +
+                            hex_u64(vex_op) + " at 0x" + hex_u64(pc));
+            }
+
+            throw Error("unsupported x86-64 VEX map " + std::to_string(vex_m) +
+                        " opcode 0x" + hex_u64(vex_op) + " at 0x" +
+                        hex_u64(pc));
         }
 
         // Short conditional and short unconditional jumps.

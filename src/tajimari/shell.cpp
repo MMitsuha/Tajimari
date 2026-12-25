@@ -2055,14 +2055,33 @@ int run_virtualized_target(const binary::BinaryInfo& info,
             function_entries[entry.image_offset] = entry.vm_entry;
         }
 
-        uint64_t target_entry = info.main_entry_point != 0
-            ? info.main_entry_point : info.entry_point;
-        uint64_t entry_offset = target_entry - info.image_base;
-        auto entry_it = function_entries.find(entry_offset);
-        if (entry_it == function_entries.end()) {
-            throw Error("target VM bundle has no entry for the target entry point");
+        uint32_t entry_instruction = 0;
+        if (info.format == binary::Format::MachO ||
+            info.main_entry_point != 0) {
+            uint64_t target_entry = info.main_entry_point != 0
+                ? info.main_entry_point : info.entry_point;
+            uint64_t entry_offset = target_entry - info.image_base;
+            auto entry_it = function_entries.find(entry_offset);
+            if (entry_it == function_entries.end()) {
+                throw Error("target VM bundle has no entry for the target entry point");
+            }
+            entry_instruction = entry_it->second;
+        } else {
+            // Scrubbed, stripped ELFs erase _start along with .text, so main()
+            // cannot be re-derived from the unpacked payload; use the entry
+            // instruction recorded in the bundle program during packing.
+            bool in_entries = false;
+            for (const targetvm::BundleEntry& entry : runtime->bundle.entries) {
+                if (entry.vm_entry == program.entry) {
+                    in_entries = true;
+                    break;
+                }
+            }
+            if (!in_entries || program.entry >= program.instructions.size()) {
+                throw Error("target VM bundle has no entry for the target entry point");
+            }
+            entry_instruction = program.entry;
         }
-        uint32_t entry_instruction = entry_it->second;
 
         // Retain copies of argv strings and the pointer array so deferred
         // callbacks can still read argc/argv after main() returns.
@@ -2277,6 +2296,7 @@ int execute_packed(std::span<const uint8_t> self_image,
         int exit_code = 0;
         if (!unpacked.target_vm_blob.empty() &&
             (info.format == binary::Format::MachO ||
+             info.format == binary::Format::ELF ||
              info.main_entry_point != 0)) {
             targetvm::ParsedBundle bundle =
                 targetvm::parse_bundle(unpacked.target_vm_blob);
