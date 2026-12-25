@@ -11918,6 +11918,91 @@ Translation translate_x86_entry(std::span<const uint8_t> target,
                     return finish(false, false, 0);
                 }
 
+                // VPERMPS (66 0F 38 16) / VPERMD (66 0F 38 36), VEX.256.W0.
+                if (v66 && vex_l && !vex_w &&
+                    (vex_op == 0x16 || vex_op == 0x36)) {
+                    ModRmDecoded modrm = parse_modrm(vex_rex);
+                    uint8_t dst = modrm.reg_field;
+                    std::string base_addr;
+                    if (modrm.operand.is_memory) {
+                        base_addr = emit_address(modrm.operand);
+                    }
+                    // Compute all 4 output qwords on the VM stack so dst may
+                    // alias vvvv and/or the source register safely.
+                    for (uint32_t q = 0; q < 4U; ++q) {
+                        uint8_t idx_q = vec_q(vex_vvvv, q);
+                        lines.push_back("mov " + vm_reg(X86_TEMP_E) + ", 0");
+                        for (uint32_t half = 0; half < 2U; ++half) {
+                            std::string tag = "VPERMD_" + hex_u64(pc) + "_" +
+                                              std::to_string(q) + "_" +
+                                              std::to_string(half);
+                            lines.push_back("mov " + vm_reg(X86_TEMP_B) +
+                                            ", " + vm_reg(idx_q));
+                            if (half != 0) {
+                                lines.push_back("shr " + vm_reg(X86_TEMP_B) +
+                                                ", 32");
+                            }
+                            lines.push_back("and " + vm_reg(X86_TEMP_B) +
+                                            ", 7");
+                            if (modrm.operand.is_memory) {
+                                lines.push_back("mov " + vm_reg(X86_TEMP_C) +
+                                                ", " + vm_reg(X86_TEMP_B));
+                                lines.push_back("shl " + vm_reg(X86_TEMP_C) +
+                                                ", 2");
+                                lines.push_back("load32 " +
+                                                vm_reg(X86_TEMP_A) + ", " +
+                                                base_addr + ", " +
+                                                vm_reg(X86_TEMP_C));
+                            } else {
+                                uint8_t src_reg = modrm.operand.register_index;
+                                lines.push_back("mov " + vm_reg(X86_TEMP_D) +
+                                                ", " + vm_reg(X86_TEMP_B));
+                                lines.push_back("and " + vm_reg(X86_TEMP_D) +
+                                                ", 1");
+                                lines.push_back("mov " + vm_reg(X86_TEMP_C) +
+                                                ", " + vm_reg(X86_TEMP_B));
+                                lines.push_back("shr " + vm_reg(X86_TEMP_C) +
+                                                ", 1");
+                                for (uint32_t sq = 0; sq < 4U; ++sq) {
+                                    lines.push_back("cmp " +
+                                                    vm_reg(X86_TEMP_C) + ", " +
+                                                    std::to_string(sq));
+                                    lines.push_back("jne " + tag + "_n" +
+                                                    std::to_string(sq));
+                                    lines.push_back("mov " +
+                                                    vm_reg(X86_TEMP_A) + ", " +
+                                                    vm_reg(vec_q(src_reg, sq)));
+                                    lines.push_back("jmp " + tag + "_picked");
+                                    lines.push_back(tag + "_n" +
+                                                    std::to_string(sq) + ":");
+                                }
+                                lines.push_back(tag + "_picked:");
+                                lines.push_back("cmp " + vm_reg(X86_TEMP_D) +
+                                                ", 0");
+                                lines.push_back("je " + tag + "_lo");
+                                lines.push_back("shr " + vm_reg(X86_TEMP_A) +
+                                                ", 32");
+                                lines.push_back(tag + "_lo:");
+                                lines.push_back("and " + vm_reg(X86_TEMP_A) +
+                                                ", 0xffffffff");
+                            }
+                            if (half != 0) {
+                                lines.push_back("shl " + vm_reg(X86_TEMP_A) +
+                                                ", 32");
+                            }
+                            lines.push_back("or " + vm_reg(X86_TEMP_E) + ", " +
+                                            vm_reg(X86_TEMP_A));
+                        }
+                        lines.push_back("push " + vm_reg(X86_TEMP_E));
+                    }
+                    for (int q = 3; q >= 0; --q) {
+                        lines.push_back("pop " +
+                                        vm_reg(vec_q(dst,
+                                                     static_cast<uint32_t>(q))));
+                    }
+                    return finish(false, false, 0);
+                }
+
                 // VPCMPEQQ (29) / VPCMPGTQ (37).
                 if (v66 && (vex_op == 0x29 || vex_op == 0x37)) {
                     ModRmDecoded modrm = parse_modrm(vex_rex);

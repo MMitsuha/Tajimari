@@ -145,7 +145,9 @@ const TAJIMARI_SDK_WCHAR* tajimari_sdk_decrypt_encoded_w(
 // binary and a heap copy is decrypted on demand. Release it with
 // VMProtectFreeString(). For non-literal pointers use
 // (VMProtectDecryptStringA)(pointer) to bypass the macro.
-#if defined(__cplusplus) && __cplusplus >= 202002L && \
+#if defined(__cplusplus) &&                                                 \
+    (__cplusplus >= 202002L ||                                              \
+     (defined(_MSVC_LANG) && _MSVC_LANG >= 202002L)) &&                     \
     !defined(TAJIMARI_SDK_IMPLEMENTATION)
 #include <array>
 namespace tajimari_sdk_detail {
