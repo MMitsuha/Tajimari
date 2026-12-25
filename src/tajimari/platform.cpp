@@ -872,10 +872,20 @@ std::string hardware_identifier() {
     }
 #endif
     if (raw.empty()) {
+#ifdef _WIN32
+        char hostname[MAX_COMPUTERNAME_LENGTH + 1] = {0};
+        DWORD hostname_size = static_cast<DWORD>(sizeof(hostname));
+        if (GetComputerNameA(hostname, &hostname_size) && hostname_size > 0) {
+            hostname[sizeof(hostname) - 1] = '\0';
+            raw.assign(hostname,
+                       std::min<size_t>(hostname_size, sizeof(hostname) - 1));
+        }
+#else
         char hostname[256] = {0};
         if (::gethostname(hostname, sizeof(hostname) - 1) == 0) {
             raw = hostname;
         }
+#endif
     }
     if (raw.empty()) {
         raw = "tajimari-unknown-host";
