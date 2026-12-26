@@ -6,8 +6,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <system_error>
+#include <unordered_map>
 #include <vector>
 
 #include "tajimari/base.hpp"
@@ -749,76 +751,177 @@ size_t safe_read_memory(const void* source, void* destination, size_t size) {
 #endif
 }
 
+namespace {
+
+struct PageWriteLease {
+    size_t refcount = 0;
+    uint64_t previous_protection = 0;
+};
+
+struct MemoryWriteState {
+    std::mutex mutex;
+    uint64_t next_scope_id = 1;
+    std::unordered_map<uint64_t, PageWriteLease> pages;
+    std::unordered_map<uint64_t, std::vector<uint64_t>> scopes;
+};
+
+MemoryWriteState& memory_write_state() {
+    // Heap-allocated so delayed atexit/destructor callbacks can still safely
+    // acquire or release write scopes during process shutdown.
+    static auto* state = new MemoryWriteState();
+    return *state;
+}
+
+uint64_t host_page_size() {
+#ifdef _WIN32
+    SYSTEM_INFO sys_info{};
+    GetSystemInfo(&sys_info);
+    return sys_info.dwPageSize > 0 ? static_cast<uint64_t>(sys_info.dwPageSize)
+                                   : 4096ULL;
+#else
+    long value = ::sysconf(_SC_PAGESIZE);
+    return value > 0 ? static_cast<uint64_t>(value) : 4096ULL;
+#endif
+}
+
+bool set_page_protection(uint64_t page_address, uint64_t page_size,
+                         uint64_t protection, uint64_t* previous_out) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    if (!VirtualProtect(
+            reinterpret_cast<void*>(static_cast<uintptr_t>(page_address)),
+            static_cast<SIZE_T>(page_size), static_cast<DWORD>(protection),
+            &previous)) {
+        return false;
+    }
+    if (previous_out != nullptr) {
+        *previous_out = static_cast<uint64_t>(previous);
+    }
+    return true;
+#else
+    (void)previous_out;
+    return ::mprotect(
+               reinterpret_cast<void*>(static_cast<uintptr_t>(page_address)),
+               static_cast<size_t>(page_size),
+               static_cast<int>(protection)) == 0;
+#endif
+}
+
+void release_leased_pages_locked(MemoryWriteState& state,
+                                 const std::vector<uint64_t>& pages,
+                                 uint64_t page_size) {
+    for (auto it = pages.rbegin(); it != pages.rend(); ++it) {
+        auto pit = state.pages.find(*it);
+        if (pit == state.pages.end()) {
+            continue;
+        }
+        if (pit->second.refcount > 1) {
+            --pit->second.refcount;
+            continue;
+        }
+        uint64_t previous = pit->second.previous_protection;
+        state.pages.erase(pit);
+        (void)set_page_protection(*it, page_size, previous, nullptr);
+    }
+}
+
+}  // namespace
+
 bool begin_memory_write(void* address, size_t size, MemoryWriteScope* scope) {
     if (address == nullptr || size == 0 || scope == nullptr) {
         return false;
     }
     *scope = MemoryWriteScope{};
-    MemoryRegionInfo region;
-    if (!query_memory_region(address, &region) || !region.readable) {
-        return false;
-    }
-    if (region.writable) {
-        return true;
-    }
-#ifdef _WIN32
-    DWORD previous = 0;
-    DWORD desired = region.executable ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
-    if (!VirtualProtect(address, size, desired, &previous)) {
-        return false;
-    }
-    scope->address = address;
-    scope->size = size;
-    scope->previous_protection = static_cast<uint64_t>(previous);
-    return true;
-#else
-    long page_size_value = ::sysconf(_SC_PAGESIZE);
-    if (page_size_value <= 0) {
-        return false;
-    }
-    uint64_t page_size = static_cast<uint64_t>(page_size_value);
-    uint64_t start =
+    const uint64_t page_size = host_page_size();
+    const uint64_t start =
         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(address));
     if (size > UINT64_MAX - start) {
         return false;
     }
-    uint64_t end = start + size;
-    uint64_t aligned_start = start & ~(page_size - 1U);
+    const uint64_t end = start + size;
+    const uint64_t aligned_start = start & ~(page_size - 1U);
     if (end > UINT64_MAX - (page_size - 1U)) {
         return false;
     }
-    uint64_t aligned_end = (end + page_size - 1U) & ~(page_size - 1U);
+    const uint64_t aligned_end = (end + page_size - 1U) & ~(page_size - 1U);
     if (aligned_end <= aligned_start) {
         return false;
     }
-    int previous = (region.readable ? PROT_READ : 0) |
-                   (region.executable ? PROT_EXEC : 0);
-    int desired = PROT_READ | PROT_WRITE |
-                  (region.executable ? PROT_EXEC : 0);
-    if (::mprotect(reinterpret_cast<void*>(static_cast<uintptr_t>(aligned_start)),
-                   static_cast<size_t>(aligned_end - aligned_start), desired) != 0) {
-        return false;
-    }
-    scope->address =
-        reinterpret_cast<void*>(static_cast<uintptr_t>(aligned_start));
-    scope->size = static_cast<size_t>(aligned_end - aligned_start);
-    scope->previous_protection = static_cast<uint64_t>(previous);
-    return true;
+
+    MemoryWriteState& state = memory_write_state();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    std::vector<uint64_t> leased_pages;
+
+    for (uint64_t page = aligned_start; page < aligned_end; page += page_size) {
+        auto existing = state.pages.find(page);
+        if (existing != state.pages.end()) {
+            ++existing->second.refcount;
+            leased_pages.push_back(page);
+            continue;
+        }
+        MemoryRegionInfo region;
+        if (!query_memory_region(
+                reinterpret_cast<const void*>(static_cast<uintptr_t>(page)),
+                &region) ||
+            !region.readable) {
+            release_leased_pages_locked(state, leased_pages, page_size);
+            return false;
+        }
+        if (region.writable) {
+            continue;
+        }
+        uint64_t previous = 0;
+#ifdef _WIN32
+        uint64_t desired =
+            region.executable ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
+        if (!set_page_protection(page, page_size, desired, &previous)) {
+            release_leased_pages_locked(state, leased_pages, page_size);
+            return false;
+        }
+#else
+        previous = static_cast<uint64_t>(
+            (region.readable ? PROT_READ : 0) |
+            (region.executable ? PROT_EXEC : 0));
+        uint64_t desired = static_cast<uint64_t>(
+            PROT_READ | PROT_WRITE | (region.executable ? PROT_EXEC : 0));
+        if (!set_page_protection(page, page_size, desired, nullptr)) {
+            release_leased_pages_locked(state, leased_pages, page_size);
+            return false;
+        }
 #endif
+        state.pages.emplace(page, PageWriteLease{1, previous});
+        leased_pages.push_back(page);
+    }
+
+    if (!leased_pages.empty()) {
+        uint64_t scope_id = state.next_scope_id++;
+        if (scope_id == 0) {
+            scope_id = state.next_scope_id++;
+        }
+        state.scopes.emplace(scope_id, std::move(leased_pages));
+        scope->address =
+            reinterpret_cast<void*>(static_cast<uintptr_t>(aligned_start));
+        scope->size = static_cast<size_t>(aligned_end - aligned_start);
+        scope->previous_protection = scope_id;
+    }
+    return true;
 }
 
 void end_memory_write(const MemoryWriteScope& scope) {
-    if (scope.address == nullptr || scope.size == 0) {
+    if (scope.address == nullptr || scope.size == 0 ||
+        scope.previous_protection == 0) {
         return;
     }
-#ifdef _WIN32
-    DWORD previous = 0;
-    VirtualProtect(scope.address, scope.size,
-                   static_cast<DWORD>(scope.previous_protection), &previous);
-#else
-    ::mprotect(scope.address, scope.size,
-               static_cast<int>(scope.previous_protection));
-#endif
+    const uint64_t page_size = host_page_size();
+    MemoryWriteState& state = memory_write_state();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    auto it = state.scopes.find(scope.previous_protection);
+    if (it == state.scopes.end()) {
+        return;
+    }
+    std::vector<uint64_t> pages = std::move(it->second);
+    state.scopes.erase(it);
+    release_leased_pages_locked(state, pages, page_size);
 }
 
 std::string hardware_identifier() {

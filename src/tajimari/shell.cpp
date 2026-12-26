@@ -1575,20 +1575,28 @@ private:
 #else
         constexpr size_t kStubStride = 512;
         constexpr size_t kSharedPageSize = 64U * 1024U;
-        constexpr size_t kDedicatedPageSize = 4096;
-        // On Apple Silicon (MAP_JIT), pthread_jit_write_protect_np is
-        // per-thread so appending to a shared executable page is always
-        // thread-safe. On Linux/Windows/x86-64 macOS, mprotect/VirtualProtect
-        // is process-wide, so only share pages during single-threaded load
-        // setup (allow_shared_page == true); lazy runtime stubs get a fresh
-        // dedicated page sealed once so concurrent threads never hit NX.
 #if defined(__APPLE__) && (defined(__aarch64__) || defined(_M_ARM64))
-        const bool can_share_page = true;
+        constexpr size_t kDedicatedPageSize = 16U * 1024U;
 #else
-        const bool can_share_page = allow_shared_page;
+        constexpr size_t kDedicatedPageSize = 4096;
 #endif
+        // Share executable pages only during single-threaded load setup
+        // (allow_shared_page == true). Lazy runtime stubs always get a fresh
+        // dedicated page sealed once before publishing its address so active
+        // executable pages are never rewritten or invalidated while concurrent
+        // threads execute from them.
+        const bool can_share_page = allow_shared_page;
+        callback_targets_.push_back(CallbackTarget{this, vm_entry});
+        const CallbackTarget* target = &callback_targets_.back();
+        std::vector<uint8_t> code;
+        code.reserve(kStubStride);
+        build_callback_stub(code, target);
+        if (code.size() > kStubStride) {
+            callback_targets_.pop_back();
+            throw Error("native callback stub exceeds slot stride");
+        }
+
         CallbackPage* page = nullptr;
-        bool fresh_page = false;
         if (can_share_page) {
             for (CallbackPage& candidate : callback_pages_) {
                 if (candidate.used + kStubStride <= candidate.size) {
@@ -1597,40 +1605,31 @@ private:
                 }
             }
         }
+        uint8_t* destination = nullptr;
         if (page == nullptr) {
             size_t alloc_size =
                 can_share_page ? kSharedPageSize : kDedicatedPageSize;
             void* memory = platform::allocate_executable_code(alloc_size);
             if (memory == nullptr) {
+                callback_targets_.pop_back();
                 return nullptr;
             }
-            callback_pages_.push_back(CallbackPage{memory, alloc_size, 0});
-            page = &callback_pages_.back();
-            fresh_page = true;
-        }
-
-        callback_targets_.push_back(CallbackTarget{this, vm_entry});
-        const CallbackTarget* target = &callback_targets_.back();
-        std::vector<uint8_t> code;
-        code.reserve(kStubStride);
-        build_callback_stub(code, target);
-        if (code.size() > kStubStride) {
-            throw Error("native callback stub exceeds slot stride");
-        }
-        uint8_t* destination =
-            static_cast<uint8_t*>(page->code) + page->used;
-        if (!fresh_page) {
-            platform::set_executable_code_writable(page->code, page->size, true);
-        }
-        for (size_t i = 0; i < code.size(); ++i) {
-            destination[i] = code[i];
-        }
-        if (fresh_page) {
-            platform::seal_executable_code(page->code, page->size);
+            destination = static_cast<uint8_t*>(memory);
+            for (size_t i = 0; i < code.size(); ++i) {
+                destination[i] = code[i];
+            }
+            platform::seal_executable_code(memory, alloc_size);
+            size_t used = can_share_page ? kStubStride : alloc_size;
+            callback_pages_.push_back(CallbackPage{memory, alloc_size, used});
         } else {
+            destination = static_cast<uint8_t*>(page->code) + page->used;
+            platform::set_executable_code_writable(page->code, page->size, true);
+            for (size_t i = 0; i < code.size(); ++i) {
+                destination[i] = code[i];
+            }
             platform::set_executable_code_writable(page->code, page->size, false);
+            page->used += can_share_page ? kStubStride : page->size;
         }
-        page->used += can_share_page ? kStubStride : page->size;
         callback_stubs_.emplace(image_offset, destination);
         callback_stub_entries_.emplace(
             reinterpret_cast<uint64_t>(destination), vm_entry);

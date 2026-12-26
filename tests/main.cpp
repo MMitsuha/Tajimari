@@ -1,11 +1,13 @@
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
-#if defined(__linux__)
+#if !defined(_WIN32)
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -2947,6 +2949,58 @@ void test_platform_memory_query() {
           "null address is not mapped");
     check(!tajimari::platform::query_memory_region(&local, nullptr),
           "null region output is rejected");
+
+#if !defined(_WIN32)
+    // Concurrent begin_memory_write / end_memory_write on a read-only page must
+    // keep the page writable until the last writer releases its scope.
+    {
+        long page_size_value = ::sysconf(_SC_PAGESIZE);
+        if (page_size_value > 0) {
+            size_t page_size = static_cast<size_t>(page_size_value);
+            void* mapping = ::mmap(nullptr, page_size, PROT_READ | PROT_WRITE,
+                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            check(mapping != MAP_FAILED, "mmap read-only test page");
+            auto* words = static_cast<uint64_t*>(mapping);
+            std::memset(mapping, 0, page_size);
+            check(::mprotect(mapping, page_size, PROT_READ) == 0,
+                  "protect test page read-only");
+
+            constexpr size_t kThreads = 8;
+            constexpr uint64_t kIters = 100;
+            std::atomic<bool> failed{false};
+            std::vector<std::thread> workers;
+            workers.reserve(kThreads);
+            for (size_t t = 0; t < kThreads; ++t) {
+                workers.emplace_back([&, t]() {
+                    for (uint64_t i = 1; i <= kIters; ++i) {
+                        tajimari::platform::MemoryWriteScope scope;
+                        if (!tajimari::platform::begin_memory_write(
+                                &words[t], sizeof(uint64_t), &scope)) {
+                            failed.store(true);
+                            return;
+                        }
+                        words[t] = (static_cast<uint64_t>(t) << 32) | i;
+                        tajimari::platform::end_memory_write(scope);
+                    }
+                });
+            }
+            for (std::thread& w : workers) {
+                w.join();
+            }
+            check(!failed.load(),
+                  "concurrent begin_memory_write on read-only page succeeds");
+            for (size_t t = 0; t < kThreads; ++t) {
+                check(words[t] == ((static_cast<uint64_t>(t) << 32) | kIters),
+                      "concurrent read-only page writes preserved");
+            }
+            tajimari::platform::MemoryRegionInfo after_info;
+            check(tajimari::platform::query_memory_region(mapping, &after_info) &&
+                      after_info.readable && !after_info.writable,
+                  "read-only protection restored after all write scopes end");
+            ::munmap(mapping, page_size);
+        }
+    }
+#endif
 
 #if defined(__linux__) && defined(MADV_GUARD_INSTALL)
     long page_size_value = ::sysconf(_SC_PAGESIZE);

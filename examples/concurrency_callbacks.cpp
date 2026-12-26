@@ -210,6 +210,8 @@ int main(int argc, char** argv) {
     NestedContext nested{call_nested_int, call_nested_double};
     long long nested_i = call_nested_int(nested_int_cb, 4, 10, &nested);
     double nested_d = call_nested_double(nested_double_cb, 3, 2.0, &nested);
+    std::printf("nested %lld %.2f\n", nested_i, nested_d);
+    std::fflush(stdout);
 
     // 2. 12 threads simultaneously holding native->VM callback stacks.
     std::vector<double> results(kConcurrentThreads, 0.0);
@@ -229,12 +231,11 @@ int main(int argc, char** argv) {
     for (double v : results) {
         cb_total += static_cast<long long>(v);
     }
+    std::printf("concurrent %d %lld\n", g_peak_active.load(), cb_total);
+    std::fflush(stdout);
 
     // 3. Producer-consumer queue with mutex + condition_variable.
     long long queue_digest = test_producer_consumer();
-
-    std::printf("nested %lld %.2f\n", nested_i, nested_d);
-    std::printf("concurrent %d %lld\n", g_peak_active.load(), cb_total);
     std::printf("queue %lld\n", queue_digest);
     std::fflush(stdout);
 

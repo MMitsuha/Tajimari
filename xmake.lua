@@ -27,6 +27,9 @@ target("tajimari_tests")
     add_files("tests/main.cpp")
     add_deps("tajimari_lib")
     add_includedirs("src")
+    if is_os("linux") then
+        add_syslinks("pthread")
+    end
 
 target("tajimari_sample")
     set_kind("binary")
