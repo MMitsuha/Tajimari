@@ -580,6 +580,33 @@ void build_native_call_stub(std::vector<uint8_t>& code) {
 
 #endif
 
+struct ActiveVmStack {
+    uint64_t base = 0;
+    uint64_t end = 0;
+};
+
+ActiveVmStack& active_vm_stack() {
+    static thread_local ActiveVmStack bounds;
+    return bounds;
+}
+
+class ActiveVmStackScope {
+public:
+    ActiveVmStackScope(const uint8_t* data, size_t size)
+        : previous_(active_vm_stack()) {
+        uint64_t base =
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(data));
+        active_vm_stack() =
+            ActiveVmStack{base, base + static_cast<uint64_t>(size)};
+    }
+    ~ActiveVmStackScope() { active_vm_stack() = previous_; }
+    ActiveVmStackScope(const ActiveVmStackScope&) = delete;
+    ActiveVmStackScope& operator=(const ActiveVmStackScope&) = delete;
+
+private:
+    ActiveVmStack previous_;
+};
+
 // Calls a native target-image function through the host ABI. VM registers are
 // laid out as target machine registers, so native calls preserve both integer
 // and floating-point argument registers used by ordinary compiled functions.
@@ -878,22 +905,60 @@ public:
         // 64 KiB covers very wide ABI calls (hundreds of integer or vector
         // arguments) while leaving ample room in the 1 MiB callback stack.
         constexpr size_t kCallbackStackArgumentBytes = 64 * 1024;
-        uint64_t host_stack_args = saved->gp[10];
+        const uint64_t host_stack_args = saved->gp[10];
+        const ActiveVmStack caller_stack = active_vm_stack();
         size_t copied_stack_args = 0;
-        if (host_stack_args != 0) {
-            platform::MemoryRegionInfo region;
-            if (platform::query_memory_region(
-                    reinterpret_cast<const void*>(
-                        static_cast<uintptr_t>(host_stack_args)),
-                    &region) &&
-                region.readable) {
-                uint64_t region_end = region.base + region.size;
-                if (region_end > region.base && host_stack_args >= region.base &&
-                    host_stack_args < region_end) {
-                    uint64_t available = region_end - host_stack_args;
-                    copied_stack_args = static_cast<size_t>(
-                        std::min<uint64_t>(available,
-                                           kCallbackStackArgumentBytes));
+        if (host_stack_args != 0 && stack.size > 128) {
+            uint64_t available = 0;
+            bool have_bounds = false;
+            if (caller_stack.end > caller_stack.base &&
+                host_stack_args >= caller_stack.base &&
+                host_stack_args < caller_stack.end) {
+                available = caller_stack.end - host_stack_args;
+                have_bounds = true;
+            } else {
+                platform::MemoryRegionInfo region;
+                if (platform::query_memory_region(
+                        reinterpret_cast<const void*>(
+                            static_cast<uintptr_t>(host_stack_args)),
+                        &region) &&
+                    region.readable) {
+                    uint64_t region_end = region.base + region.size;
+                    if (region_end > region.base &&
+                        host_stack_args >= region.base &&
+                        host_stack_args < region_end) {
+                        available = region_end - host_stack_args;
+                        have_bounds = true;
+                    }
+                }
+            }
+            if (have_bounds) {
+                size_t max_copy = static_cast<size_t>(
+                    std::min<uint64_t>(available,
+                                       kCallbackStackArgumentBytes));
+                // Stage reads at stack.data[0..max_copy) so the temporary
+                // region cannot overlap the aligned target frame at stack_end.
+                max_copy = std::min(max_copy, (stack.size - 128) / 2);
+                // Read in 4 KiB page-bounded chunks via safe_read_memory so
+                // guard pages that do not split /proc/self/maps VMAs (Linux
+                // MADV_GUARD_INSTALL) stop the copy cleanly instead of raising
+                // SIGSEGV inside memcpy.
+                constexpr size_t kGuardChunkBytes = 4096;
+                while (copied_stack_args < max_copy) {
+                    uint64_t cursor = host_stack_args + copied_stack_args;
+                    size_t to_page_end = static_cast<size_t>(
+                        kGuardChunkBytes -
+                        (cursor & (kGuardChunkBytes - 1U)));
+                    size_t chunk =
+                        std::min(max_copy - copied_stack_args, to_page_end);
+                    size_t got = platform::safe_read_memory(
+                        reinterpret_cast<const void*>(
+                            static_cast<uintptr_t>(cursor)),
+                        stack.data + copied_stack_args, chunk);
+                    copied_stack_args += got;
+                    if (got < chunk) {
+                        break;
+                    }
                 }
             }
         }
@@ -926,9 +991,7 @@ public:
             stack_top_offset + stack_argument_offset + copied_stack_args <=
                 stack.size) {
             std::memcpy(stack.data + stack_top_offset + stack_argument_offset,
-                        reinterpret_cast<const void*>(
-                            static_cast<uintptr_t>(host_stack_args)),
-                        copied_stack_args);
+                        stack.data, copied_stack_args);
         }
 
         std::vector<uint64_t> registers(program_->register_count, 0);
@@ -992,6 +1055,7 @@ public:
         uint64_t result = 0;
         ++depth;
         try {
+            ActiveVmStackScope stack_scope(stack.data, stack.size);
             result = vm::execute_from(*program_, vm_entry, registers, nullptr,
                                       budget, this, &final_registers,
                                       &used_steps);
@@ -2143,6 +2207,8 @@ int run_virtualized_target(const binary::BinaryInfo& info,
 
         // The loader was prevented from calling scrubbed initializer code;
         // execute static initializers through the VM before main().
+        ActiveVmStackScope stack_scope(runtime->main_stack.data(),
+                                       runtime->main_stack.size());
         for (uint64_t init_offset : init_offsets) {
             auto init_it = function_entries.find(init_offset);
             if (init_it == function_entries.end()) {

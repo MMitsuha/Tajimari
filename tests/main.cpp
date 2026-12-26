@@ -5,6 +5,10 @@
 #include <iostream>
 #include <string>
 #include <vector>
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include "tajimari/archive.hpp"
 #include "tajimari/base.hpp"
@@ -2885,6 +2889,34 @@ void test_platform_memory_query() {
           "null address is not mapped");
     check(!tajimari::platform::query_memory_region(&local, nullptr),
           "null region output is rejected");
+
+#if defined(__linux__) && defined(MADV_GUARD_INSTALL)
+    long page_size_value = ::sysconf(_SC_PAGESIZE);
+    if (page_size_value > 0) {
+        size_t page_size = static_cast<size_t>(page_size_value);
+        void* mapping = ::mmap(nullptr, page_size * 2, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mapping != MAP_FAILED) {
+            auto* bytes = static_cast<uint8_t*>(mapping);
+            std::memset(bytes, 0x5A, page_size);
+            if (::madvise(bytes + page_size, page_size, MADV_GUARD_INSTALL) == 0) {
+                std::vector<uint8_t> out(page_size, 0);
+                size_t got_ok = tajimari::platform::safe_read_memory(
+                    bytes, out.data(), page_size);
+                size_t got_guard = tajimari::platform::safe_read_memory(
+                    bytes + page_size, out.data(), page_size);
+                ::munmap(mapping, page_size * 2);
+                check(got_ok == page_size && out[0] == 0x5A &&
+                          out[page_size - 1] == 0x5A,
+                      "safe_read_memory reads readable page before guard page");
+                check(got_guard == 0,
+                      "safe_read_memory stops cleanly at MADV_GUARD_INSTALL page");
+            } else {
+                ::munmap(mapping, page_size * 2);
+            }
+        }
+    }
+#endif
 }
 
 int main() {
