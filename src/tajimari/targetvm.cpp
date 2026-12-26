@@ -2554,6 +2554,83 @@ uint64_t decode_arm64_block(uint32_t word, uint64_t pc,
         }
     }
 
+    // Scalar floating-point <-> fixed-point conversions:
+    // FCVTZS/FCVTZU <Wd|Xd>, <Sn|Dn>, #fbits and SCVTF/UCVTF <Sd|Dd>, <Wn|Xn>, #fbits.
+    if ((word & 0x7F200000U) == 0x1E000000U) {
+        bool sf = ((word >> 31) & 1U) != 0;
+        uint32_t ftype = (word >> 22) & 3U;
+        uint32_t rmode = (word >> 19) & 3U;
+        uint32_t opcode = (word >> 16) & 7U;
+        uint32_t scale = (word >> 10) & 0x3FU;
+        uint32_t fbits = 64U - scale;
+        bool valid_fbits = sf ? (fbits >= 1U && fbits <= 64U)
+                              : (fbits >= 1U && fbits <= 32U);
+        if ((ftype == 0U || ftype == 1U) && valid_fbits) {
+            bool is_double = ftype == 1U;
+            uint8_t rn_field = static_cast<uint8_t>((word >> 5) & 31U);
+            uint8_t rd_field = static_cast<uint8_t>(word & 31U);
+            if (rmode == 3U && (opcode == 0U || opcode == 1U)) {
+                bool is_unsigned = opcode == 1U;
+                uint64_t pow2_bits =
+                    is_double
+                        ? (static_cast<uint64_t>(1023U + fbits) << 52)
+                        : (static_cast<uint64_t>(127U + fbits) << 23);
+                uint64_t cvt_op = 0;
+                if (is_double) {
+                    if (is_unsigned) {
+                        cvt_op = sf ? vm::ext::CvttSD2UI64 : vm::ext::CvttSD2UI32;
+                    } else {
+                        cvt_op = sf ? vm::ext::CvttSD2SI64 : vm::ext::CvttSD2SI32;
+                    }
+                } else {
+                    if (is_unsigned) {
+                        cvt_op = sf ? vm::ext::CvttSS2UI64 : vm::ext::CvttSS2UI32;
+                    } else {
+                        cvt_op = sf ? vm::ext::CvttSS2SI64 : vm::ext::CvttSS2SI32;
+                    }
+                }
+                lines.push_back("push " + arm_vec_low(rn_field));
+                lines.push_back("push " + hex_imm(pow2_bits));
+                lines.push_back("extop " +
+                                std::to_string(is_double ? vm::ext::MulSD
+                                                         : vm::ext::MulSS));
+                lines.push_back("extop " + std::to_string(cvt_op));
+                lines.push_back("pop " + vm_reg(arm_write_index(rd_field)));
+                return pc + 4;
+            }
+            if (rmode == 0U && (opcode == 2U || opcode == 3U)) {
+                bool is_unsigned = opcode == 3U;
+                uint64_t cvt_op = 0;
+                if (is_double) {
+                    if (is_unsigned) {
+                        cvt_op = sf ? vm::ext::Cvtsi2SD64U : vm::ext::Cvtsi2SD32U;
+                    } else {
+                        cvt_op = sf ? vm::ext::Cvtsi2SD64 : vm::ext::Cvtsi2SD32;
+                    }
+                } else {
+                    if (is_unsigned) {
+                        cvt_op = sf ? vm::ext::Cvtsi2SS64U : vm::ext::Cvtsi2SS32U;
+                    } else {
+                        cvt_op = sf ? vm::ext::Cvtsi2SS64 : vm::ext::Cvtsi2SS32;
+                    }
+                }
+                uint64_t pow2_bits =
+                    is_double
+                        ? (static_cast<uint64_t>(1023U - fbits) << 52)
+                        : (static_cast<uint64_t>(127U - fbits) << 23);
+                lines.push_back("push " + vm_reg(arm_data_index(rn_field, false)));
+                lines.push_back("extop " + std::to_string(cvt_op));
+                lines.push_back("push " + hex_imm(pow2_bits));
+                lines.push_back("extop " +
+                                std::to_string(is_double ? vm::ext::MulSD
+                                                         : vm::ext::MulSS));
+                lines.push_back("pop " + arm_vec_low(rd_field));
+                lines.push_back("mov " + arm_vec_high(rd_field) + ", 0");
+                return pc + 4;
+            }
+        }
+    }
+
     // Advanced SIMD three-same integer vector operations
     // (ADD/SUB/AND/BIC/ORR/ORN/EOR/BSL/BIT/BIF and lane-wise comparisons).
     // Mask excludes Q (bit30) and the U bit (bit29).
@@ -7677,6 +7754,52 @@ Translation translate_x86_entry(std::span<const uint8_t> target,
                     lines.push_back("popflags");
                     return finish(false, false, 0);
                 }
+                // PTEST (66 0F 38 17): ZF = (dst & src) == 0, CF = (~dst & src) == 0.
+                if (prefix66 && third == 0x17) {
+                    ModRmDecoded modrm = parse_modrm(rex);
+                    uint8_t dst_low = xmm_low_index(modrm.reg_field);
+                    uint8_t dst_high = xmm_high_index(modrm.reg_field);
+                    std::string src_low;
+                    std::string src_high;
+                    if (modrm.operand.is_register) {
+                        src_low = vm_reg(xmm_low_index(modrm.operand.register_index));
+                        src_high = vm_reg(xmm_high_index(modrm.operand.register_index));
+                    } else {
+                        emit_load_mem128(X86_TEMP_C, X86_TEMP_D, modrm.operand);
+                        src_low = vm_reg(X86_TEMP_C);
+                        src_high = vm_reg(X86_TEMP_D);
+                    }
+                    lines.push_back("mov " + vm_reg(X86_TEMP_A) + ", 0");
+                    lines.push_back("mov " + vm_reg(X86_TEMP_B) + ", 0");
+                    auto accum = [&](uint8_t d_q, const std::string& s_q) {
+                        lines.push_back("mov " + vm_reg(X86_TEMP_E) + ", " +
+                                        vm_reg(d_q));
+                        lines.push_back("and " + vm_reg(X86_TEMP_E) + ", " + s_q);
+                        lines.push_back("or " + vm_reg(X86_TEMP_A) + ", " +
+                                        vm_reg(X86_TEMP_E));
+                        lines.push_back("mov " + vm_reg(X86_TEMP_E) + ", " +
+                                        vm_reg(d_q));
+                        lines.push_back("nor " + vm_reg(X86_TEMP_E) + ", 0");
+                        lines.push_back("and " + vm_reg(X86_TEMP_E) + ", " + s_q);
+                        lines.push_back("or " + vm_reg(X86_TEMP_B) + ", " +
+                                        vm_reg(X86_TEMP_E));
+                    };
+                    accum(dst_low, src_low);
+                    accum(dst_high, src_high);
+                    std::string tag = "PTEST_" + hex_u64(pc);
+                    lines.push_back("mov " + vm_reg(X86_TEMP_C) + ", 0");
+                    lines.push_back("cmp " + vm_reg(X86_TEMP_A) + ", 0");
+                    lines.push_back("jne " + tag + "_nz");
+                    lines.push_back("or " + vm_reg(X86_TEMP_C) + ", 4");
+                    lines.push_back(tag + "_nz:");
+                    lines.push_back("cmp " + vm_reg(X86_TEMP_B) + ", 0");
+                    lines.push_back("jne " + tag + "_nc");
+                    lines.push_back("or " + vm_reg(X86_TEMP_C) + ", 1");
+                    lines.push_back(tag + "_nc:");
+                    lines.push_back("push " + vm_reg(X86_TEMP_C));
+                    lines.push_back("popflags");
+                    return finish(false, false, 0);
+                }
                 throw Error("unsupported x86-64 0F 38 opcode 0x" +
                             hex_u64(third) + " at 0x" + hex_u64(pc));
             }
@@ -9000,6 +9123,50 @@ Translation translate_x86_entry(std::span<const uint8_t> target,
                                 result_low);
                 lines.push_back("mov " + vm_reg(dst_high_index) + ", " +
                                 result_high);
+                return finish(false, false, 0);
+            }
+
+            // MOVMSKPS (0F 50) / MOVMSKPD (66 0F 50): extract FP sign bits to GPR.
+            if (second == 0x50 && !prefixF2 && !prefixF3) {
+                ModRmDecoded modrm = parse_modrm(rex);
+                if (!modrm.operand.is_register) {
+                    throw Error("MOVMSKPS/MOVMSKPD requires register at 0x" +
+                                hex_u64(pc));
+                }
+                std::string src_low =
+                    vm_reg(xmm_low_index(modrm.operand.register_index));
+                std::string src_high =
+                    vm_reg(xmm_high_index(modrm.operand.register_index));
+                std::string result = vm_reg(X86_TEMP_A);
+                std::string work = vm_reg(X86_TEMP_B);
+                lines.push_back("mov " + result + ", 0");
+                if (prefix66) {
+                    // MOVMSKPD: bit0 = low[63], bit1 = high[63].
+                    lines.push_back("mov " + work + ", " + src_low);
+                    lines.push_back("shr " + work + ", 63");
+                    lines.push_back("or " + result + ", " + work);
+                    lines.push_back("mov " + work + ", " + src_high);
+                    lines.push_back("shr " + work + ", 63");
+                    lines.push_back("shl " + work + ", 1");
+                    lines.push_back("or " + result + ", " + work);
+                } else {
+                    // MOVMSKPS: bits 0..3 = low[31], low[63], high[31], high[63].
+                    const uint32_t shifts[4] = {31, 63, 31, 63};
+                    for (uint32_t lane = 0; lane < 4; ++lane) {
+                        const std::string& source =
+                            lane < 2 ? src_low : src_high;
+                        lines.push_back("mov " + work + ", " + source);
+                        lines.push_back("shr " + work + ", " +
+                                        std::to_string(shifts[lane]));
+                        lines.push_back("and " + work + ", 1");
+                        if (lane > 0) {
+                            lines.push_back("shl " + work + ", " +
+                                            std::to_string(lane));
+                        }
+                        lines.push_back("or " + result + ", " + work);
+                    }
+                }
+                emit_write_reg(modrm.reg_field, result, 32);
                 return finish(false, false, 0);
             }
 

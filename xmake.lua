@@ -97,6 +97,25 @@ target("tajimari_sdk_sample")
         add_syslinks("dl")
     end
 
+target("tajimari_sdk_full")
+    set_kind("binary")
+    add_files("examples/sdk_full.cpp", "sdk/tajimari_sdk.cpp")
+    add_includedirs("sdk")
+    if is_os("linux") then
+        add_syslinks("dl")
+    end
+
+target("tajimari_runtime_io")
+    set_kind("binary")
+    add_files("examples/runtime_io.cpp")
+
+target("tajimari_concurrency_callbacks")
+    set_kind("binary")
+    add_files("examples/concurrency_callbacks.cpp")
+    if is_os("linux") then
+        add_syslinks("dl", "pthread")
+    end
+
 target("tajimari_e2e")
     set_kind("binary")
     add_files("tests/e2e.cpp")
@@ -105,5 +124,7 @@ target("tajimari_e2e")
              "tajimari_primes", "tajimari_exit_status", "tajimari_callback",
              "tajimari_callback_native", "tajimari_callback_fp",
              "tajimari_global_order", "tajimari_sdk_sample",
+             "tajimari_sdk_full", "tajimari_runtime_io",
+             "tajimari_concurrency_callbacks",
              "tajimari_complex", "tajimari_stress", "tajimari_atomic_simd")
     add_includedirs("src")

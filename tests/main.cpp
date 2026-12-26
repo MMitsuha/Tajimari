@@ -2599,6 +2599,64 @@ void test_atomics_simd_and_jump_tables() {
         check(scrubbed[0x40] != 0xAA || scrubbed[0x41] != 0xAA,
               "non-preserved code bytes after table are scrubbed");
     }
+
+    // 10. x86-64 SSE MOVMSKPS/MOVMSKPD, SSE4.1 PTEST, and ARM64 fixed-point FP conversions.
+    {
+        struct alignas(16) Masks {
+            float f[4];
+            double d[2];
+        };
+        Masks m{{-1.0f, 2.0f, -3.0f, 4.0f}, {1.0, -2.0}};
+        std::vector<uint64_t> regs(8, 0);
+        regs[7] = reinterpret_cast<uint64_t>(&m);
+        uint64_t res = run_translated_code(Arch::X86_64, {
+            0xF3, 0x0F, 0x6F, 0x07,        // movdqu xmm0, [rdi]
+            0xF3, 0x0F, 0x6F, 0x4F, 0x10,  // movdqu xmm1, [rdi+16]
+            0x0F, 0x50, 0xC0,              // movmskps eax, xmm0 -> 0b0101 = 5
+            0x66, 0x0F, 0x50, 0xC9,        // movmskpd ecx, xmm1 -> 0b10 = 2
+            0xC1, 0xE1, 0x04,              // shl ecx, 4
+            0x09, 0xC8,                    // or eax, ecx -> 0x25
+            0xC3}, regs);
+        check(res == 0x25ULL, "x86-64 MOVMSKPS and MOVMSKPD extract sign bits");
+    }
+    {
+        const std::vector<uint8_t> ptest_code = {
+            0x66, 0x0F, 0x6E, 0xC7,        // movd xmm0, edi
+            0x66, 0x0F, 0x6E, 0xCE,        // movd xmm1, esi
+            0x66, 0x0F, 0x38, 0x17, 0xC1,  // ptest xmm0, xmm1
+            0x0F, 0x94, 0xC0,              // sete al
+            0x0F, 0x92, 0xC1,              // setc cl
+            0x0F, 0xB6, 0xC0,              // movzx eax, al
+            0x0F, 0xB6, 0xC9,              // movzx ecx, cl
+            0xC1, 0xE1, 0x01,              // shl ecx, 1
+            0x09, 0xC8,                    // or eax, ecx
+            0xC3};
+        auto run_ptest = [&](uint32_t dst, uint32_t src) {
+            std::vector<uint64_t> regs(8, 0);
+            regs[7] = dst;
+            regs[6] = src;
+            return run_translated_code(Arch::X86_64, ptest_code, regs);
+        };
+        check(run_ptest(0x0FU, 0xF0U) == 1ULL, "x86-64 PTEST sets ZF when (dst & src)==0");
+        check(run_ptest(0xFFU, 0x0FU) == 2ULL, "x86-64 PTEST sets CF when (~dst & src)==0");
+        check(run_ptest(0x00U, 0x00U) == 3ULL, "x86-64 PTEST sets ZF and CF for zero");
+        check(run_ptest(0x03U, 0x06U) == 0ULL, "x86-64 PTEST clears ZF and CF");
+    }
+    {
+        std::vector<uint8_t> arm_code;
+        auto push_word = [&](uint32_t w) {
+            for (int i = 0; i < 4; ++i) {
+                arm_code.push_back(static_cast<uint8_t>((w >> (i * 8)) & 0xFFU));
+            }
+        };
+        push_word(0x1E42F800U);  // scvtf d0, w0, #2   (51 / 4 = 12.75)
+        push_word(0x1E58F400U);  // fcvtzs w0, d0, #3  (12.75 * 8 = 102)
+        push_word(0xD65F03C0U);  // ret
+        std::vector<uint64_t> regs(4, 0);
+        regs[0] = 51;
+        uint64_t res = run_translated_code(Arch::ARM_64, arm_code, regs);
+        check(res == 102ULL, "ARM64 scalar fixed-point SCVTF and FCVTZS #fbits");
+    }
 }
 
 std::vector<uint8_t> make_stripped_elf_fixture(

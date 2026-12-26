@@ -67,3 +67,16 @@ TAJIMARI_NATIVE_EXPORT unsigned long long tajimari_call_eighty_ints(
     EightyIntCallback callback, unsigned long long base) {
     return callback(base + 1U, base + 2U, base + 3U, base + 4U, base + 5U, base + 6U, base + 7U, base + 8U, base + 9U, base + 10U, base + 11U, base + 12U, base + 13U, base + 14U, base + 15U, base + 16U, base + 17U, base + 18U, base + 19U, base + 20U, base + 21U, base + 22U, base + 23U, base + 24U, base + 25U, base + 26U, base + 27U, base + 28U, base + 29U, base + 30U, base + 31U, base + 32U, base + 33U, base + 34U, base + 35U, base + 36U, base + 37U, base + 38U, base + 39U, base + 40U, base + 41U, base + 42U, base + 43U, base + 44U, base + 45U, base + 46U, base + 47U, base + 48U, base + 49U, base + 50U, base + 51U, base + 52U, base + 53U, base + 54U, base + 55U, base + 56U, base + 57U, base + 58U, base + 59U, base + 60U, base + 61U, base + 62U, base + 63U, base + 64U, base + 65U, base + 66U, base + 67U, base + 68U, base + 69U, base + 70U, base + 71U, base + 72U, base + 73U, base + 74U, base + 75U, base + 76U, base + 77U, base + 78U, base + 79U, base + 80U);
 }
+
+using NestedIntCallback = long long (*)(int depth, long long value, void* ctx);
+using NestedDoubleCallback = double (*)(int depth, double value, void* ctx);
+
+TAJIMARI_NATIVE_EXPORT long long tajimari_call_nested_int(
+    NestedIntCallback callback, int depth, long long value, void* ctx) {
+    return callback(depth, value + 3, ctx) + 5;
+}
+
+TAJIMARI_NATIVE_EXPORT double tajimari_call_nested_double(
+    NestedDoubleCallback callback, int depth, double value, void* ctx) {
+    return callback(depth, value + 1.5, ctx) + 2.25;
+}
