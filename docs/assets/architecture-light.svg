@@ -54,7 +54,7 @@
     <text x="959" y="42" text-anchor="middle" font-size="15" font-weight="700" fill="#94A3B8">+</text>
 
     <rect x="970" y="0" width="166" height="74" rx="10" fill="#FEF3C7" stroke="#D97706" stroke-opacity="0.7" stroke-width="1.4"/>
-    <text x="1053" y="29" text-anchor="middle" font-size="13.5" font-weight="700" fill="#78350F">Footer v2</text>
+    <text x="1053" y="29" text-anchor="middle" font-size="13.5" font-weight="700" fill="#78350F">Footer v3</text>
     <text x="1053" y="51" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#B45309">TJMR · 116 bytes</text>
   </g>
 
@@ -101,9 +101,9 @@
   <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif">
     <rect x="32" y="352" width="356" height="156" rx="14" fill="#FAF5FF" stroke="#9333EA" stroke-opacity="0.65" stroke-width="1.6"/>
     <text x="52" y="378" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700" fill="#7E22CE">STEP 5 · STACK VM ENGINE</text>
-    <text x="52" y="402" font-size="15.5" font-weight="700" fill="#0F172A">VMProtect 风格栈式解释器</text>
-    <text x="52" y="425" font-size="12" fill="#334155">• 43 种语义指令 × 4 随机变体 = 172 个 Handler</text>
-    <text x="52" y="446" font-size="12" fill="#334155">• Per-Handler 操作数加密（ROL → XOR → ADD）</text>
+    <text x="52" y="402" font-size="15.5" font-weight="700" fill="#0F172A">TJVM 栈式解释器</text>
+    <text x="52" y="425" font-size="12" fill="#334155">• 125 种语义指令 × 2 随机变体 = 250 个 Handler</text>
+    <text x="52" y="446" font-size="12" fill="#334155">• 逐字段随机 Cryptor 链 + 滚动密钥与 JIT 桩</text>
     <text x="52" y="467" font-size="12" fill="#334155">• 按目标 ABI 初始化寄存器与 1 MiB 虚拟栈</text>
     <text x="52" y="488" font-family="ui-monospace, monospace" font-size="11" fill="#6B21A8">execute_from(program, entry_idx, regs, &amp;bridge)</text>
 

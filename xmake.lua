@@ -31,103 +31,48 @@ target("tajimari_tests")
         add_syslinks("pthread")
     end
 
-target("tajimari_sample")
-    set_kind("binary")
-    add_files("examples/sample.cpp")
+local example_targets = {
+    {name = "tajimari_sample",                src = "examples/sample.cpp"},
+    {name = "tajimari_fibonacci",             src = "examples/fibonacci.cpp"},
+    {name = "tajimari_checksum",              src = "examples/checksum.cpp"},
+    {name = "tajimari_sort",                  src = "examples/sort.cpp"},
+    {name = "tajimari_primes",                src = "examples/primes.cpp"},
+    {name = "tajimari_exit_status",           src = "examples/exit_status.cpp"},
+    {name = "tajimari_callback",              src = "examples/callback.cpp"},
+    {name = "tajimari_callback_native",       src = "examples/callback_native.cpp", kind = "shared"},
+    {name = "tajimari_callback_fp",           src = "examples/callback_fp.cpp",     linux_links = {"dl", "pthread"}},
+    {name = "tajimari_global_order",          src = "examples/global_order.cpp"},
+    {name = "tajimari_complex",               src = "examples/complex.cpp"},
+    {name = "tajimari_stress",                src = "examples/stress.cpp"},
+    {name = "tajimari_atomic_simd",           src = "examples/atomic_simd.cpp",     linux_links = {"pthread"}, cx16 = true},
+    {name = "tajimari_sdk_sample",            src = "examples/sdk_api.cpp",         sdk = true, linux_links = {"dl"}},
+    {name = "tajimari_sdk_full",              src = "examples/sdk_full.cpp",        sdk = true, linux_links = {"dl"}},
+    {name = "tajimari_runtime_io",            src = "examples/runtime_io.cpp"},
+    {name = "tajimari_concurrency_callbacks", src = "examples/concurrency_callbacks.cpp", linux_links = {"dl", "pthread"}},
+}
 
-target("tajimari_fibonacci")
-    set_kind("binary")
-    add_files("examples/fibonacci.cpp")
+local e2e_deps = {"tajimari_lib", "tajimari"}
 
-target("tajimari_checksum")
-    set_kind("binary")
-    add_files("examples/checksum.cpp")
-
-target("tajimari_sort")
-    set_kind("binary")
-    add_files("examples/sort.cpp")
-
-target("tajimari_primes")
-    set_kind("binary")
-    add_files("examples/primes.cpp")
-
-target("tajimari_exit_status")
-    set_kind("binary")
-    add_files("examples/exit_status.cpp")
-
-target("tajimari_callback")
-    set_kind("binary")
-    add_files("examples/callback.cpp")
-
-target("tajimari_callback_native")
-    set_kind("shared")
-    add_files("examples/callback_native.cpp")
-
-target("tajimari_callback_fp")
-    set_kind("binary")
-    add_files("examples/callback_fp.cpp")
-    if is_os("linux") then
-        add_syslinks("dl", "pthread")
-    end
-
-target("tajimari_global_order")
-    set_kind("binary")
-    add_files("examples/global_order.cpp")
-
-target("tajimari_complex")
-    set_kind("binary")
-    add_files("examples/complex.cpp")
-
-target("tajimari_stress")
-    set_kind("binary")
-    add_files("examples/stress.cpp")
-
-target("tajimari_atomic_simd")
-    set_kind("binary")
-    add_files("examples/atomic_simd.cpp")
-    if is_os("linux") then
-        add_syslinks("pthread")
-    end
-    if not is_os("windows") and is_arch("x86_64") then
-        add_cxxflags("-mcx16", {force = true})
-    end
-
-target("tajimari_sdk_sample")
-    set_kind("binary")
-    add_files("examples/sdk_api.cpp", "sdk/tajimari_sdk.cpp")
-    add_includedirs("sdk")
-    if is_os("linux") then
-        add_syslinks("dl")
-    end
-
-target("tajimari_sdk_full")
-    set_kind("binary")
-    add_files("examples/sdk_full.cpp", "sdk/tajimari_sdk.cpp")
-    add_includedirs("sdk")
-    if is_os("linux") then
-        add_syslinks("dl")
-    end
-
-target("tajimari_runtime_io")
-    set_kind("binary")
-    add_files("examples/runtime_io.cpp")
-
-target("tajimari_concurrency_callbacks")
-    set_kind("binary")
-    add_files("examples/concurrency_callbacks.cpp")
-    if is_os("linux") then
-        add_syslinks("dl", "pthread")
-    end
+for _, spec in ipairs(example_targets) do
+    table.insert(e2e_deps, spec.name)
+    target(spec.name)
+        set_kind(spec.kind or "binary")
+        add_files(spec.src)
+        if spec.sdk then
+            add_files("sdk/tajimari_sdk.cpp")
+            add_includedirs("sdk")
+        end
+        if spec.linux_links and is_os("linux") then
+            add_syslinks(table.unpack(spec.linux_links))
+        end
+        if spec.cx16 and not is_os("windows") and is_arch("x86_64") then
+            add_cxxflags("-mcx16", {force = true})
+        end
+    target_end()
+end
 
 target("tajimari_e2e")
     set_kind("binary")
     add_files("tests/e2e.cpp")
-    add_deps("tajimari_lib", "tajimari", "tajimari_sample",
-             "tajimari_fibonacci", "tajimari_checksum", "tajimari_sort",
-             "tajimari_primes", "tajimari_exit_status", "tajimari_callback",
-             "tajimari_callback_native", "tajimari_callback_fp",
-             "tajimari_global_order", "tajimari_sdk_sample",
-             "tajimari_sdk_full", "tajimari_runtime_io",
-             "tajimari_concurrency_callbacks",
-             "tajimari_complex", "tajimari_stress", "tajimari_atomic_simd")
+    add_deps(table.unpack(e2e_deps))
     add_includedirs("src")

@@ -14,6 +14,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  XMAKE_VERSION: "3.1.3"
+  XMAKE_CACHE_FOLDER: ".xmake-cache"
+
 jobs:
   build-and-test:
     name: ${{ matrix.os }} (${{ matrix.mode }})
@@ -32,8 +36,8 @@ jobs:
       - name: Setup xmake
         uses: xmake-io/github-action-setup-xmake@v1
         with:
-          xmake-version: "3.1.3"
-          actions-cache-folder: ".xmake-cache"
+          xmake-version: ${{ env.XMAKE_VERSION }}
+          actions-cache-folder: ${{ env.XMAKE_CACHE_FOLDER }}
           actions-cache-key: ${{ runner.os }}-${{ matrix.mode }}
 
       - name: Configure
@@ -60,8 +64,8 @@ jobs:
       - name: Setup xmake
         uses: xmake-io/github-action-setup-xmake@v1
         with:
-          xmake-version: "3.1.3"
-          actions-cache-folder: ".xmake-cache"
+          xmake-version: ${{ env.XMAKE_VERSION }}
+          actions-cache-folder: ${{ env.XMAKE_CACHE_FOLDER }}
           actions-cache-key: ${{ runner.os }}-sanitizers
 
       - name: Configure with ASan and UBSan
