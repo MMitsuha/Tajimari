@@ -1,11 +1,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <cstring>
 #include <functional>
-#include <map>
 #include <memory>
-#include <numeric>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -13,12 +10,11 @@
 
 struct Item { std::string name; int score; };
 struct Node { virtual ~Node() = default; virtual int eval(int x) const = 0; };
-struct AddNode : Node { int c; explicit AddNode(int v): c(v) {} int eval(int x) const override { return x + c; } };
 struct MulNode : Node { int c; explicit MulNode(int v): c(v) {} int eval(int x) const override { return x * c; } };
 
 static int fib(int n) { return n < 2 ? n : fib(n-1) + fib(n-2); }
 
-int main(int argc, char** argv) {
+int main() {
     std::vector<std::string> words;
     for (int i = 0; i < 40; ++i) words.push_back("w" + std::to_string((i * 17) % 97));
     std::sort(words.begin(), words.end());

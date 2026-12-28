@@ -173,12 +173,13 @@ void* open_library(const char* path) {
 #endif
 }
 
-void* load_symbol(void* handle, const char* name) {
+template <typename Fn>
+Fn load_sym(void* handle, const char* name) {
 #ifdef _WIN32
-    return reinterpret_cast<void*>(
+    return reinterpret_cast<Fn>(
         GetProcAddress(static_cast<HMODULE>(handle), name));
 #else
-    return dlsym(handle, name);
+    return reinterpret_cast<Fn>(dlsym(handle, name));
 #endif
 }
 
@@ -194,14 +195,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "concurrency_callbacks: failed to load library\n");
         return 2;
     }
-    auto call_double = reinterpret_cast<CallDoubleFn>(
-        load_symbol(handle, "tajimari_call_double"));
-    auto call_nested_int = reinterpret_cast<CallNestedIntFn>(
-        load_symbol(handle, "tajimari_call_nested_int"));
-    auto call_nested_double = reinterpret_cast<CallNestedDoubleFn>(
-        load_symbol(handle, "tajimari_call_nested_double"));
-    if (call_double == nullptr || call_nested_int == nullptr ||
-        call_nested_double == nullptr) {
+    auto call_double = load_sym<CallDoubleFn>(handle, "tajimari_call_double");
+    auto call_nested_int =
+        load_sym<CallNestedIntFn>(handle, "tajimari_call_nested_int");
+    auto call_nested_double =
+        load_sym<CallNestedDoubleFn>(handle, "tajimari_call_nested_double");
+    if (!call_double || !call_nested_int || !call_nested_double) {
         std::fprintf(stderr, "concurrency_callbacks: missing native symbol\n");
         return 2;
     }

@@ -2,7 +2,6 @@
 #define _CRT_SECURE_NO_WARNINGS
 #endif
 
-#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -241,47 +240,45 @@ TAJIMARI_NOINLINE int test_math_and_variadics(char* summary, size_t summary_cap)
     return scanned;
 }
 
+struct FileGuard {
+    FILE* fp = nullptr;
+    ~FileGuard() {
+        if (fp != nullptr) std::fclose(fp);
+    }
+};
+
 TAJIMARI_NOINLINE bool test_file_roundtrip(const char* path, std::string& out) {
-    FILE* wf = std::fopen(path, "wb");
-    if (wf == nullptr) return false;
     const char payload[] = "line1:tajimari\nline2:binary\x00\x01\x02\x7f\xff:end";
     const size_t payload_size = sizeof(payload) - 1;
-    if (std::fwrite(payload, 1, payload_size, wf) != payload_size) {
-        std::fclose(wf);
-        return false;
+    {
+        FileGuard wf{std::fopen(path, "wb")};
+        if (wf.fp == nullptr ||
+            std::fwrite(payload, 1, payload_size, wf.fp) != payload_size) {
+            return false;
+        }
+        FILE* fp = wf.fp;
+        wf.fp = nullptr;
+        if (std::fclose(fp) != 0) return false;
     }
-    if (std::fclose(wf) != 0) return false;
 
-    FILE* rf = std::fopen(path, "rb");
-    if (rf == nullptr) return false;
-    if (std::fseek(rf, 0, SEEK_END) != 0) {
-        std::fclose(rf);
-        return false;
-    }
-    long size = std::ftell(rf);
-    if (size != static_cast<long>(payload_size)) {
-        std::fclose(rf);
-        return false;
-    }
-    if (std::fseek(rf, 6, SEEK_SET) != 0) {
-        std::fclose(rf);
-        return false;
-    }
+    FileGuard rf{std::fopen(path, "rb")};
+    if (rf.fp == nullptr || std::fseek(rf.fp, 0, SEEK_END) != 0) return false;
+    long size = std::ftell(rf.fp);
+    if (size != static_cast<long>(payload_size)) return false;
+
     char slice[9] = {};
-    if (std::fread(slice, 1, 8, rf) != 8) {
-        std::fclose(rf);
+    if (std::fseek(rf.fp, 6, SEEK_SET) != 0 ||
+        std::fread(slice, 1, 8, rf.fp) != 8) {
         return false;
     }
-    if (std::fseek(rf, 0, SEEK_SET) != 0) {
-        std::fclose(rf);
-        return false;
-    }
+
     std::vector<uint8_t> read_back(static_cast<size_t>(size), 0);
-    if (std::fread(read_back.data(), 1, read_back.size(), rf) != read_back.size()) {
-        std::fclose(rf);
+    if (std::fseek(rf.fp, 0, SEEK_SET) != 0 ||
+        std::fread(read_back.data(), 1, read_back.size(), rf.fp) !=
+            read_back.size()) {
         return false;
     }
-    std::fclose(rf);
+
     bool exact = std::memcmp(read_back.data(), payload, payload_size) == 0;
     char summary[64] = {};
     std::snprintf(summary, sizeof(summary), "%ld:%s:%d", size, slice,

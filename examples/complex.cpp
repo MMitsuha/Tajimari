@@ -1,10 +1,7 @@
 #include <algorithm>
 #include <cstdio>
-#include <cstring>
-#include <iostream>
 #include <map>
 #include <memory>
-#include <numeric>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -18,7 +15,7 @@ static int sum_vector(const std::vector<int>& v) {
     return total;
 }
 
-int main(int argc, char** argv) {
+int main(int argc, char**) {
     std::vector<int> values;
     for (int i = 1; i <= 50; ++i) values.push_back((i * 37) % 101);
     std::sort(values.begin(), values.end());

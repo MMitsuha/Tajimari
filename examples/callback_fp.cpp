@@ -35,7 +35,22 @@ using ManyIntCallback = long long (*)(long long, long long, long long,
                                       long long, long long, long long, long long);
 using ManyDoubleCallback = double (*)(double, double, double, double, double,
                                       double, double, double, double, double);
-using EightyIntCallback = unsigned long long (*)(unsigned long long p0, unsigned long long p1, unsigned long long p2, unsigned long long p3, unsigned long long p4, unsigned long long p5, unsigned long long p6, unsigned long long p7, unsigned long long p8, unsigned long long p9, unsigned long long p10, unsigned long long p11, unsigned long long p12, unsigned long long p13, unsigned long long p14, unsigned long long p15, unsigned long long p16, unsigned long long p17, unsigned long long p18, unsigned long long p19, unsigned long long p20, unsigned long long p21, unsigned long long p22, unsigned long long p23, unsigned long long p24, unsigned long long p25, unsigned long long p26, unsigned long long p27, unsigned long long p28, unsigned long long p29, unsigned long long p30, unsigned long long p31, unsigned long long p32, unsigned long long p33, unsigned long long p34, unsigned long long p35, unsigned long long p36, unsigned long long p37, unsigned long long p38, unsigned long long p39, unsigned long long p40, unsigned long long p41, unsigned long long p42, unsigned long long p43, unsigned long long p44, unsigned long long p45, unsigned long long p46, unsigned long long p47, unsigned long long p48, unsigned long long p49, unsigned long long p50, unsigned long long p51, unsigned long long p52, unsigned long long p53, unsigned long long p54, unsigned long long p55, unsigned long long p56, unsigned long long p57, unsigned long long p58, unsigned long long p59, unsigned long long p60, unsigned long long p61, unsigned long long p62, unsigned long long p63, unsigned long long p64, unsigned long long p65, unsigned long long p66, unsigned long long p67, unsigned long long p68, unsigned long long p69, unsigned long long p70, unsigned long long p71, unsigned long long p72, unsigned long long p73, unsigned long long p74, unsigned long long p75, unsigned long long p76, unsigned long long p77, unsigned long long p78, unsigned long long p79);
+#define TAJIMARI_ULL_PARAM10(b)                                         \
+    unsigned long long p##b##_0, unsigned long long p##b##_1,           \
+    unsigned long long p##b##_2, unsigned long long p##b##_3,           \
+    unsigned long long p##b##_4, unsigned long long p##b##_5,           \
+    unsigned long long p##b##_6, unsigned long long p##b##_7,           \
+    unsigned long long p##b##_8, unsigned long long p##b##_9
+#define TAJIMARI_ULL_PARAM80                                            \
+    TAJIMARI_ULL_PARAM10(0), TAJIMARI_ULL_PARAM10(1),                   \
+    TAJIMARI_ULL_PARAM10(2), TAJIMARI_ULL_PARAM10(3),                   \
+    TAJIMARI_ULL_PARAM10(4), TAJIMARI_ULL_PARAM10(5),                   \
+    TAJIMARI_ULL_PARAM10(6), TAJIMARI_ULL_PARAM10(7)
+#define TAJIMARI_SUM10(b)                                               \
+    (p##b##_0 + p##b##_1 + p##b##_2 + p##b##_3 + p##b##_4 +             \
+     p##b##_5 + p##b##_6 + p##b##_7 + p##b##_8 + p##b##_9)
+
+using EightyIntCallback = unsigned long long (*)(TAJIMARI_ULL_PARAM80);
 
 struct ThreadContext {
     int value;
@@ -117,8 +132,10 @@ TAJIMARI_NOINLINE static double sum_many_doubles(
 // 80 arguments exceed the 8 ABI integer registers by 72 words (576 bytes),
 // exercising the callback stack-argument capture beyond the old 512-byte cap.
 TAJIMARI_NOINLINE static unsigned long long sum_eighty_ints(
-    unsigned long long p0, unsigned long long p1, unsigned long long p2, unsigned long long p3, unsigned long long p4, unsigned long long p5, unsigned long long p6, unsigned long long p7, unsigned long long p8, unsigned long long p9, unsigned long long p10, unsigned long long p11, unsigned long long p12, unsigned long long p13, unsigned long long p14, unsigned long long p15, unsigned long long p16, unsigned long long p17, unsigned long long p18, unsigned long long p19, unsigned long long p20, unsigned long long p21, unsigned long long p22, unsigned long long p23, unsigned long long p24, unsigned long long p25, unsigned long long p26, unsigned long long p27, unsigned long long p28, unsigned long long p29, unsigned long long p30, unsigned long long p31, unsigned long long p32, unsigned long long p33, unsigned long long p34, unsigned long long p35, unsigned long long p36, unsigned long long p37, unsigned long long p38, unsigned long long p39, unsigned long long p40, unsigned long long p41, unsigned long long p42, unsigned long long p43, unsigned long long p44, unsigned long long p45, unsigned long long p46, unsigned long long p47, unsigned long long p48, unsigned long long p49, unsigned long long p50, unsigned long long p51, unsigned long long p52, unsigned long long p53, unsigned long long p54, unsigned long long p55, unsigned long long p56, unsigned long long p57, unsigned long long p58, unsigned long long p59, unsigned long long p60, unsigned long long p61, unsigned long long p62, unsigned long long p63, unsigned long long p64, unsigned long long p65, unsigned long long p66, unsigned long long p67, unsigned long long p68, unsigned long long p69, unsigned long long p70, unsigned long long p71, unsigned long long p72, unsigned long long p73, unsigned long long p74, unsigned long long p75, unsigned long long p76, unsigned long long p77, unsigned long long p78, unsigned long long p79) {
-    return p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9 + p10 + p11 + p12 + p13 + p14 + p15 + p16 + p17 + p18 + p19 + p20 + p21 + p22 + p23 + p24 + p25 + p26 + p27 + p28 + p29 + p30 + p31 + p32 + p33 + p34 + p35 + p36 + p37 + p38 + p39 + p40 + p41 + p42 + p43 + p44 + p45 + p46 + p47 + p48 + p49 + p50 + p51 + p52 + p53 + p54 + p55 + p56 + p57 + p58 + p59 + p60 + p61 + p62 + p63 + p64 + p65 + p66 + p67 + p68 + p69 + p70 + p71 + p72 + p73 + p74 + p75 + p76 + p77 + p78 + p79;
+    TAJIMARI_ULL_PARAM80) {
+    return TAJIMARI_SUM10(0) + TAJIMARI_SUM10(1) + TAJIMARI_SUM10(2) +
+           TAJIMARI_SUM10(3) + TAJIMARI_SUM10(4) + TAJIMARI_SUM10(5) +
+           TAJIMARI_SUM10(6) + TAJIMARI_SUM10(7);
 }
 
 #ifdef _WIN32
@@ -143,12 +160,13 @@ static void* open_library(const char* path) {
 #endif
 }
 
-static void* load_symbol(void* handle, const char* name) {
+template <typename Fn>
+static Fn load_sym(void* handle, const char* name) {
 #ifdef _WIN32
-    return reinterpret_cast<void*>(
+    return reinterpret_cast<Fn>(
         GetProcAddress(static_cast<HMODULE>(handle), name));
 #else
-    return dlsym(handle, name);
+    return reinterpret_cast<Fn>(dlsym(handle, name));
 #endif
 }
 
@@ -162,34 +180,27 @@ int main(int argc, char** argv) {
         std::cout << "callback_fp: failed to load native library\n";
         return 2;
     }
-    auto call_double = reinterpret_cast<CallDoubleFn>(
-        load_symbol(handle, "tajimari_call_double"));
-    auto call_float = reinterpret_cast<CallFloatFn>(
-        load_symbol(handle, "tajimari_call_float"));
-    auto call_struct_double = reinterpret_cast<CallStructDoubleFn>(
-        load_symbol(handle, "tajimari_call_struct_double"));
-    auto call_struct_float = reinterpret_cast<CallStructFloatFn>(
-        load_symbol(handle, "tajimari_call_struct_float"));
-    auto sum_many = reinterpret_cast<SumManyFn>(
-        load_symbol(handle, "tajimari_sum_many"));
-    auto call_many_ints = reinterpret_cast<CallManyIntsFn>(
-        load_symbol(handle, "tajimari_call_many_ints"));
-    auto call_many_doubles = reinterpret_cast<CallManyDoublesFn>(
-        load_symbol(handle, "tajimari_call_many_doubles"));
-    auto call_eighty_ints = reinterpret_cast<CallEightyIntsFn>(
-        load_symbol(handle, "tajimari_call_eighty_ints"));
-    if (call_double == nullptr || call_float == nullptr ||
-        call_struct_double == nullptr || call_struct_float == nullptr ||
-        sum_many == nullptr || call_many_ints == nullptr ||
-        call_many_doubles == nullptr || call_eighty_ints == nullptr) {
+    auto call_double = load_sym<CallDoubleFn>(handle, "tajimari_call_double");
+    auto call_float = load_sym<CallFloatFn>(handle, "tajimari_call_float");
+    auto call_struct_double =
+        load_sym<CallStructDoubleFn>(handle, "tajimari_call_struct_double");
+    auto call_struct_float =
+        load_sym<CallStructFloatFn>(handle, "tajimari_call_struct_float");
+    auto sum_many = load_sym<SumManyFn>(handle, "tajimari_sum_many");
+    auto call_many_ints =
+        load_sym<CallManyIntsFn>(handle, "tajimari_call_many_ints");
+    auto call_many_doubles =
+        load_sym<CallManyDoublesFn>(handle, "tajimari_call_many_doubles");
+    auto call_eighty_ints =
+        load_sym<CallEightyIntsFn>(handle, "tajimari_call_eighty_ints");
+    if (!call_double || !call_float || !call_struct_double ||
+        !call_struct_float || !sum_many || !call_many_ints ||
+        !call_many_doubles || !call_eighty_ints) {
         std::cout << "callback_fp: missing native callback symbol\n";
         return 2;
     }
 
-    NativeCallbackBundle bundle;
-    bundle.double_callback = add_doubles;
-    bundle.float_callback = subtract_floats;
-    bundle.bias = static_cast<double>(25000);
+    NativeCallbackBundle bundle{add_doubles, subtract_floats, 25000.0};
 
     // Convert each floating-point result to an integer before the next native
     // call so optimized builds do not keep doubles live in callee-saved
@@ -221,9 +232,7 @@ int main(int argc, char** argv) {
         call_eighty_ints(sum_eighty_ints, 0);
     std::cout << "wide " << wide_stack << '\n';
 
-    ThreadContext thread_context;
-    thread_context.value = 1;
-    thread_context.result = 0;
+    ThreadContext thread_context{1, 0};
     int thread_result = 0;
 #ifdef _WIN32
     HANDLE thread = CreateThread(nullptr, 0, thread_worker, &thread_context,
