@@ -87,8 +87,7 @@ void end_memory_write(const MemoryWriteScope& scope);
 // the licensing runtime to derive a stable HWID. Never empty.
 std::string hardware_identifier();
 
-// Best-effort debugger/tracer check. Supported on Windows and Linux; macOS
-// returns false because there is no portable non-invasive check in this layer.
+// Best-effort debugger/tracer check across Windows, macOS, and Linux.
 bool debugger_present();
 
 // Best-effort virtualization/hypervisor detection used by --anti-vm.
