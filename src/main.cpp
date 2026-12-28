@@ -10,12 +10,12 @@
 
 int main(int argc, char** argv) {
     try {
-        std::string fallback = argc > 0 ? argv[0] : "";
-        std::string self_path = tajimari::platform::executable_path(fallback);
-        std::vector<uint8_t> self_image = tajimari::platform::read_file(self_path);
+        const std::string fallback = (argc > 0 && argv[0]) ? argv[0] : "";
+        const std::string self_path = tajimari::platform::executable_path(fallback);
+        const std::vector<uint8_t> self_image = tajimari::platform::read_file(self_path);
 
         std::vector<std::string> arguments;
-        arguments.reserve(static_cast<size_t>(argc));
+        arguments.reserve(argc > 0 ? static_cast<size_t>(argc) : 0);
         for (int i = 0; i < argc; ++i) {
             arguments.emplace_back(argv[i] ? argv[i] : "");
         }

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "tajimari/base.hpp"
@@ -16,19 +17,53 @@ constexpr uint32_t TRAILER_MAGIC = 0x54524A54U;  // little-endian "TJRT"
 constexpr size_t TRAILER_SUFFIX = 8;             // config_size + magic
 constexpr size_t MAX_CONFIG_SIZE = 64U * 1024U * 1024U;
 constexpr size_t MAX_VIRTUAL_FILES = 4096;
+constexpr size_t MAX_PROTECTED_RANGES = 100000;
 
-std::array<uint8_t, 32> virtual_file_mask(const std::string& name) {
-    std::string seed = "TJRT-vfile-v1:";
-    seed += name;
-    return crypto::sha256(
-        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(seed.data()),
-                                 seed.size()));
+constexpr uint8_t FLAG_LICENSE_SECRET = 1U;
+constexpr uint8_t FLAG_PAYLOAD_KEY = 2U;
+constexpr uint8_t FLAG_LICENSE_PUBLIC_KEY = 4U;
+
+std::span<const uint8_t> as_bytes(std::string_view text) {
+    return {reinterpret_cast<const uint8_t*>(text.data()), text.size()};
 }
 
-void xor_virtual_file(std::string& name, std::vector<uint8_t>& data) {
-    std::array<uint8_t, 32> mask = virtual_file_mask(name);
+struct BlobReader {
+    std::span<const uint8_t> blob;
+    size_t cursor = 0;
+
+    void require(size_t count, const char* context) const {
+        if (count > blob.size() - cursor) {
+            throw Error(std::string("runtime configuration ") + context + " is truncated");
+        }
+    }
+
+    template <typename T>
+    T read(const char* context) {
+        require(sizeof(T), context);
+        const T value = detail::read_le<T>(blob, cursor, context);
+        cursor += sizeof(T);
+        return value;
+    }
+
+    template <size_t N>
+    void array(std::array<uint8_t, N>& out, const char* context) {
+        require(N, context);
+        std::memcpy(out.data(), blob.data() + cursor, N);
+        cursor += N;
+    }
+
+    std::span<const uint8_t> slice(size_t length, const char* context) {
+        require(length, context);
+        auto result = blob.subspan(cursor, length);
+        cursor += length;
+        return result;
+    }
+};
+
+void xor_virtual_file(const std::string& name, std::vector<uint8_t>& data) {
+    const auto mask = crypto::sha256(as_bytes("TJRT-vfile-v1:" + name));
     for (size_t i = 0; i < data.size(); ++i) {
-        uint8_t stream = static_cast<uint8_t>(
+        const uint8_t stream = static_cast<uint8_t>(
             mask[i % mask.size()] ^ static_cast<uint8_t>((i * 0x5D + 0xA7) & 0xFF));
         data[i] ^= stream;
     }
@@ -42,21 +77,21 @@ void transform_payload_range(std::vector<uint8_t>& payload, const ByteRange& ran
     }
     std::vector<uint8_t> seed_input;
     seed_input.reserve(key.size() + 16);
-    seed_input.insert(seed_input.end(), key.begin(), key.end());
+    append_bytes(seed_input, key);
     append_u64(seed_input, range.offset);
     append_u64(seed_input, range.size);
-    std::array<uint8_t, 32> seed = crypto::sha256(seed_input);
+    const auto seed = crypto::sha256(seed_input);
     crypto::Nonce nonce{};
-    std::copy(seed.begin(), seed.begin() + nonce.size(), nonce.begin());
-    crypto::ChaCha20 cipher(key, nonce);
-    cipher.xor_stream(std::span<uint8_t>(
-        payload.data() + static_cast<std::size_t>(range.offset),
-        static_cast<std::size_t>(range.size)));
+    std::copy_n(seed.begin(), nonce.size(), nonce.begin());
+    crypto::encrypt_bytes(
+        std::span<uint8_t>(payload.data() + static_cast<size_t>(range.offset),
+                           static_cast<size_t>(range.size)),
+        key, nonce);
 }
 
 void append_range_list(std::vector<uint8_t>& blob,
                        const std::vector<ByteRange>& ranges) {
-    if (ranges.size() > 100000) {
+    if (ranges.size() > MAX_PROTECTED_RANGES) {
         throw Error("too many protected payload ranges");
     }
     append_u32(blob, static_cast<uint32_t>(ranges.size()));
@@ -66,30 +101,30 @@ void append_range_list(std::vector<uint8_t>& blob,
     }
 }
 
-std::vector<ByteRange> read_range_list(std::span<const uint8_t> blob,
-                                       size_t& cursor) {
-    if (blob.size() - cursor < 4) {
-        throw Error("runtime configuration range list is truncated");
-    }
-    uint32_t count = read_u32(blob, cursor);
-    cursor += 4;
-    if (count > 100000) {
+std::vector<ByteRange> read_range_list(BlobReader& reader) {
+    const uint32_t count = reader.read<uint32_t>("range list");
+    if (count > MAX_PROTECTED_RANGES) {
         throw Error("runtime configuration has too many protected ranges");
     }
-    if (static_cast<uint64_t>(count) * 16 > blob.size() - cursor) {
-        throw Error("runtime configuration range entries are truncated");
-    }
+    reader.require(static_cast<uint64_t>(count) * 16, "range entries");
     std::vector<ByteRange> ranges;
     ranges.reserve(count);
     for (uint32_t i = 0; i < count; ++i) {
-        ByteRange range;
-        range.offset = read_u64(blob, cursor);
-        range.size = read_u64(blob, cursor + 8);
-        cursor += 16;
-        ranges.push_back(range);
+        const uint64_t offset = reader.read<uint64_t>("range entries");
+        const uint64_t size = reader.read<uint64_t>("range entries");
+        ranges.push_back(ByteRange{offset, size});
     }
     return ranges;
 }
+
+uint64_t section_file_size(const binary::Section& section, size_t payload_size) {
+    if (section.file_size == 0 || section.file_offset >= payload_size) {
+        return 0;
+    }
+    return std::min<uint64_t>(section.file_size, payload_size - section.file_offset);
+}
+
+bool is_printable(uint8_t byte) { return byte >= 0x20 && byte <= 0x7E; }
 
 }  // namespace
 
@@ -100,23 +135,14 @@ std::vector<uint8_t> append_config(std::vector<uint8_t> payload,
     }
     std::vector<uint8_t> blob;
     append_u8(blob, 3);  // version
-    uint8_t flags = config.has_license_secret ? 1U : 0U;
-    if (config.has_payload_key) {
-        flags |= 2U;
-    }
-    if (config.has_license_public_key) {
-        flags |= 4U;
-    }
+    uint8_t flags = 0;
+    if (config.has_license_secret) flags |= FLAG_LICENSE_SECRET;
+    if (config.has_payload_key) flags |= FLAG_PAYLOAD_KEY;
+    if (config.has_license_public_key) flags |= FLAG_LICENSE_PUBLIC_KEY;
     append_u8(blob, flags);
-    if (config.has_license_secret) {
-        append_bytes(blob, config.license_secret);
-    }
-    if (config.has_license_public_key) {
-        append_bytes(blob, config.license_public_key);
-    }
-    if (config.has_payload_key) {
-        append_bytes(blob, config.payload_key);
-    }
+    if (config.has_license_secret) append_bytes(blob, config.license_secret);
+    if (config.has_license_public_key) append_bytes(blob, config.license_public_key);
+    if (config.has_payload_key) append_bytes(blob, config.payload_key);
     append_u16(blob, config.build_date.year);
     append_u8(blob, config.build_date.month);
     append_u8(blob, config.build_date.day);
@@ -130,13 +156,10 @@ std::vector<uint8_t> append_config(std::vector<uint8_t> payload,
             throw Error("invalid virtual file entry");
         }
         append_u16(blob, static_cast<uint16_t>(file.name.size()));
-        append_bytes(blob, std::span<const uint8_t>(
-                               reinterpret_cast<const uint8_t*>(file.name.data()),
-                               file.name.size()));
+        append_bytes(blob, as_bytes(file.name));
         append_u32(blob, static_cast<uint32_t>(file.data.size()));
         std::vector<uint8_t> obfuscated = file.data;
-        std::string name = file.name;
-        xor_virtual_file(name, obfuscated);
+        xor_virtual_file(file.name, obfuscated);
         append_bytes(blob, obfuscated);
     }
     append_range_list(blob, config.string_ranges);
@@ -152,104 +175,67 @@ std::vector<uint8_t> append_config(std::vector<uint8_t> payload,
 
 Extracted extract_config(std::span<const uint8_t> payload_with_trailer) {
     Extracted result;
-    result.payload.assign(payload_with_trailer.begin(),
-                          payload_with_trailer.end());
+    result.payload.assign(payload_with_trailer.begin(), payload_with_trailer.end());
     if (result.payload.size() < TRAILER_SUFFIX) {
         return result;
     }
-    size_t suffix = result.payload.size() - TRAILER_SUFFIX;
-    if (read_u32(result.payload, suffix + 4, "runtime config magic") !=
-        TRAILER_MAGIC) {
+    const size_t suffix = result.payload.size() - TRAILER_SUFFIX;
+    if (read_u32(result.payload, suffix + 4, "runtime config magic") != TRAILER_MAGIC) {
         return result;
     }
-    uint32_t blob_size =
-        read_u32(result.payload, suffix, "runtime config size");
+    const uint32_t blob_size = read_u32(result.payload, suffix, "runtime config size");
     if (blob_size > MAX_CONFIG_SIZE || blob_size > suffix) {
         throw Error("runtime configuration trailer is truncated");
     }
-    size_t blob_offset = suffix - blob_size;
-    std::span<const uint8_t> blob(result.payload.data() + blob_offset, blob_size);
-    size_t cursor = 0;
-    if (blob.size() < 2 || (blob[0] != 2 && blob[0] != 3)) {
+    const size_t blob_offset = suffix - blob_size;
+    BlobReader reader{
+        std::span<const uint8_t>(result.payload.data() + blob_offset, blob_size)};
+    if (reader.blob.size() < 2 || (reader.blob[0] != 2 && reader.blob[0] != 3)) {
         throw Error("unsupported runtime configuration version");
     }
-    uint8_t version = blob[0];
-    cursor = 1;
-    uint8_t flags = blob[cursor++];
-    uint8_t allowed_flags = version >= 3 ? 7U : 3U;
+    const uint8_t version = reader.read<uint8_t>("header");
+    const uint8_t flags = reader.read<uint8_t>("header");
+    const uint8_t allowed_flags =
+        version >= 3 ? (FLAG_LICENSE_SECRET | FLAG_PAYLOAD_KEY | FLAG_LICENSE_PUBLIC_KEY)
+                     : (FLAG_LICENSE_SECRET | FLAG_PAYLOAD_KEY);
     if ((flags & ~allowed_flags) != 0) {
         throw Error("runtime configuration contains unknown flags");
     }
+
     Config config;
-    if ((flags & 1U) != 0) {
-        if (blob.size() - cursor < config.license_secret.size()) {
-            throw Error("runtime configuration license secret is truncated");
-        }
-        std::memcpy(config.license_secret.data(), blob.data() + cursor,
-                    config.license_secret.size());
-        cursor += config.license_secret.size();
+    if ((flags & FLAG_LICENSE_SECRET) != 0) {
+        reader.array(config.license_secret, "license secret");
         config.has_license_secret = true;
     }
-    if (version >= 3 && (flags & 4U) != 0) {
-        if (blob.size() - cursor < config.license_public_key.size()) {
-            throw Error("runtime configuration license public key is truncated");
-        }
-        std::memcpy(config.license_public_key.data(), blob.data() + cursor,
-                    config.license_public_key.size());
-        cursor += config.license_public_key.size();
+    if (version >= 3 && (flags & FLAG_LICENSE_PUBLIC_KEY) != 0) {
+        reader.array(config.license_public_key, "license public key");
         config.has_license_public_key = true;
     }
-    if ((flags & 2U) != 0) {
-        if (blob.size() - cursor < config.payload_key.size()) {
-            throw Error("runtime configuration payload key is truncated");
-        }
-        std::memcpy(config.payload_key.data(), blob.data() + cursor,
-                    config.payload_key.size());
-        cursor += config.payload_key.size();
+    if ((flags & FLAG_PAYLOAD_KEY) != 0) {
+        reader.array(config.payload_key, "payload key");
         config.has_payload_key = true;
     }
-    if (blob.size() - cursor < 4 + 4) {
-        throw Error("runtime configuration header is truncated");
-    }
-    config.build_date.year = read_u16(blob, cursor);
-    config.build_date.month = read_u8(blob, cursor + 2);
-    config.build_date.day = read_u8(blob, cursor + 3);
-    cursor += 4;
-    uint32_t file_count = read_u32(blob, cursor);
-    cursor += 4;
+    config.build_date.year = reader.read<uint16_t>("header");
+    config.build_date.month = reader.read<uint8_t>("header");
+    config.build_date.day = reader.read<uint8_t>("header");
+    const uint32_t file_count = reader.read<uint32_t>("header");
     if (file_count > MAX_VIRTUAL_FILES) {
         throw Error("runtime configuration has too many virtual files");
     }
     for (uint32_t i = 0; i < file_count; ++i) {
-        if (blob.size() - cursor < 2) {
-            throw Error("runtime configuration virtual file is truncated");
-        }
-        uint16_t name_length = read_u16(blob, cursor);
-        cursor += 2;
-        if (blob.size() - cursor < name_length) {
-            throw Error("runtime configuration virtual file name is truncated");
-        }
+        const uint16_t name_length = reader.read<uint16_t>("virtual file");
+        const auto name_bytes = reader.slice(name_length, "virtual file name");
+        const uint32_t data_len = reader.read<uint32_t>("virtual file size");
+        const auto data_bytes = reader.slice(data_len, "virtual file data");
         VirtualFile file;
-        file.name.assign(
-            reinterpret_cast<const char*>(blob.data() + cursor), name_length);
-        cursor += name_length;
-        if (blob.size() - cursor < 4) {
-            throw Error("runtime configuration virtual file size is truncated");
-        }
-        uint32_t data_len = read_u32(blob, cursor);
-        cursor += 4;
-        if (data_len > blob.size() - cursor) {
-            throw Error("runtime configuration virtual file data is truncated");
-        }
-        file.data.assign(blob.begin() + static_cast<std::ptrdiff_t>(cursor),
-                         blob.begin() + static_cast<std::ptrdiff_t>(cursor + data_len));
-        cursor += data_len;
+        file.name.assign(reinterpret_cast<const char*>(name_bytes.data()), name_bytes.size());
+        file.data.assign(data_bytes.begin(), data_bytes.end());
         xor_virtual_file(file.name, file.data);
         config.virtual_files.push_back(std::move(file));
     }
-    config.string_ranges = read_range_list(blob, cursor);
-    config.resource_ranges = read_range_list(blob, cursor);
-    if (cursor != blob.size()) {
+    config.string_ranges = read_range_list(reader);
+    config.resource_ranges = read_range_list(reader);
+    if (reader.cursor != reader.blob.size()) {
         throw Error("runtime configuration has trailing bytes");
     }
     result.payload.resize(blob_offset);
@@ -268,41 +254,29 @@ std::vector<ByteRange> find_string_ranges(std::span<const uint8_t> payload,
                                           const binary::BinaryInfo& info) {
     std::vector<ByteRange> ranges;
     for (const binary::Section& section : info.sections) {
-        if (section.file_size == 0 || section.name == ".rsrc") {
+        if (section.name == ".rsrc" ||
+            (section.executable && section.name != "__cstring")) {
             continue;
         }
-        if (section.executable && section.name != "__cstring") {
-            continue;
-        }
-        if (section.file_offset >= payload.size()) {
-            continue;
-        }
-        uint64_t available = payload.size() - section.file_offset;
-        uint64_t size = std::min<uint64_t>(section.file_size, available);
+        const uint64_t size = section_file_size(section, payload.size());
         if (size < 5) {
             continue;
         }
-        uint64_t base = section.file_offset;
-        uint64_t cursor = 0;
-        while (cursor < size) {
-            uint8_t byte = payload[static_cast<size_t>(base + cursor)];
-            bool printable = byte >= 0x20 && byte <= 0x7E;
-            if (!printable) {
+        const uint64_t base = section.file_offset;
+        for (uint64_t cursor = 0; cursor < size;) {
+            if (!is_printable(payload[static_cast<size_t>(base + cursor)])) {
                 ++cursor;
                 continue;
             }
-            uint64_t start = cursor;
-            while (cursor < size) {
-                uint8_t current = payload[static_cast<size_t>(base + cursor)];
-                if (current < 0x20 || current > 0x7E) {
-                    break;
-                }
+            const uint64_t start = cursor;
+            while (cursor < size &&
+                   is_printable(payload[static_cast<size_t>(base + cursor)])) {
                 ++cursor;
             }
-            uint64_t length = cursor - start;
+            const uint64_t length = cursor - start;
             if (length >= 4 && cursor < size &&
                 payload[static_cast<size_t>(base + cursor)] == 0) {
-                if (ranges.size() >= 100000) {
+                if (ranges.size() >= MAX_PROTECTED_RANGES) {
                     throw Error("too many strings to protect");
                 }
                 ranges.push_back(ByteRange{base + start, length + 1});
@@ -319,12 +293,10 @@ std::vector<ByteRange> find_resource_ranges(std::span<const uint8_t> payload,
         return ranges;
     }
     for (const binary::Section& section : info.sections) {
-        if (section.name != ".rsrc" || section.file_size == 0 ||
-            section.file_offset >= payload.size()) {
+        if (section.name != ".rsrc") {
             continue;
         }
-        uint64_t available = payload.size() - section.file_offset;
-        uint64_t size = std::min<uint64_t>(section.file_size, available);
+        const uint64_t size = section_file_size(section, payload.size());
         if (size > 0) {
             ranges.push_back(ByteRange{section.file_offset, size});
         }
@@ -340,11 +312,10 @@ void apply_payload_protection(std::vector<uint8_t>& payload,
         }
         return;
     }
-    for (const ByteRange& range : config.string_ranges) {
-        transform_payload_range(payload, range, config.payload_key);
-    }
-    for (const ByteRange& range : config.resource_ranges) {
-        transform_payload_range(payload, range, config.payload_key);
+    for (const auto* list : {&config.string_ranges, &config.resource_ranges}) {
+        for (const ByteRange& range : *list) {
+            transform_payload_range(payload, range, config.payload_key);
+        }
     }
 }
 

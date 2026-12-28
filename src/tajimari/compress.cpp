@@ -1,7 +1,7 @@
 #include "tajimari/compress.hpp"
 
-#include <array>
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <limits>
 
@@ -20,8 +20,7 @@ class BitWriter {
 public:
     void write_bit(uint8_t bit) {
         current_ |= (bit & 1U) << used_;
-        ++used_;
-        if (used_ == 8) {
+        if (++used_ == 8) {
             bytes_.push_back(current_);
             current_ = 0;
             used_ = 0;
@@ -61,9 +60,7 @@ public:
             current_ = data_[position_++];
             used_ = 0;
         }
-        uint8_t bit = static_cast<uint8_t>((current_ >> used_) & 1U);
-        ++used_;
-        return bit;
+        return static_cast<uint8_t>((current_ >> used_++) & 1U);
     }
 
     uint64_t read_bits(unsigned count) {
@@ -92,76 +89,61 @@ private:
 };
 
 inline uint32_t hash3(std::span<const uint8_t> data, size_t position) {
-    uint32_t a = data[position];
-    uint32_t b = data[position + 1];
-    uint32_t c = data[position + 2];
-    uint32_t h = (a << 8) ^ (b * 251U) ^ (c * 17U);
-    h ^= h >> 12;
-    return h & (HASH_SIZE - 1);
+    uint32_t h = (static_cast<uint32_t>(data[position]) << 8) ^
+                 (static_cast<uint32_t>(data[position + 1]) * 251U) ^
+                 (static_cast<uint32_t>(data[position + 2]) * 17U);
+    return (h ^ (h >> 12)) & (HASH_SIZE - 1);
 }
 
 }  // namespace
 
 std::vector<uint8_t> lzss_compress(std::span<const uint8_t> input) {
     const size_t n = input.size();
-    std::vector<uint8_t> output;
     BitWriter writer;
 
-    constexpr size_t no_position = std::numeric_limits<size_t>::max();
-    std::array<size_t, HASH_SIZE> head{};
-    head.fill(no_position);
-    std::array<size_t, WINDOW_SIZE> prev{};
-    prev.fill(no_position);
+    constexpr size_t kNone = std::numeric_limits<size_t>::max();
+    std::array<size_t, HASH_SIZE> head;
+    head.fill(kNone);
+    std::array<size_t, WINDOW_SIZE> prev;
+    prev.fill(kNone);
 
     auto insert = [&](size_t position) {
         if (position + 2 >= n) {
             return;
         }
         uint32_t h = hash3(input, position);
-        size_t slot = position & WINDOW_MASK;
-        prev[slot] = head[h];
+        prev[position & WINDOW_MASK] = head[h];
         head[h] = position;
     };
 
-    size_t position = 0;
-    while (position < n) {
+    for (size_t position = 0; position < n;) {
         size_t best_length = 0;
         size_t best_position = 0;
 
         if (position + 2 < n) {
-            uint32_t h = hash3(input, position);
-            size_t candidate = head[h];
-            int inspected = 0;
-
-            while (candidate != no_position && inspected < 64) {
-                size_t cand = candidate;
-                if (cand >= position) {
-                    break;
-                }
-                if (position - cand > WINDOW_SIZE) {
-                    break;
-                }
-
-                size_t limit = std::min(MAX_MATCH, n - position);
+            const size_t limit = std::min(MAX_MATCH, n - position);
+            size_t candidate = head[hash3(input, position)];
+            for (int inspected = 0;
+                 candidate != kNone && inspected < 64 &&
+                 candidate < position && position - candidate <= WINDOW_SIZE;
+                 ++inspected) {
                 size_t length = 0;
-                while (length < limit && input[cand + length] == input[position + length]) {
+                while (length < limit &&
+                       input[candidate + length] == input[position + length]) {
                     ++length;
                 }
-
                 if (length >= 3 && length > best_length) {
                     best_length = length;
-                    best_position = cand;
+                    best_position = candidate;
                     if (length == limit) {
                         break;
                     }
                 }
-
-                size_t next = prev[cand & WINDOW_MASK];
-                if (next == no_position || next >= candidate) {
+                size_t next = prev[candidate & WINDOW_MASK];
+                if (next == kNone || next >= candidate) {
                     break;
                 }
                 candidate = next;
-                ++inspected;
             }
         }
 
@@ -169,7 +151,6 @@ std::vector<uint8_t> lzss_compress(std::span<const uint8_t> input) {
             writer.write_bit(0);  // back-reference
             writer.write_bits(position - best_position - 1, 13);
             writer.write_bits(best_length - 3, 8);
-
             for (size_t i = 0; i < best_length; ++i) {
                 insert(position + i);
             }
@@ -203,27 +184,20 @@ std::vector<uint8_t> lzss_decompress(std::span<const uint8_t> compressed,
 
     BitReader reader(compressed);
     while (output.size() < expected_size) {
-        uint8_t flag = reader.read_bit();
-        if (flag != 0) {
-            uint64_t literal = reader.read_bits(8);
-            if (output.size() >= expected_size) {
-                throw Error("compressed payload expands past the declared size");
-            }
-            output.push_back(static_cast<uint8_t>(literal));
-        } else {
-            uint64_t distance = reader.read_bits(13) + 1;
-            uint64_t length = reader.read_bits(8) + 3;
-
-            if (distance > output.size()) {
-                throw Error("invalid back-reference distance in compressed payload");
-            }
-            if (output.size() + length > expected_size) {
-                throw Error("compressed payload expands past the declared size");
-            }
-
-            for (uint64_t i = 0; i < length; ++i) {
-                output.push_back(output[output.size() - static_cast<size_t>(distance)]);
-            }
+        if (reader.read_bit() != 0) {
+            output.push_back(static_cast<uint8_t>(reader.read_bits(8)));
+            continue;
+        }
+        const uint64_t distance = reader.read_bits(13) + 1;
+        const uint64_t length = reader.read_bits(8) + 3;
+        if (distance > output.size()) {
+            throw Error("invalid back-reference distance in compressed payload");
+        }
+        if (length > expected_size - output.size()) {
+            throw Error("compressed payload expands past the declared size");
+        }
+        for (uint64_t i = 0; i < length; ++i) {
+            output.push_back(output[output.size() - static_cast<size_t>(distance)]);
         }
     }
 
