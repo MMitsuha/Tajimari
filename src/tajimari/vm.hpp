@@ -149,9 +149,9 @@ constexpr uint8_t X87_STATUS_REG = 121;
 constexpr uint8_t X87_ROUNDING_REG = 122;
 }  // namespace aux
 
-// The VM is a stack machine modelled on VMProtect's VM command set.
-// Every semantic operation is realised by one of several randomly-keyed
-// handlers. The bytecode stream contains a randomized handler id followed by
+// Tajimari Stack VM (TJVM v2) instruction set.
+// Every semantic operation is realized by one of several randomly-keyed
+// handlers. The bytecode stream contains a randomized handler slot followed by
 // handler-specific encrypted operands.
 enum class Kind : uint8_t {
     PushImm = 0,
@@ -282,10 +282,10 @@ enum class Kind : uint8_t {
     Count,
 };
 
-// Tracks the handler view of a program. Serialized TVM blobs (version 2) no
-// longer carry a handler table: handler semantics live in the runtime's opaque
-// slot registry and are reached through an encrypted relative dispatch chain,
-// mirroring VMProtect's native handler model. For programs produced by
+// Tracks the handler view of a program. Serialized TJVM v2 blobs do not
+// carry a handler table: handler semantics live in the runtime's opaque
+// slot registry and are reached through an encrypted relative dispatch chain
+// backed by Tajimari JIT handler stubs. For programs produced by
 // assemble_script()/parse_blob(), Program::handlers is the opaque slot view
 // and Instruction::handler_index is the slot id. The rotation/xor_key/add_key
 // fields are retained only for source compatibility and are unused on the
