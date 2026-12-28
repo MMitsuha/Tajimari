@@ -1504,7 +1504,7 @@ void test_license_and_runtime_config() {
     tajimari::license::SerialData data;
     check(tajimari::license::verify_serial(serial, secret, hwid, build_date, 0, data),
           "valid serial verifies");
-    check(data.state == tajimari::license::SERIAL_STATE_SUCCESS,
+    check(data.state == tajimari::license::kSerialOk,
           "valid serial state is ok");
     check(data.user_name == "alice" && data.email == "a@example.com" &&
               data.user_data == spec.user_data,
@@ -1512,14 +1512,14 @@ void test_license_and_runtime_config() {
 
     check(!tajimari::license::verify_serial(serial, secret, "other-hwid", build_date, 0, data),
           "wrong hwid rejects serial");
-    check((data.state & tajimari::license::SERIAL_STATE_FLAG_BAD_HWID) != 0,
+    check((data.state & tajimari::license::kSerialHwidMismatch) != 0,
           "wrong hwid sets kSerialHwidMismatch");
 
     auto wrong_secret = secret;
     wrong_secret[0] ^= 0x80;
     check(!tajimari::license::verify_serial(serial, wrong_secret, hwid, build_date, 0, data),
           "wrong secret rejects serial");
-    check((data.state & tajimari::license::SERIAL_STATE_FLAG_INVALID) != 0,
+    check((data.state & tajimari::license::kSerialInvalid) != 0,
           "wrong secret reports kSerialInvalid");
 
     std::string tampered = serial;
@@ -1534,11 +1534,11 @@ void test_license_and_runtime_config() {
     const std::string restricted = tajimari::license::create_serial(expired_spec, secret);
     check(!tajimari::license::verify_serial(restricted, secret, hwid, build_date, 10, data),
           "restricted serial rejected");
-    check((data.state & tajimari::license::SERIAL_STATE_FLAG_DATE_EXPIRED) != 0,
+    check((data.state & tajimari::license::kSerialExpired) != 0,
           "expired serial reports kSerialExpired");
-    check((data.state & tajimari::license::SERIAL_STATE_FLAG_MAX_BUILD_EXPIRED) != 0,
+    check((data.state & tajimari::license::kSerialBuildExpired) != 0,
           "max-build expired serial reports kSerialBuildExpired");
-    check((data.state & tajimari::license::SERIAL_STATE_FLAG_RUNNING_TIME_OVER) != 0,
+    check((data.state & tajimari::license::kSerialTimeLimitExceeded) != 0,
           "running-time serial reports kSerialTimeLimitExceeded");
 
     // Runtime config trailer round-trip.
