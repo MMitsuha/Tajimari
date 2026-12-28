@@ -52,9 +52,10 @@ std::vector<uint8_t> serialize_bundle(
     const std::vector<BundleEntry>& instruction_map = {});
 
 // Overwrites the executable user code sections (.text / __text) of an
-// on-disk target image with deterministic pseudo-random bytes, mirroring
-// VMProtect's destruction of virtualized original code. Non-user sections
-// (headers, stubs, imports, data, unwind metadata) are left untouched.
+// on-disk target image with deterministic pseudo-random bytes, erasing the
+// original native code once it has been virtualized into TJVM bytecode.
+// Non-user sections (headers, stubs, imports, data, unwind metadata) are left
+// untouched.
 void scrub_user_code(
     std::span<uint8_t> target, const binary::BinaryInfo& info, uint64_t seed,
     std::span<const std::pair<uint64_t, uint64_t>> preserved_ranges = {});
