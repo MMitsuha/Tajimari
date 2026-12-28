@@ -1,9 +1,10 @@
-// Tajimari SDK: VMProtect-compatible runtime API and SDK protection markers.
+// Tajimari SDK: native runtime protection API, markers, licensing, and virtual
+// files.
 //
 // SDK functions are compiled into a dedicated (non-virtualized) code section
 // and forward to the protected shell's runtime when the image is running
 // under Tajimari's target VM. In an unprotected build they remain safe no-op
-// / local implementations.
+// or local fallback implementations.
 #pragma once
 
 #include <stddef.h>
@@ -52,79 +53,79 @@ enum TajimariSdkOpcode {
 };
 
 // Protection markers -------------------------------------------------------
-void VMProtectBegin(const char* name);
-void VMProtectBeginVirtualization(const char* name);
-void VMProtectBeginMutation(const char* name);
-void VMProtectBeginUltra(const char* name);
-void VMProtectBeginVirtualizationLockByKey(const char* name);
-void VMProtectBeginUltraLockByKey(const char* name);
-void VMProtectEnd(void);
+void TajimariBegin(const char* name);
+void TajimariBeginVirtualization(const char* name);
+void TajimariBeginMutation(const char* name);
+void TajimariBeginUltra(const char* name);
+void TajimariBeginVirtualizationLockByKey(const char* name);
+void TajimariBeginUltraLockByKey(const char* name);
+void TajimariEnd(void);
 
 // Utility API --------------------------------------------------------------
-int VMProtectIsProtected(void);
-int VMProtectIsDebuggerPresent(int check_kernel);
-int VMProtectIsVirtualMachinePresent(void);
-int VMProtectIsValidImageCRC(void);
-const char* VMProtectDecryptStringA(const char* value);
-const TAJIMARI_SDK_WCHAR* VMProtectDecryptStringW(const TAJIMARI_SDK_WCHAR* value);
-int VMProtectFreeString(void* value);
+int TajimariIsProtected(void);
+int TajimariIsDebuggerPresent(int check_kernel);
+int TajimariIsVirtualMachinePresent(void);
+int TajimariIsValidImageCRC(void);
+const char* TajimariDecryptStringA(const char* value);
+const TAJIMARI_SDK_WCHAR* TajimariDecryptStringW(const TAJIMARI_SDK_WCHAR* value);
+int TajimariFreeString(void* value);
 
 // Licensing API ------------------------------------------------------------
-enum VMProtectSerialStateFlags {
-    SERIAL_STATE_SUCCESS = 0,
-    SERIAL_STATE_FLAG_CORRUPTED = 0x00000001,
-    SERIAL_STATE_FLAG_INVALID = 0x00000002,
-    SERIAL_STATE_FLAG_BLACKLISTED = 0x00000004,
-    SERIAL_STATE_FLAG_DATE_EXPIRED = 0x00000008,
-    SERIAL_STATE_FLAG_RUNNING_TIME_OVER = 0x00000010,
-    SERIAL_STATE_FLAG_BAD_HWID = 0x00000020,
-    SERIAL_STATE_FLAG_MAX_BUILD_EXPIRED = 0x00000040
+enum TajimariSerialState {
+    TAJIMARI_SERIAL_OK = 0,
+    TAJIMARI_SERIAL_CORRUPTED = 0x00000001,
+    TAJIMARI_SERIAL_INVALID = 0x00000002,
+    TAJIMARI_SERIAL_REVOKED = 0x00000004,
+    TAJIMARI_SERIAL_EXPIRED = 0x00000008,
+    TAJIMARI_SERIAL_TIME_LIMIT_EXCEEDED = 0x00000010,
+    TAJIMARI_SERIAL_HWID_MISMATCH = 0x00000020,
+    TAJIMARI_SERIAL_BUILD_EXPIRED = 0x00000040
 };
 
 #pragma pack(push, 1)
 typedef struct {
-    unsigned short wYear;
-    unsigned char bMonth;
-    unsigned char bDay;
-} VMProtectDate;
+    unsigned short year;
+    unsigned char month;
+    unsigned char day;
+} TajimariDate;
 
 typedef struct {
-    int nState;
-    TAJIMARI_SDK_WCHAR wUserName[256];
-    TAJIMARI_SDK_WCHAR wEMail[256];
-    VMProtectDate dtExpire;
-    VMProtectDate dtMaxBuild;
-    int bRunningTime;
-    unsigned char nUserDataLength;
-    unsigned char bUserData[255];
-} VMProtectSerialNumberData;
+    int state;
+    TAJIMARI_SDK_WCHAR user_name[256];
+    TAJIMARI_SDK_WCHAR email[256];
+    TajimariDate expire;
+    TajimariDate max_build;
+    int running_time;
+    unsigned char user_data_length;
+    unsigned char user_data[255];
+} TajimariSerialNumberData;
 #pragma pack(pop)
 
-int VMProtectSetSerialNumber(const char* serial);
-int VMProtectGetSerialNumberState(void);
-int VMProtectGetSerialNumberData(VMProtectSerialNumberData* data, int size);
-int VMProtectGetCurrentHWID(char* hwid, int size);
+int TajimariSetSerialNumber(const char* serial);
+int TajimariGetSerialNumberState(void);
+int TajimariGetSerialNumberData(TajimariSerialNumberData* data, int size);
+int TajimariGetCurrentHWID(char* hwid, int size);
 
-enum VMProtectActivationFlags {
-    ACTIVATION_OK = 0,
-    ACTIVATION_SMALL_BUFFER = 1,
-    ACTIVATION_NO_CONNECTION = 2,
-    ACTIVATION_BAD_REPLY = 3,
-    ACTIVATION_BANNED = 4,
-    ACTIVATION_CORRUPTED = 5,
-    ACTIVATION_BAD_CODE = 6,
-    ACTIVATION_ALREADY_USED = 7,
-    ACTIVATION_SERIAL_UNKNOWN = 8,
-    ACTIVATION_EXPIRED = 9,
-    ACTIVATION_NOT_AVAILABLE = 10
+enum TajimariActivationStatus {
+    TAJIMARI_ACTIVATION_OK = 0,
+    TAJIMARI_ACTIVATION_SMALL_BUFFER = 1,
+    TAJIMARI_ACTIVATION_NO_CONNECTION = 2,
+    TAJIMARI_ACTIVATION_BAD_REPLY = 3,
+    TAJIMARI_ACTIVATION_BANNED = 4,
+    TAJIMARI_ACTIVATION_CORRUPTED = 5,
+    TAJIMARI_ACTIVATION_BAD_CODE = 6,
+    TAJIMARI_ACTIVATION_ALREADY_USED = 7,
+    TAJIMARI_ACTIVATION_SERIAL_UNKNOWN = 8,
+    TAJIMARI_ACTIVATION_EXPIRED = 9,
+    TAJIMARI_ACTIVATION_NOT_AVAILABLE = 10
 };
 
-int VMProtectActivateLicense(const char* code, char* serial, int size);
-int VMProtectDeactivateLicense(const char* serial);
-int VMProtectGetOfflineActivationString(const char* code, char* buf, int size);
-int VMProtectGetOfflineDeactivationString(const char* serial, char* buf, int size);
+int TajimariActivateLicense(const char* code, char* serial, int size);
+int TajimariDeactivateLicense(const char* serial);
+int TajimariGetOfflineActivationString(const char* code, char* buf, int size);
+int TajimariGetOfflineDeactivationString(const char* serial, char* buf, int size);
 
-// Virtual files API (Tajimari extension) -----------------------------------
+// Virtual files API --------------------------------------------------------
 int TajimariGetVirtualFileCount(void);
 const char* TajimariGetVirtualFileName(int index);
 int TajimariGetVirtualFile(const char* name, const void** data, size_t* size);
@@ -140,16 +141,15 @@ const TAJIMARI_SDK_WCHAR* tajimari_sdk_decrypt_encoded_w(
 #endif
 
 // Compile-time encrypted string literals ----------------------------------
-// VMProtectDecryptStringA("literal") / VMProtectDecryptStringW(u"literal")
+// TajimariDecryptStringA("literal") / TajimariDecryptStringW(u"literal")
 // encrypt the literal at compile time; only ciphertext is materialized in the
 // binary and a heap copy is decrypted on demand. Release it with
-// VMProtectFreeString(). For non-literal pointers use
-// (VMProtectDecryptStringA)(pointer) to bypass the macro.
+// TajimariFreeString(). For non-literal pointers use
+// (TajimariDecryptStringA)(pointer) to bypass the macro.
 #if defined(__cplusplus) &&                                                 \
     (__cplusplus >= 202002L ||                                              \
      (defined(_MSVC_LANG) && _MSVC_LANG >= 202002L)) &&                     \
     !defined(TAJIMARI_SDK_IMPLEMENTATION)
-#include <array>
 namespace tajimari_sdk_detail {
 
 constexpr unsigned char literal_mask(size_t index, size_t length) {
@@ -158,82 +158,68 @@ constexpr unsigned char literal_mask(size_t index, size_t length) {
         static_cast<unsigned char>(length * 0x3DU));
 }
 
-template <size_t N>
-struct FixedString {
-    char data[N];
-    consteval explicit FixedString(const char (&literal)[N]) {
+template <typename CharT, size_t N>
+struct FixedLiteral {
+    CharT data[N];
+    consteval explicit FixedLiteral(const CharT (&literal)[N]) {
         for (size_t i = 0; i < N; ++i) {
             data[i] = literal[i];
         }
     }
 };
-template <size_t N>
-FixedString(const char (&)[N]) -> FixedString<N>;
-
-template <size_t N>
-struct FixedWString {
-    char16_t data[N];
-    consteval explicit FixedWString(const char16_t (&literal)[N]) {
-        for (size_t i = 0; i < N; ++i) {
-            data[i] = literal[i];
-        }
-    }
-};
-template <size_t N>
-FixedWString(const char16_t (&)[N]) -> FixedWString<N>;
+template <typename CharT, size_t N>
+FixedLiteral(const CharT (&)[N]) -> FixedLiteral<CharT, N>;
 
 template <size_t N>
 struct ByteBlob {
     unsigned char data[N];
 };
 
-template <FixedString S>
-constexpr ByteBlob<sizeof(S.data)> encrypt_string_bytes() {
-    ByteBlob<sizeof(S.data)> bytes{};
-    for (size_t i = 0; i < sizeof(S.data); ++i) {
-        bytes.data[i] = static_cast<unsigned char>(
-            static_cast<unsigned char>(S.data[i]) ^
-            literal_mask(i, sizeof(S.data)));
-    }
-    return bytes;
-}
-
-template <FixedWString S>
-constexpr ByteBlob<(sizeof(S.data) / sizeof(S.data[0])) * 2>
-encrypt_wide_string_bytes() {
-    constexpr size_t count = sizeof(S.data) / sizeof(S.data[0]);
-    ByteBlob<count * 2> bytes{};
+template <FixedLiteral S>
+constexpr auto encrypt_literal_bytes() {
+    constexpr size_t elem_size = sizeof(S.data[0]);
+    constexpr size_t count = sizeof(S.data) / elem_size;
+    constexpr size_t total = count * elem_size;
+    ByteBlob<total> bytes{};
     for (size_t i = 0; i < count; ++i) {
-        uint16_t value = static_cast<uint16_t>(S.data[i]);
-        bytes.data[i * 2] = static_cast<unsigned char>(value & 0xFFU);
-        bytes.data[i * 2 + 1] = static_cast<unsigned char>(value >> 8);
+        if constexpr (elem_size == 1) {
+            bytes.data[i] = static_cast<unsigned char>(S.data[i]);
+        } else {
+            uint16_t value = static_cast<uint16_t>(S.data[i]);
+            bytes.data[i * 2] = static_cast<unsigned char>(value & 0xFFU);
+            bytes.data[i * 2 + 1] = static_cast<unsigned char>(value >> 8);
+        }
     }
-    for (size_t i = 0; i < count * 2; ++i) {
-        bytes.data[i] ^= literal_mask(i, count * 2);
+    for (size_t i = 0; i < total; ++i) {
+        bytes.data[i] ^= literal_mask(i, total);
     }
     return bytes;
 }
 
-template <FixedString S>
+template <FixedLiteral S>
 TAJIMARI_SDK_SECTION static const char* decrypt_a_literal() {
-    static constexpr auto encrypted = encrypt_string_bytes<S>();
+    static_assert(sizeof(S.data[0]) == 1,
+                  "TajimariDecryptStringA requires a narrow string literal");
+    static constexpr auto encrypted = encrypt_literal_bytes<S>();
     return tajimari_sdk_decrypt_encoded_a(encrypted.data,
                                           sizeof(encrypted.data));
 }
 
-template <FixedWString S>
+template <FixedLiteral S>
 TAJIMARI_SDK_SECTION static const TAJIMARI_SDK_WCHAR* decrypt_w_literal() {
-    static constexpr auto encrypted = encrypt_wide_string_bytes<S>();
+    static_assert(sizeof(S.data[0]) == 2,
+                  "TajimariDecryptStringW requires a UTF-16 u\"...\" literal");
+    static constexpr auto encrypted = encrypt_literal_bytes<S>();
     return tajimari_sdk_decrypt_encoded_w(encrypted.data,
                                           sizeof(encrypted.data));
 }
 
 }  // namespace tajimari_sdk_detail
 
-#define VMProtectDecryptStringA(value)                                      \
+#define TajimariDecryptStringA(value)                                       \
     (::tajimari_sdk_detail::decrypt_a_literal<                              \
-        ::tajimari_sdk_detail::FixedString{value}>())
-#define VMProtectDecryptStringW(value)                                      \
+        ::tajimari_sdk_detail::FixedLiteral{value}>())
+#define TajimariDecryptStringW(value)                                       \
     (::tajimari_sdk_detail::decrypt_w_literal<                              \
-        ::tajimari_sdk_detail::FixedWString{value}>())
+        ::tajimari_sdk_detail::FixedLiteral{value}>())
 #endif

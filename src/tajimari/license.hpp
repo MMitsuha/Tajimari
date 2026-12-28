@@ -10,15 +10,15 @@
 
 namespace tajimari::license {
 
-// Serial state flags matching VMProtect's VMProtectSerialStateFlags values.
-constexpr int SERIAL_STATE_SUCCESS = 0;
-constexpr int SERIAL_STATE_FLAG_CORRUPTED = 0x00000001;
-constexpr int SERIAL_STATE_FLAG_INVALID = 0x00000002;
-constexpr int SERIAL_STATE_FLAG_BLACKLISTED = 0x00000004;
-constexpr int SERIAL_STATE_FLAG_DATE_EXPIRED = 0x00000008;
-constexpr int SERIAL_STATE_FLAG_RUNNING_TIME_OVER = 0x00000010;
-constexpr int SERIAL_STATE_FLAG_BAD_HWID = 0x00000020;
-constexpr int SERIAL_STATE_FLAG_MAX_BUILD_EXPIRED = 0x00000040;
+// Serial state flags matching TajimariSerialState values in tajimari_sdk.h.
+constexpr int kSerialOk = 0;
+constexpr int kSerialCorrupted = 0x00000001;
+constexpr int kSerialInvalid = 0x00000002;
+constexpr int kSerialRevoked = 0x00000004;
+constexpr int kSerialExpired = 0x00000008;
+constexpr int kSerialTimeLimitExceeded = 0x00000010;
+constexpr int kSerialHwidMismatch = 0x00000020;
+constexpr int kSerialBuildExpired = 0x00000040;
 
 struct Date {
     uint16_t year = 0;
@@ -30,7 +30,7 @@ bool date_is_set(const Date& date);
 Date current_date();
 
 struct SerialData {
-    int state = SERIAL_STATE_FLAG_INVALID;
+    int state = kSerialInvalid;
     std::string user_name;
     std::string email;
     Date expire;
@@ -59,7 +59,7 @@ std::string create_serial_ed25519(const SerialSpec& spec,
                                   const ed25519::Seed& seed);
 
 // Verifies the serial signature and runtime constraints. Returns true only
-// when `out.state == SERIAL_STATE_SUCCESS`.
+// when `out.state == kSerialOk`.
 bool verify_serial(const std::string& serial,
                    std::span<const uint8_t> secret,
                    const std::string& current_hwid,
