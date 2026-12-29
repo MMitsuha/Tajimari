@@ -34,6 +34,7 @@
 #include <sys/sysctl.h>
 #else
 #include <link.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #endif
 #endif
@@ -96,9 +97,10 @@ std::string canonical_path(const std::string& path, bool weakly = false) {
 
 int fork_exec_wait(const char* path, char* const argv[],
                    bool silence_output, const char* context) {
+    (void)context;
     const pid_t pid = ::fork();
     if (pid < 0) {
-        throw Error(std::string("fork failed") + context);
+        throw Error(TAJIMARI_MSG(std::string("fork failed") + context));
     }
     if (pid == 0) {
         if (silence_output) {
@@ -115,7 +117,7 @@ int fork_exec_wait(const char* path, char* const argv[],
     int status = 0;
     while (::waitpid(pid, &status, 0) < 0) {
         if (errno != EINTR) {
-            throw Error(std::string("waitpid failed") + context);
+            throw Error(TAJIMARI_MSG(std::string("waitpid failed") + context));
         }
     }
     return status;
@@ -337,12 +339,12 @@ std::string executable_path(const std::string& fallback) {
 std::vector<uint8_t> read_file(const std::string& path) {
     std::ifstream input(path, std::ios::binary);
     if (!input) {
-        throw Error("cannot open file: " + path);
+        throw Error(TAJIMARI_MSG("cannot open file: " + path));
     }
     input.seekg(0, std::ios::end);
     const std::streamoff length = input.tellg();
     if (length < 0) {
-        throw Error("cannot determine file size: " + path);
+        throw Error(TAJIMARI_MSG("cannot determine file size: " + path));
     }
     input.seekg(0, std::ios::beg);
 
@@ -350,7 +352,7 @@ std::vector<uint8_t> read_file(const std::string& path) {
     if (length > 0) {
         input.read(reinterpret_cast<char*>(bytes.data()), length);
         if (!input) {
-            throw Error("failed to read file: " + path);
+            throw Error(TAJIMARI_MSG("failed to read file: " + path));
         }
     }
     return bytes;
@@ -359,14 +361,14 @@ std::vector<uint8_t> read_file(const std::string& path) {
 void write_file(const std::string& path, std::span<const uint8_t> bytes) {
     std::ofstream output(path, std::ios::binary | std::ios::trunc);
     if (!output) {
-        throw Error("cannot create file: " + path);
+        throw Error(TAJIMARI_MSG("cannot create file: " + path));
     }
     if (!bytes.empty()) {
         output.write(reinterpret_cast<const char*>(bytes.data()),
                      static_cast<std::streamsize>(bytes.size()));
     }
     if (!output) {
-        throw Error("failed to write file: " + path);
+        throw Error(TAJIMARI_MSG("failed to write file: " + path));
     }
 }
 
@@ -375,7 +377,7 @@ void make_executable(const std::string& path) {
     (void)path;
 #else
     if (::chmod(path.c_str(), 0755) != 0) {
-        throw Error("cannot mark executable: " + path);
+        throw Error(TAJIMARI_MSG("cannot mark executable: " + path));
     }
 #endif
 }
@@ -384,7 +386,7 @@ std::string make_temp_directory() {
     const std::filesystem::path base = std::filesystem::temp_directory_path();
     for (int attempt = 0; attempt < 32; ++attempt) {
         const std::filesystem::path candidate =
-            base / ("tajimari-" + hex_u64(random_u64()) + "-" + hex_u64(random_u64()));
+            base / ("rt-" + hex_u64(random_u64()) + "-" + hex_u64(random_u64()));
         std::error_code error;
         if (std::filesystem::create_directory(candidate, error)) {
             return candidate.string();
@@ -395,14 +397,144 @@ std::string make_temp_directory() {
 
 LoadedImage load_image(const std::string& path, uint64_t target_image_base) {
 #ifdef _WIN32
+    // Manual PE64 mapper for Windows Target VM executables: maps headers and
+    // sections into VirtualAlloc memory, applies IMAGE_DIRECTORY_ENTRY_BASERELOC
+    // fixups, resolves IMAGE_DIRECTORY_ENTRY_IMPORT via LoadLibraryA /
+    // GetProcAddress, and applies per-section page protections without relying
+    // on LoadLibraryW executing scrubbed CRT entrypoints.
+    try {
+        const std::vector<uint8_t> raw = read_file(path);
+        if (raw.size() >= 0x100 && raw[0] == 'M' && raw[1] == 'Z') {
+            const uint32_t nt_off = read_u32(raw, 0x3C, "PE e_lfanew");
+            if (nt_off + 0x108 <= raw.size() &&
+                read_u32(raw, nt_off, "PE sig") == 0x00004550U &&
+                read_u16(raw, nt_off + 24, "PE opt magic") == 0x20BU) {
+                const uint16_t chars = read_u16(raw, nt_off + 22, "PE chars");
+                const bool is_dll = (chars & 0x2000U) != 0;
+                if (!is_dll) {
+                    const uint16_t num_secs = read_u16(raw, nt_off + 6, "PE secs");
+                    const uint16_t opt_sz = read_u16(raw, nt_off + 20, "PE opt sz");
+                    const uint64_t img_base = read_u64(raw, nt_off + 24 + 24, "PE base");
+                    const uint32_t img_size = read_u32(raw, nt_off + 24 + 56, "PE img sz");
+                    const uint32_t hdr_size = read_u32(raw, nt_off + 24 + 60, "PE hdr sz");
+                    void* base = VirtualAlloc(nullptr, img_size,
+                                              MEM_RESERVE | MEM_COMMIT,
+                                              PAGE_READWRITE);
+                    if (base != nullptr) {
+                        auto* dst = static_cast<uint8_t*>(base);
+                        std::memcpy(dst, raw.data(),
+                                    std::min<size_t>(hdr_size, raw.size()));
+                        const size_t sec_table = nt_off + 24 + opt_sz;
+                        for (uint16_t s = 0; s < num_secs; ++s) {
+                            const size_t sh = sec_table + static_cast<size_t>(s) * 40;
+                            if (sh + 40 > raw.size()) break;
+                            const uint32_t va = read_u32(raw, sh + 12, "sec va");
+                            const uint32_t raw_sz = read_u32(raw, sh + 16, "sec rsz");
+                            const uint32_t raw_off = read_u32(raw, sh + 20, "sec roff");
+                            if (raw_sz > 0 && raw_off + raw_sz <= raw.size() &&
+                                va + raw_sz <= img_size) {
+                                std::memcpy(dst + va, raw.data() + raw_off, raw_sz);
+                            }
+                        }
+                        const uint64_t host_base = reinterpret_cast<uint64_t>(base);
+                        // Apply base relocations (DIR64 / HIGHLOW).
+                        const uint32_t num_dirs =
+                            read_u32(raw, nt_off + 24 + 108, "PE dirs");
+                        if (num_dirs > 5) {
+                            const uint32_t rel_rva = read_u32(raw, nt_off + 24 + 152, "rel rva");
+                            const uint32_t rel_sz = read_u32(raw, nt_off + 24 + 156, "rel sz");
+                            const int64_t delta =
+                                static_cast<int64_t>(host_base) - static_cast<int64_t>(img_base);
+                            if (rel_rva != 0 && rel_sz != 0 && delta != 0 &&
+                                rel_rva + rel_sz <= img_size) {
+                                size_t cur = rel_rva;
+                                const size_t rel_end = rel_rva + rel_sz;
+                                while (cur + 8 <= rel_end) {
+                                    const uint32_t page = read_u32(std::span(dst, img_size), cur);
+                                    const uint32_t bsz = read_u32(std::span(dst, img_size), cur + 4);
+                                    if (bsz < 8 || cur + bsz > rel_end) break;
+                                    for (size_t i = 0; i < (bsz - 8) / 2; ++i) {
+                                        const uint16_t e = read_u16(std::span(dst, img_size), cur + 8 + i * 2);
+                                        const uint16_t ty = e >> 12;
+                                        const uint32_t off = page + (e & 0xFFFU);
+                                        if (ty == 10U && off + 8 <= img_size) {
+                                            uint64_t v = 0;
+                                            std::memcpy(&v, dst + off, 8);
+                                            v = static_cast<uint64_t>(static_cast<int64_t>(v) + delta);
+                                            std::memcpy(dst + off, &v, 8);
+                                        }
+                                    }
+                                    cur += bsz;
+                                }
+                            }
+                        }
+                        // Bind PE imports (DataDirectory[1]).
+                        if (num_dirs > 1) {
+                            const uint32_t imp_rva = read_u32(raw, nt_off + 24 + 120, "imp rva");
+                            if (imp_rva != 0 && imp_rva + 20 <= img_size) {
+                                for (size_t d = imp_rva; d + 20 <= img_size; d += 20) {
+                                    const uint32_t orig_ft = read_u32(std::span(dst, img_size), d);
+                                    const uint32_t name_rva = read_u32(std::span(dst, img_size), d + 12);
+                                    const uint32_t ft = read_u32(std::span(dst, img_size), d + 16);
+                                    if (name_rva == 0 || ft == 0) break;
+                                    HMODULE dll = LoadLibraryA(reinterpret_cast<const char*>(dst + name_rva));
+                                    if (dll == nullptr) continue;
+                                    size_t src_t = (orig_ft != 0 ? orig_ft : ft);
+                                    size_t dst_t = ft;
+                                    while (src_t + 8 <= img_size && dst_t + 8 <= img_size) {
+                                        uint64_t thunk = 0;
+                                        std::memcpy(&thunk, dst + src_t, 8);
+                                        if (thunk == 0) break;
+                                        FARPROC proc = nullptr;
+                                        if ((thunk & (1ULL << 63)) != 0) {
+                                            proc = GetProcAddress(dll, MAKEINTRESOURCEA(thunk & 0xFFFFU));
+                                        } else if (thunk + 2 < img_size) {
+                                            proc = GetProcAddress(
+                                                dll, reinterpret_cast<const char*>(dst + thunk + 2));
+                                        }
+                                        uint64_t fn_addr = reinterpret_cast<uint64_t>(proc);
+                                        std::memcpy(dst + dst_t, &fn_addr, 8);
+                                        src_t += 8;
+                                        dst_t += 8;
+                                    }
+                                }
+                            }
+                        }
+                        // Apply final section protections.
+                        for (uint16_t s = 0; s < num_secs; ++s) {
+                            const size_t sh = sec_table + static_cast<size_t>(s) * 40;
+                            if (sh + 40 > raw.size()) break;
+                            const uint32_t vsz = read_u32(raw, sh + 8, "sec vsz");
+                            const uint32_t va = read_u32(raw, sh + 12, "sec va");
+                            const uint32_t sf = read_u32(raw, sh + 36, "sec flags");
+                            if (vsz == 0 || va + vsz > img_size) continue;
+                            const bool x = (sf & 0x20000000U) != 0;
+                            const bool r = (sf & 0x40000000U) != 0;
+                            const bool w = (sf & 0x80000000U) != 0;
+                            DWORD prot = PAGE_READONLY;
+                            if (x && w) prot = PAGE_EXECUTE_READWRITE;
+                            else if (x) prot = PAGE_EXECUTE_READ;
+                            else if (w) prot = PAGE_READWRITE;
+                            else if (!r) prot = PAGE_NOACCESS;
+                            DWORD prev = 0;
+                            VirtualProtect(dst + va, vsz, prot, &prev);
+                        }
+                        FlushInstructionCache(GetCurrentProcess(), base, img_size);
+                        return LoadedImage{base, host_base, true};
+                    }
+                }
+            }
+        }
+    } catch (...) {
+    }
     (void)target_image_base;
     HMODULE module = LoadLibraryW(to_wide(path).c_str());
     if (module == nullptr) {
-        throw Error("failed to load target image (Windows error " +
-                    std::to_string(GetLastError()) + ")");
+        throw Error(TAJIMARI_MSG("failed to load target image (Windows error " +
+                    std::to_string(GetLastError()) + ")"));
     }
     return LoadedImage{reinterpret_cast<void*>(module),
-                       reinterpret_cast<uint64_t>(module)};
+                       reinterpret_cast<uint64_t>(module), false};
 #else
     const std::string wanted = canonical_path(path);
 #if defined(__linux__)
@@ -410,9 +542,13 @@ LoadedImage load_image(const std::string& path, uint64_t target_image_base) {
 #endif
     void* handle = ::dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (handle == nullptr) {
+#ifdef TAJIMARI_STUB_BUILD
+        throw Error("");
+#else
         const char* message = ::dlerror();
         throw Error(std::string("failed to load target image: ") +
                     (message ? message : "dlopen error"));
+#endif
     }
 
     uint64_t host_base = 0;
@@ -463,12 +599,86 @@ LoadedImage load_image(const std::string& path, uint64_t target_image_base) {
 #endif
 }
 
+LoadedImage load_image_from_memory(std::span<const uint8_t> image_bytes,
+                                   uint64_t target_image_base) {
+#if defined(__linux__)
+    if (image_bytes.empty()) return {};
+#if defined(SYS_memfd_create)
+    const int fd = static_cast<int>(::syscall(SYS_memfd_create, "", 1U /*MFD_CLOEXEC*/));
+    if (fd < 0) return {};
+    std::vector<uint8_t> mutable_bytes(image_bytes.begin(), image_bytes.end());
+    // Clear DF_1_PIE in memory before writing to memfd so glibc dlopen accepts PIE.
+    if (mutable_bytes.size() >= 64 && mutable_bytes[0] == 0x7F &&
+        mutable_bytes[1] == 'E' && mutable_bytes[2] == 'L' &&
+        mutable_bytes[3] == 'F' && mutable_bytes[4] == 2 &&
+        mutable_bytes[5] == 1) {
+        const uint64_t phoff = read_u64(mutable_bytes, 32, "e_phoff");
+        const uint16_t phentsize = read_u16(mutable_bytes, 54, "e_phentsize");
+        const uint16_t phnum = read_u16(mutable_bytes, 56, "e_phnum");
+        if (phentsize >= 56 &&
+            phoff + static_cast<uint64_t>(phentsize) * phnum <= mutable_bytes.size()) {
+            for (uint16_t i = 0; i < phnum; ++i) {
+                const size_t at = static_cast<size_t>(phoff + i * phentsize);
+                if (read_u32(mutable_bytes, at, "p_type") == 2U /*PT_DYNAMIC*/) {
+                    const uint64_t doff = read_u64(mutable_bytes, at + 8, "p_offset");
+                    const uint64_t dsz = read_u64(mutable_bytes, at + 32, "p_filesz");
+                    if (doff + dsz <= mutable_bytes.size()) {
+                        for (uint64_t p = 0; p + 16 <= dsz; p += 16) {
+                            const uint64_t tag = read_u64(mutable_bytes, static_cast<size_t>(doff + p), "d_tag");
+                            if (tag == 0) break;
+                            if (tag == 0x6ffffffbULL /*DT_FLAGS_1*/) {
+                                uint64_t val = read_u64(mutable_bytes, static_cast<size_t>(doff + p + 8), "d_val");
+                                val &= ~0x08000000ULL;  // clear DF_1_PIE
+                                std::memcpy(mutable_bytes.data() + doff + p + 8, &val, 8);
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    size_t written = 0;
+    while (written < mutable_bytes.size()) {
+        const ssize_t n = ::write(fd, mutable_bytes.data() + written,
+                                  mutable_bytes.size() - written);
+        if (n <= 0) {
+            ::close(fd);
+            return {};
+        }
+        written += static_cast<size_t>(n);
+    }
+    const std::string fd_path = "/proc/self/fd/" + std::to_string(fd);
+    LoadedImage loaded{};
+    try {
+        loaded = load_image(fd_path, target_image_base);
+    } catch (...) {
+        loaded = {};
+    }
+    ::close(fd);
+    return loaded;
+#else
+    (void)image_bytes;
+    (void)target_image_base;
+    return {};
+#endif
+#else
+    (void)image_bytes;
+    (void)target_image_base;
+    return {};
+#endif
+}
+
 void unload_image(LoadedImage& image) {
     if (image.handle == nullptr) {
         return;
     }
 #ifdef _WIN32
-    FreeLibrary(reinterpret_cast<HMODULE>(image.handle));
+    if (image.manually_mapped) {
+        VirtualFree(image.handle, 0, MEM_RELEASE);
+    } else {
+        FreeLibrary(reinterpret_cast<HMODULE>(image.handle));
+    }
 #else
     ::dlclose(image.handle);
 #endif
@@ -518,8 +728,8 @@ int spawn_process(const std::string& executable_path,
     if (!CreateProcessW(application.c_str(), command_line.data(),
                         nullptr, nullptr, inherit_handles, 0, nullptr, nullptr,
                         &startup, &process)) {
-        throw Error("failed to start payload executable (Windows error " +
-                    std::to_string(GetLastError()) + ")");
+        throw Error(TAJIMARI_MSG("failed to start payload executable (Windows error " +
+                    std::to_string(GetLastError()) + ")"));
     }
 
     const DWORD wait_result = WaitForSingleObject(process.hProcess, INFINITE);
@@ -555,21 +765,28 @@ int spawn_process(const std::string& executable_path,
 #endif
 }
 
-void ad_hoc_sign(const std::string& path) {
+void ad_hoc_sign(const std::string& path, const std::string& identifier) {
 #if defined(__APPLE__)
-    char* const args[] = {
+    std::vector<char*> args = {
         const_cast<char*>("/usr/bin/codesign"),
         const_cast<char*>("--force"),
         const_cast<char*>("--sign"),
         const_cast<char*>("-"),
-        const_cast<char*>(path.c_str()),
-        nullptr};
-    const int status = fork_exec_wait(args[0], args, true, " while signing payload");
+    };
+    if (!identifier.empty()) {
+        args.push_back(const_cast<char*>("--identifier"));
+        args.push_back(const_cast<char*>(identifier.c_str()));
+    }
+    args.push_back(const_cast<char*>(path.c_str()));
+    args.push_back(nullptr);
+    const int status = fork_exec_wait(args[0], args.data(), true,
+                                      TAJIMARI_MSG(" while signing payload"));
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         throw Error("failed to ad-hoc sign temporary payload");
     }
 #else
     (void)path;
+    (void)identifier;
 #endif
 }
 
@@ -887,7 +1104,7 @@ std::string hardware_identifier() {
         }
     }
 #endif
-    return raw.empty() ? "tajimari-unknown-host" : raw;
+    return raw.empty() ? std::string("unknown-host") : raw;
 }
 
 bool virtual_machine_present() {

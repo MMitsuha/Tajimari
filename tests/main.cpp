@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <initializer_list>
 #include <iostream>
 #include <span>
@@ -21,9 +22,15 @@
 #include "tajimari/binary.hpp"
 #include "tajimari/compress.hpp"
 #include "tajimari/crypto.hpp"
+#include "tajimari/ed25519.hpp"
+#include "tajimari/injector.hpp"
 #include "tajimari/license.hpp"
+#include "tajimari/mutator.hpp"
+#include "tajimari/packager.hpp"
 #include "tajimari/platform.hpp"
+#include "tajimari/project.hpp"
 #include "tajimari/runtime_config.hpp"
+#include "tajimari/symbols.hpp"
 #include "tajimari/targetvm.hpp"
 #include "tajimari/vm.hpp"
 
@@ -2014,6 +2021,700 @@ void test_platform_memory_query() {
 #endif
 }
 
+void test_selective_virtualization() {
+    // 1. Symbol demangling (C++ Itanium ABI & plain C symbols).
+    check(tajimari::targetvm::demangle_symbol("_main") == "_main",
+          "plain C symbol left untouched by demangle_symbol");
+    check(tajimari::targetvm::demangle_symbol("plain") == "plain",
+          "unprefixed symbol left untouched by demangle_symbol");
+#if !defined(_WIN32)
+    check(tajimari::targetvm::demangle_symbol("_Z13fib_recursivei") == "fib_recursive(int)",
+          "demangle_symbol decodes Itanium C++ symbol");
+    check(tajimari::targetvm::demangle_symbol("__Z13fib_recursivei") == "fib_recursive(int)",
+          "demangle_symbol decodes Mach-O double-underscore C++ symbol");
+#endif
+
+    // 2. Mach-O symtab parses named FunctionSymbol entries.
+    {
+        auto macho_info = tajimari::binary::parse_binary(make_macho_import_fixture());
+        bool found_main = false;
+        for (const auto& sym : macho_info.functions) {
+            if (sym.name == "_main" && sym.address == 0x100000100ULL && sym.is_exported) {
+                found_main = true;
+            }
+        }
+        check(found_main, "Mach-O LC_SYMTAB populates named FunctionSymbol");
+    }
+
+    // 3. Function discovery, selective ARM64 translation, TJMB v3 round-trip, and selective scrub.
+    {
+        const auto code = arm64_words({
+            // main @ 0x1000 (16 bytes): movz x0, #5; bl +12 (0x1010); nop; ret
+            0xD28000A0U, 0x94000003U, 0xD503201FU, 0xD65F03C0U,
+            // helper @ 0x1010 (16 bytes): movz x0, #42; nop; nop; ret
+            0xD2800540U, 0xD503201FU, 0xD503201FU, 0xD65F03C0U,
+        });
+        auto info = make_synthetic_info(Arch::ARM_64, code, 0x1000);
+        info.functions.push_back({"_main", 0x1000, 16, true});
+        info.functions.push_back({"__Z6helperv", 0x1010, 16, true});
+        info.functions.push_back({"ltmp0", 0x1004, 4, false});
+
+        auto discovered = tajimari::targetvm::discover_functions(code, info);
+        check(discovered.size() == 2,
+              "discover_functions returns 2 real functions and skips ltmp local labels");
+        check(discovered[0].address == 0x1000 && discovered[0].size == 16 &&
+                  discovered[0].is_entry && discovered[0].can_hook_native,
+              "discovered main metadata");
+        check(discovered[1].address == 0x1010 && discovered[1].size == 16 &&
+                  !discovered[1].is_entry && discovered[1].can_hook_native &&
+                  discovered[1].name == "__Z6helperv",
+              "discovered helper metadata");
+
+        // Full translation produces backward-compatible TJMB v2.
+        auto full_tr = tajimari::targetvm::translate_entry(code, info, 77);
+        check(!full_tr.selective, "full translation is non-selective");
+        auto full_bundle = tajimari::targetvm::parse_bundle(full_tr.blob);
+        check(!full_bundle.selective && full_bundle.entries.size() == 2,
+              "full translation emits TJMB v2 bundle");
+        check(full_tr.blob.size() >= 6 && full_tr.blob[4] == 2 && full_tr.blob[5] == 0,
+              "full translation blob header version is 2");
+
+        // Selective translation of helper only (leaving main native) produces TJMB v3.
+        const uint64_t selected[] = {0x1010ULL};
+        auto sel_tr = tajimari::targetvm::translate_entry(code, info, 77, selected);
+        check(sel_tr.selective && sel_tr.functions.size() == 1 &&
+                  sel_tr.functions[0].image_offset == 0x10 &&
+                  sel_tr.functions[0].byte_size == 16 &&
+                  sel_tr.scrub_ranges.size() == 1 &&
+                  sel_tr.scrub_ranges[0].first == 0x10 &&
+                  sel_tr.scrub_ranges[0].second == 16,
+              "selective translation translates only helper and computes exact scrub range");
+        check(sel_tr.blob.size() >= 6 && sel_tr.blob[4] == 3 && sel_tr.blob[5] == 0,
+              "selective translation blob header version is 3");
+
+        auto sel_bundle = tajimari::targetvm::parse_bundle(sel_tr.blob);
+        check(sel_bundle.selective && sel_bundle.entries.size() == 1 &&
+                  sel_bundle.entries[0].image_offset == 0x10 &&
+                  sel_bundle.entries[0].byte_size == 16,
+              "TJMB v3 bundle round-trips selective flag and entry byte_size");
+        check(tajimari::vm::execute_from(sel_bundle.program, sel_bundle.entries[0].vm_entry,
+                                         {}, nullptr, 500) == 42,
+              "selectively virtualized helper executes to 42");
+
+        // Selective scrubbing overwrites helper while keeping main untouched.
+        auto scrubbed = code;
+        tajimari::targetvm::scrub_code_ranges(scrubbed, sel_tr.scrub_ranges, 999);
+        check(std::equal(code.begin(), code.begin() + 16, scrubbed.begin()),
+              "unselected main bytes remain intact after scrub_code_ranges");
+        check(!std::equal(code.begin() + 16, code.end(), scrubbed.begin() + 16),
+              "selected helper bytes are scrubbed by scrub_code_ranges");
+
+        // Selecting an unmapped address fails cleanly.
+        const uint64_t bad_selected[] = {0x9999ULL};
+        expect_throws([&] {
+            (void)tajimari::targetvm::translate_entry(code, info, 77, bad_selected);
+        }, "selecting non-existent function address throws");
+    }
+
+    // 4. Tail-branch from selected function to unselected native function (ARM64 + x86-64).
+    struct TailReturnBridge : tajimari::vm::NativeBridge {
+        uint64_t expected_offset = 0;
+        uint64_t return_value = 0;
+        mutable bool invoked = false;
+
+        void invoke(uint64_t host_address, std::vector<uint64_t>& registers) const override {
+            check(host_address == image_base + expected_offset,
+                  "tail-branch bridge called expected unselected function offset");
+            invoked = true;
+            registers[0] = return_value;
+        }
+    };
+
+    {
+        const auto arm_tail = arm64_words({
+            // fn_a @ 0x1000: b 0x1010 (+16 bytes); nop; nop; ret
+            0x14000004U, 0xD503201FU, 0xD503201FU, 0xD65F03C0U,
+            // fn_b @ 0x1010: movz x0, #99; nop; nop; ret
+            0xD2800C60U, 0xD503201FU, 0xD503201FU, 0xD65F03C0U,
+        });
+        auto info = make_synthetic_info(Arch::ARM_64, arm_tail, 0x1000);
+        info.functions.push_back({"fn_a", 0x1000, 16, true});
+        info.functions.push_back({"fn_b", 0x1010, 16, true});
+
+        const uint64_t selected[] = {0x1000ULL};
+        auto tr = tajimari::targetvm::translate_entry(arm_tail, info, 81, selected);
+        TailReturnBridge bridge;
+        bridge.image_base = info.image_base;
+        bridge.expected_offset = 0x10;
+        bridge.return_value = 99;
+        uint64_t out = tajimari::vm::execute_from(
+            tr.program, tr.entry_instruction, {}, nullptr, 1000, &bridge);
+        check(bridge.invoked && out == 99,
+              "ARM64 tail-branch exiting selected function invokes native bridge");
+    }
+
+    {
+        std::vector<uint8_t> x86_tail = {
+            // fn_a @ 0x1000 (16 bytes): jmp +11 (0x1010); 10x nop; ret
+            0xE9, 0x0B, 0x00, 0x00, 0x00,
+            0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xC3,
+            // fn_b @ 0x1010 (16 bytes): mov eax, 99; ret; 10x nop
+            0xB8, 99, 0, 0, 0, 0xC3,
+            0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        };
+        auto info = make_synthetic_info(Arch::X86_64, x86_tail, 0x1000);
+        info.functions.push_back({"fn_a", 0x1000, 16, true});
+        info.functions.push_back({"fn_b", 0x1010, 16, true});
+
+        const uint64_t selected[] = {0x1000ULL};
+        auto tr = tajimari::targetvm::translate_entry(x86_tail, info, 83, selected);
+        TailReturnBridge bridge;
+        bridge.image_base = info.image_base;
+        bridge.expected_offset = 0x10;
+        bridge.return_value = 99;
+        std::vector<uint64_t> regs(tr.program.register_count, 0);
+        regs[4] = 0x10000;  // synthetic RSP
+        uint64_t out = tajimari::vm::execute_from(
+            tr.program, tr.entry_instruction, regs, nullptr, 1000, &bridge);
+        check(bridge.invoked && out == 99,
+              "x86-64 tail-branch exiting selected function invokes native bridge");
+    }
+}
+
+void test_mutator_ultra_multivm_v4() {
+    // 1. ARM64 native code mutation (MBA, constant splitting, opaque predicates, relocs).
+    {
+        const auto code = arm64_words({
+            // fn @ 0x1000 (28 bytes):
+            // movz x0, #10; movz x1, #32; add x0, x0, x1; sub x0, x0, #2;
+            // eor x0, x0, #1; bl +16 (0x1024); ret
+            0xD2800140U, 0xD2800401U, 0x8B010000U, 0xD1000800U,
+            0xD2400000U, 0x94000004U, 0xD65F03C0U,
+        });
+        auto info = make_synthetic_info(Arch::ARM_64, code, 0x1000);
+        auto m1 = tajimari::mutator::mutate_native_function(code, info, 0x1000, code.size(), 101);
+        auto m2 = tajimari::mutator::mutate_native_function(code, info, 0x1000, code.size(), 101);
+        auto m3 = tajimari::mutator::mutate_native_function(code, info, 0x1000, code.size(), 202);
+        check(m1.code.size() > code.size(), "ARM64 mutator expands instruction stream");
+        check(m1.code == m2.code, "ARM64 mutator is deterministic for same seed");
+        check(m1.code != m3.code, "ARM64 mutator varies with different seed");
+        check(!m1.relocs.empty(), "ARM64 mutator emits relocations for BL target");
+
+        // Verify apply_mutated_relocs patches Abs64, Abs64Page, and Rel32 accurately.
+        std::vector<uint8_t> buf(32, 0);
+        const std::vector<tajimari::mutator::MutatedReloc> relocs = {
+            {0, tajimari::mutator::RelocKind::Abs64, 0x1234ULL},
+            {8, tajimari::mutator::RelocKind::Abs64Page, 0x2567ULL},
+            {16, tajimari::mutator::RelocKind::Rel32, 0x3000ULL},
+        };
+        tajimari::mutator::apply_mutated_relocs(buf, relocs, 0x100000000ULL, 0x100002000ULL);
+        uint64_t v0 = 0, v1 = 0;
+        int32_t v2 = 0;
+        std::memcpy(&v0, buf.data() + 0, 8);
+        std::memcpy(&v1, buf.data() + 8, 8);
+        std::memcpy(&v2, buf.data() + 16, 4);
+        check(v0 == 0x100001234ULL, "Abs64 reloc patched");
+        check(v1 == 0x100002000ULL, "Abs64Page reloc page-aligned");
+        check(v2 == static_cast<int32_t>(0x100003000LL - (0x100002000LL + 16 + 4)),
+              "Rel32 reloc patched");
+
+        // Out-of-bounds reloc throws cleanly.
+        const std::vector<tajimari::mutator::MutatedReloc> bad_reloc = {
+            {28, tajimari::mutator::RelocKind::Abs64, 0x100ULL},
+        };
+        expect_throws([&] {
+            tajimari::mutator::apply_mutated_relocs(buf, bad_reloc, 0x100000000ULL, 0x100002000ULL);
+        }, "out-of-bounds mutated reloc rejected");
+    }
+
+    // 2. x86-64 native code mutation (MBA, constant splitting, Rel32 CALL relocation).
+    {
+        std::vector<uint8_t> x86_fn = {
+            0xB8, 0x0A, 0x00, 0x00, 0x00,  // mov eax, 10
+            0x01, 0xC8,                    // add eax, ecx
+            0x29, 0xD0,                    // sub eax, edx
+            0x31, 0xD8,                    // xor eax, ebx
+            0xE8, 0x20, 0x00, 0x00, 0x00,  // call +0x20
+            0xC3,                          // ret
+        };
+        auto info = make_synthetic_info(Arch::X86_64, x86_fn, 0x1000);
+        auto m1 = tajimari::mutator::mutate_native_function(x86_fn, info, 0x1000, x86_fn.size(), 303);
+        auto m2 = tajimari::mutator::mutate_native_function(x86_fn, info, 0x1000, x86_fn.size(), 404);
+        check(m1.code.size() > x86_fn.size(), "x86-64 mutator expands instruction stream");
+        check(m1.code != m2.code, "x86-64 mutator varies with seed");
+        bool has_call_reloc = false;
+        for (const auto& r : m1.relocs) {
+            if (r.kind == tajimari::mutator::RelocKind::Abs64 ||
+                r.kind == tajimari::mutator::RelocKind::Rel32) {
+                has_call_reloc = true;
+            }
+        }
+        check(has_call_reloc, "x86-64 mutator emits relocation for external CALL");
+    }
+
+    // 3. Ultra-mode VM IR mutation preserves exact semantics for both register & stack forms.
+    {
+        const std::string script =
+            "mov r0, 17\n"
+            "mov r1, 25\n"
+            "add r0, r1\n"
+            "push r0\n"
+            "push 9\n"
+            "sub\n"
+            "pop r0\n"
+            "xor r0, 7\n"
+            "ret r0\n";
+        const std::string mutated = tajimari::mutator::mutate_vm_script(script, 777);
+        check(mutated.size() > script.size(), "Ultra IR mutator expands VM script");
+        auto orig_prog = tajimari::vm::parse_blob(tajimari::vm::assemble_script(script, 11));
+        auto ultra_prog = tajimari::vm::parse_blob(tajimari::vm::assemble_script(mutated, 11));
+        check(ultra_prog.instructions.size() > orig_prog.instructions.size(),
+              "Ultra IR produces more VM instructions");
+        const uint64_t expected = tajimari::vm::execute(orig_prog, {}, nullptr, 2000);
+        const uint64_t actual = tajimari::vm::execute(ultra_prog, {}, nullptr, 4000);
+        check(expected == ((17 + 25 - 9) ^ 7) && actual == expected,
+              "Ultra mutated VM script computes exact same result");
+    }
+
+    // 4. Multi-VM + Mutation + Ultra + Lock-to-Key TJMB v4 round-trip & decryption.
+    {
+        const auto code = arm64_words({
+            // fn0 @ 0x1000 (16 B): movz x0, #11; nop; nop; ret
+            0xD2800160U, 0xD503201FU, 0xD503201FU, 0xD65F03C0U,
+            // fn1 @ 0x1010 (16 B): movz x0, #22; nop; nop; ret
+            0xD28002C0U, 0xD503201FU, 0xD503201FU, 0xD65F03C0U,
+            // fn2 @ 0x1020 (16 B): movz x0, #33; nop; nop; ret
+            0xD2800420U, 0xD503201FU, 0xD503201FU, 0xD65F03C0U,
+            // fn3 @ 0x1030 (16 B): movz x0, #44; nop; nop; ret
+            0xD2800580U, 0xD503201FU, 0xD503201FU, 0xD65F03C0U,
+        });
+        auto info = make_synthetic_info(Arch::ARM_64, code, 0x1000);
+        info.functions.push_back({"main", 0x1000, 16, true});
+        info.functions.push_back({"fn_virt", 0x1010, 16, true});
+        info.functions.push_back({"fn_ultra", 0x1020, 16, true});
+        info.functions.push_back({"fn_locked", 0x1030, 16, true});
+
+        const std::array<uint8_t, 32> code_key = tajimari::seeded_bytes<32>(909);
+        tajimari::targetvm::TranslateOptions opts;
+        opts.seed = 5150;
+        opts.vm_count = 3;
+        opts.lock_key = code_key;
+        opts.rules = {
+            {0x1000, tajimari::targetvm::ProtectionMode::Mutation, false},
+            {0x1010, tajimari::targetvm::ProtectionMode::Virtualization, false},
+            {0x1020, tajimari::targetvm::ProtectionMode::Ultra, false},
+            {0x1030, tajimari::targetvm::ProtectionMode::Ultra, true},
+        };
+        auto tr = tajimari::targetvm::translate_with_options(code, info, opts);
+        check(tr.blob.size() >= 6 && tr.blob[4] == 4 && tr.blob[5] == 0,
+              "translate_with_options emits TJMB v4");
+        auto bundle = tajimari::targetvm::parse_bundle(tr.blob);
+        check(bundle.selective, "TJMB v4 preserves selective flag");
+        check(bundle.mutated_functions.size() == 1 &&
+                  bundle.mutated_functions[0].image_offset == 0x0,
+              "TJMB v4 preserves mutated function");
+        check(bundle.entries.size() == 2, "TJMB v4 preserves 2 unlocked VM entries");
+        check(bundle.vm_count() >= 2, "TJMB v4 carries multiple heterogeneous VM instances");
+        check(bundle.locked_functions.size() == 1 &&
+                  bundle.locked_functions[0].image_offset == 0x30,
+              "TJMB v4 preserves locked function");
+
+        bool saw_ultra_flag = false;
+        for (const auto& entry : bundle.entries) {
+            const auto& prog = bundle.vm_for(entry.vm_index);
+            const uint64_t val =
+                tajimari::vm::execute_from(prog, entry.vm_entry, {}, nullptr, 2000);
+            if (entry.image_offset == 0x10) {
+                check(val == 22, "Multi-VM virtualized fn1 returns 22");
+            } else if (entry.image_offset == 0x20) {
+                check(val == 33, "Multi-VM ultra fn2 returns 33");
+                if ((entry.flags & tajimari::targetvm::ENTRY_FLAG_ULTRA) != 0) {
+                    saw_ultra_flag = true;
+                }
+            }
+        }
+        check(saw_ultra_flag, "TJMB v4 preserves ENTRY_FLAG_ULTRA");
+
+        // Decrypt locked sub-bundle with right code_key -> returns 44.
+        const auto& lf = bundle.locked_functions[0];
+        std::vector<uint8_t> plain = lf.encrypted_bundle;
+        const auto fn_key =
+            tajimari::targetvm::derive_locked_function_key(code_key, lf.image_offset);
+        tajimari::crypto::decrypt_bytes(plain, fn_key, lf.nonce);
+        auto sub = tajimari::targetvm::parse_bundle(plain);
+        check(sub.entries.size() == 1 &&
+                  tajimari::vm::execute_from(sub.program, sub.entries[0].vm_entry,
+                                             {}, nullptr, 2000) == 44,
+              "Locked sub-bundle decrypts and executes to 44 with valid code_key");
+
+        // Wrong code_key fails sub-bundle parse.
+        std::array<uint8_t, 32> wrong_key = code_key;
+        wrong_key[0] ^= 0xFF;
+        std::vector<uint8_t> bad_plain = lf.encrypted_bundle;
+        const auto bad_fn_key =
+            tajimari::targetvm::derive_locked_function_key(wrong_key, lf.image_offset);
+        tajimari::crypto::decrypt_bytes(bad_plain, bad_fn_key, lf.nonce);
+        expect_throws([&] { (void)tajimari::targetvm::parse_bundle(bad_plain); },
+                      "Wrong code_key fails locked sub-bundle decryption");
+    }
+
+    // 5. JIT threaded-code VM Load8/16/32/64 & Store8/16/32/64 (host + bounds-checked + sealed).
+    {
+        const std::string mem_script =
+            "mov r1, 0x0102030405060708\n"
+            "mov r9, 0\n"
+            "store64 r0, r1, r9\n"
+            "mov r2, 0xAABBCCDD\n"
+            "mov r10, 8\n"
+            "store32 r0, r2, r10\n"
+            "mov r3, 0xBEEF\n"
+            "mov r11, 12\n"
+            "store16 r0, r3, r11\n"
+            "mov r4, 0x5A\n"
+            "mov r12, 14\n"
+            "store8 r0, r4, r12\n"
+            "load64 r5, r0, r9\n"
+            "load32 r6, r0, r10\n"
+            "load16 r7, r0, r11\n"
+            "load8 r8, r0, r12\n"
+            "add r5, r6\n"
+            "add r5, r7\n"
+            "add r5, r8\n"
+            "ret r5\n";
+        const uint64_t expected =
+            0x0102030405060708ULL + 0xAABBCCDDULL + 0xBEEFULL + 0x5AULL;
+        auto prog = tajimari::vm::parse_blob(tajimari::vm::assemble_script(mem_script, 1337));
+
+        // Direct host-memory threaded-JIT path (memory == nullptr).
+        alignas(8) std::array<uint8_t, 32> host_buf{};
+        std::vector<uint64_t> regs(prog.register_count, 0);
+        regs[0] = reinterpret_cast<uint64_t>(host_buf.data());
+        check(tajimari::vm::execute(prog, regs, nullptr, 500) == expected,
+              "JIT threaded Load/Store64/32/16/8 matches expected on direct host memory");
+        check(host_buf[14] == 0x5A && host_buf[12] == 0xEF && host_buf[13] == 0xBE,
+              "JIT threaded stores wrote exact bytes");
+
+        // Sealed (--memory-protection) path on direct host memory.
+        auto sealed = prog;
+        tajimari::vm::seal_program(sealed, 424242);
+        host_buf.fill(0);
+        check(tajimari::vm::execute(sealed, regs, nullptr, 500) == expected,
+              "Sealed JIT threaded Load/Store matches expected");
+
+        // Bounds-checked VM memory buffer path (memory != nullptr).
+        std::vector<uint8_t> sandbox(32, 0);
+        tajimari::vm::MemoryWindow win{sandbox.data(), sandbox.size()};
+        std::vector<uint64_t> sb_regs(prog.register_count, 0);
+        sb_regs[0] = 0;
+        check(tajimari::vm::execute(prog, sb_regs, &win, 500) == expected,
+              "Bounds-checked Load/Store matches expected");
+    }
+
+    // 6. PE64 base relocation processor (IMAGE_REL_BASED_DIR64).
+    {
+        std::vector<uint8_t> pe(0x3000, 0);
+        pe[0] = 'M'; pe[1] = 'Z';
+        set_u32(pe, 0x3C, 0x80);
+        pe[0x80] = 'P'; pe[0x81] = 'E';
+        set_u16(pe, 0x84, 0x8664);       // AMD64
+        set_u16(pe, 0x86, 1);            // NumberOfSections
+        set_u16(pe, 0x94, 0xF0);         // SizeOfOptionalHeader
+        const size_t opt = 0x98;
+        set_u16(pe, opt, 0x20B);         // PE32+
+        set_u64(pe, opt + 24, 0x140000000ULL);
+        set_u32(pe, opt + 108, 16);      // NumberOfRvaAndSizes
+        // DataDirectory[5] = BaseReloc @ RVA 0x2000, size 12
+        set_u32(pe, opt + 112 + 5 * 8, 0x2000);
+        set_u32(pe, opt + 112 + 5 * 8 + 4, 12);
+        // Target pointer at RVA 0x1010
+        set_u64(pe, 0x1010, 0x140001234ULL);
+        // Base relocation block at RVA 0x2000: page RVA 0x1000, block size 12,
+        // entry 0 = (IMAGE_REL_BASED_DIR64=10 << 12) | 0x010, entry 1 = 0 (padding)
+        set_u32(pe, 0x2000, 0x1000);
+        set_u32(pe, 0x2004, 12);
+        set_u16(pe, 0x2008, static_cast<uint16_t>((10U << 12) | 0x010U));
+        set_u16(pe, 0x200A, 0);
+
+        const size_t applied = tajimari::targetvm::apply_pe_base_relocations(
+            pe, 0x140000000ULL, 0x140200000ULL);
+        uint64_t relocated = 0;
+        std::memcpy(&relocated, pe.data() + 0x1010, 8);
+        check(applied == 1 && relocated == 0x140201234ULL,
+              "apply_pe_base_relocations shifts DIR64 pointer by image delta");
+    }
+}
+
+void test_lock_revocation_symbols_project_and_injector() {
+    // 1. License v2 code_key & SHA-256 serial revocation blacklist + TJRT v4 round-trip.
+    {
+        const tajimari::ed25519::Seed priv = tajimari::seeded_bytes<32>(112233);
+        const tajimari::ed25519::PublicKey pub = tajimari::ed25519::public_key_from_seed(priv);
+        const auto expected_code_key = tajimari::license::derive_code_key(priv);
+
+        tajimari::license::SerialSpec spec;
+        spec.user_name = "Alice";
+        spec.email = "alice@example.com";
+        const std::string serial = tajimari::license::create_serial_ed25519(spec, priv);
+
+        tajimari::license::SerialData ok_data;
+        check(tajimari::license::verify_serial_ed25519(
+                  serial, pub, "hwid-1", {2026, 1, 1}, 0, ok_data) &&
+                  ok_data.state == tajimari::license::kSerialOk &&
+                  ok_data.has_code_key && ok_data.code_key == expected_code_key,
+              "v2 Ed25519 serial yields exact derived code_key");
+
+        const auto revoked_hash = tajimari::license::serial_hash(serial);
+        const std::array<std::array<uint8_t, 32>, 1> blacklist = {revoked_hash};
+        tajimari::license::SerialData rev_data;
+        check(!tajimari::license::verify_serial_ed25519(
+                  serial, pub, "hwid-1", {2026, 1, 1}, 0, rev_data, blacklist) &&
+                  (rev_data.state & tajimari::license::kSerialRevoked) != 0 &&
+                  !rev_data.has_code_key &&
+                  std::all_of(rev_data.code_key.begin(), rev_data.code_key.end(),
+                              [](uint8_t b) { return b == 0; }),
+              "revoked serial returns kSerialRevoked and zeroes code_key");
+
+        // TJRT v4 serialization round-trip with revocation list, watermark, and memory_crc.
+        tajimari::runtime::Config cfg;
+        cfg.has_license_public_key = true;
+        cfg.license_public_key = pub;
+        cfg.build_date = {2026, 12, 29};
+        cfg.revoked_serial_hashes.push_back(revoked_hash);
+        cfg.watermark = {'A', 'C', 'M', 'E', '-', '2', '0', '2', '6'};
+        cfg.memory_crc_enabled = true;
+        std::vector<uint8_t> dummy_payload = {1, 2, 3, 4};
+        auto with_trailer = tajimari::runtime::append_config(dummy_payload, cfg);
+        auto extracted = tajimari::runtime::extract_config(with_trailer);
+        const auto& parsed = extracted.config;
+        check(extracted.payload == dummy_payload &&
+                  parsed.has_license_public_key && parsed.license_public_key == pub &&
+                  parsed.revoked_serial_hashes.size() == 1 &&
+                  parsed.revoked_serial_hashes[0] == revoked_hash &&
+                  parsed.watermark == cfg.watermark && parsed.memory_crc_enabled,
+              "TJRT v4 round-trips revoked hashes, obfuscated watermark, and memory_crc_enabled");
+    }
+
+    const std::string temp_dir = tajimari::platform::make_temp_directory();
+    struct TempGuard {
+        std::string dir;
+        ~TempGuard() {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } guard{temp_dir};
+
+    // 2. External symbol loaders: Apple ld64 .map, GNU ld .map, MSVC .map, and MSF 7.0 .pdb.
+    {
+        auto pe_info = tajimari::binary::parse_binary(make_pe_fixture());
+        auto load_map_str = [&](const std::string& filename, const std::string& content) {
+            const std::string p = (std::filesystem::path(temp_dir) / filename).string();
+            tajimari::platform::write_file(
+                p, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(content.data()),
+                                            content.size()));
+            return tajimari::symbols::load_external_symbols(p, pe_info);
+        };
+        auto s_ld64 = load_map_str(
+            "ld64.map", "# Symbols:\n0x00401000\t0x00000010\t[  1] _ld64_helper\n");
+        auto s_gnu = load_map_str(
+            "gnu.map", "0x0000000000401020                gnu_helper\n");
+        auto s_msvc = load_map_str(
+            "msvc.map", " 0001:00000030       msvc_helper              0000000000401030 f   obj.obj\n");
+        check(s_ld64.size() == 1 && s_ld64[0].name == "_ld64_helper" &&
+                  s_gnu.size() == 1 && s_gnu[0].name == "gnu_helper" &&
+                  s_msvc.size() == 1 && s_msvc[0].name == "msvc_helper",
+              "linker .map loader parses ld64, GNU ld, and MSVC formats");
+        std::vector<tajimari::binary::FunctionSymbol> all_syms;
+        all_syms.insert(all_syms.end(), s_ld64.begin(), s_ld64.end());
+        all_syms.insert(all_syms.end(), s_gnu.begin(), s_gnu.end());
+        all_syms.insert(all_syms.end(), s_msvc.begin(), s_msvc.end());
+        const size_t merged = tajimari::symbols::merge_external_symbols(pe_info, all_syms);
+        check(merged == 3, "merge_external_symbols merges all 3 external symbols");
+
+        // Synthetic MSF 7.0 .pdb (block_size=512, streams 0..4, DBI=stream 3, SymRecs=stream 4).
+        constexpr uint32_t kBlk = 512;
+        std::vector<uint8_t> pdb(kBlk * 6, 0);
+        static constexpr char kMagic[32] = "Microsoft C/C++ MSF 7.00\r\n\x1a\x44\x53\0\0";
+        std::memcpy(pdb.data(), kMagic, 32);
+        set_u32(pdb, 32, kBlk);   // block_size
+        set_u32(pdb, 40, 6);      // num_blocks
+        // Build stream 4 (CodeView S_PUB32 + S_GPROC32 records).
+        std::vector<uint8_t> s4;
+        // S_PUB32 (0x110E): flags(4) + off(4) + seg(2) + "pdb_pub\0"(8) => rec_len = 2 + 18 = 20
+        append_le<uint16_t>(s4, 20);
+        append_le<uint16_t>(s4, 0x110EU);
+        append_le<uint32_t>(s4, 0);
+        append_le<uint32_t>(s4, 0x40);  // offset inside section 1 (.text @ 0x401000)
+        append_le<uint16_t>(s4, 1);     // seg 1
+        for (char c : std::string("pdb_pub")) s4.push_back(static_cast<uint8_t>(c));
+        s4.push_back(0);
+        // S_GPROC32 (0x1110): 35-byte header + "pdb_proc\0"(9) => rec_len = 2 + 44 = 46
+        append_le<uint16_t>(s4, 46);
+        append_le<uint16_t>(s4, 0x1110U);
+        const size_t proc_body = s4.size();
+        s4.resize(proc_body + 35, 0);
+        set_u32(s4, proc_body + 12, 32);    // code_len
+        set_u32(s4, proc_body + 28, 0x60);  // offset
+        set_u16(s4, proc_body + 32, 1);     // seg 1
+        for (char c : std::string("pdb_proc")) s4.push_back(static_cast<uint8_t>(c));
+        s4.push_back(0);
+
+        // Stream 3 (DBI header, 64 bytes, sym_record_stream = 4 at offset 20).
+        std::vector<uint8_t> s3(64, 0);
+        set_u16(s3, 20, 4);
+
+        // Stream directory (5 streams: 0,1,2 empty; 3 in blk 4; 4 in blk 5).
+        std::vector<uint8_t> dir;
+        append_le<uint32_t>(dir, 5);
+        append_le<uint32_t>(dir, 0);
+        append_le<uint32_t>(dir, 0);
+        append_le<uint32_t>(dir, 0);
+        append_le<uint32_t>(dir, static_cast<uint32_t>(s3.size()));
+        append_le<uint32_t>(dir, static_cast<uint32_t>(s4.size()));
+        append_le<uint32_t>(dir, 4);  // stream 3 block
+        append_le<uint32_t>(dir, 5);  // stream 4 block
+
+        set_u32(pdb, 44, static_cast<uint32_t>(dir.size()));  // dir_bytes
+        set_u32(pdb, 52, 2);                                  // block_map_addr = block 2
+        set_u32(pdb, 2 * kBlk, 3);                            // dir lives in block 3
+        std::memcpy(pdb.data() + 3 * kBlk, dir.data(), dir.size());
+        std::memcpy(pdb.data() + 4 * kBlk, s3.data(), s3.size());
+        std::memcpy(pdb.data() + 5 * kBlk, s4.data(), s4.size());
+
+        const std::string pdb_path = (std::filesystem::path(temp_dir) / "test.pdb").string();
+        tajimari::platform::write_file(pdb_path, pdb);
+        auto pdb_syms = tajimari::symbols::load_external_symbols(pdb_path, pe_info);
+        check(pdb_syms.size() == 2 &&
+                  pdb_syms[0].name == "pdb_pub" && pdb_syms[0].address == 0x401040 &&
+                  pdb_syms[1].name == "pdb_proc" && pdb_syms[1].address == 0x401060 &&
+                  pdb_syms[1].size == 32,
+              "MSF 7.0 PDB parser extracts S_PUB32 and S_GPROC32 symbols");
+    }
+
+    // 3. .tjproj project save/load round-trip & watermark spec parser.
+    {
+        tajimari::packager::PackRequest req;
+        req.input_path = "/tmp/app";
+        req.output_path = "/tmp/app_prot";
+        req.symbols_path = "/tmp/app.dSYM";
+        req.compress = true;
+        req.anti_debug = true;
+        req.anti_vm = true;
+        req.memory_protection = true;
+        req.import_protection = true;
+        req.string_protection = true;
+        req.vm_count = 4;
+        req.default_vm_mode = tajimari::targetvm::ProtectionMode::Ultra;
+        req.seed = 4242;
+        req.license_public_key = tajimari::seeded_bytes<32>(71);
+        req.lock_key = tajimari::seeded_bytes<32>(72);
+        req.revoked_serial_hashes.push_back(tajimari::seeded_bytes<32>(73));
+        req.watermark = tajimari::project::parse_watermark_spec("hex:cafebabe01");
+        req.virtual_files.push_back({"cfg.json", "/tmp/cfg.json"});
+        req.function_rules.push_back(
+            {0x100001000ULL, tajimari::targetvm::ProtectionMode::Mutation, false});
+        req.function_rules.push_back(
+            {0x100001200ULL, tajimari::targetvm::ProtectionMode::Ultra, true});
+
+        const std::string proj_path = (std::filesystem::path(temp_dir) / "sample.tjproj").string();
+        tajimari::project::save_project(proj_path, req);
+        auto loaded = tajimari::project::load_project(proj_path);
+        check(loaded.input_path == req.input_path &&
+                  loaded.output_path == req.output_path &&
+                  loaded.symbols_path == req.symbols_path &&
+                  loaded.anti_debug == req.anti_debug &&
+                  loaded.memory_protection == req.memory_protection &&
+                  loaded.vm_count == req.vm_count &&
+                  loaded.default_vm_mode == req.default_vm_mode &&
+                  loaded.seed == req.seed &&
+                  loaded.license_public_key == req.license_public_key &&
+                  loaded.lock_key == req.lock_key &&
+                  loaded.revoked_serial_hashes == req.revoked_serial_hashes &&
+                  loaded.watermark == req.watermark &&
+                  loaded.virtual_files.size() == 1 &&
+                  loaded.function_rules.size() == 2 &&
+                  loaded.function_rules[0].address == 0x100001000ULL &&
+                  loaded.function_rules[1].lock_to_key,
+              ".tjproj save/load round-trips full PackRequest");
+    }
+
+    // 4. Cross-platform In-Place Injector on synthetic ELF64 & PE64 + watermark scan.
+    {
+        const auto wm = tajimari::project::parse_watermark_spec("WM-InPlace-Unit");
+
+        // Synthetic ELF64 (ET_EXEC, PT_LOAD + PT_NOTE, 16-byte x86-64 function @ 0x401000).
+        std::vector<uint8_t> elf(0x2000, 0);
+        elf[0] = 0x7F; elf[1] = 'E'; elf[2] = 'L'; elf[3] = 'F';
+        elf[4] = 2; elf[5] = 1; elf[6] = 1;
+        set_u16(elf, 16, 2);      // ET_EXEC
+        set_u16(elf, 18, 62);     // EM_X86_64
+        set_u32(elf, 20, 1);
+        set_u64(elf, 24, 0x401000);  // e_entry
+        set_u64(elf, 32, 64);        // e_phoff
+        set_u64(elf, 40, 0x1800);    // e_shoff
+        set_u16(elf, 52, 64);        // e_ehsize
+        set_u16(elf, 54, 56);        // e_phentsize
+        set_u16(elf, 56, 2);         // e_phnum (PT_LOAD + PT_NOTE)
+        set_u16(elf, 58, 64);        // e_shentsize
+        set_u16(elf, 60, 3);         // e_shnum (null, .text, .shstrtab)
+        set_u16(elf, 62, 2);         // e_shstrndx
+        // PHDR 0: PT_LOAD @ 0x400000, offset 0, size 0x2000, R|X
+        set_u32(elf, 64, 1); set_u32(elf, 68, 5);
+        set_u64(elf, 72, 0); set_u64(elf, 80, 0x400000); set_u64(elf, 88, 0x400000);
+        set_u64(elf, 96, 0x2000); set_u64(elf, 104, 0x2000); set_u64(elf, 112, 0x1000);
+        // PHDR 1: PT_NOTE (convertible)
+        set_u32(elf, 120, 4); set_u32(elf, 124, 4);
+        // .text @ file 0x1000, VA 0x401000
+        const uint8_t fn_bytes[16] = {
+            0xB8, 0x2A, 0x00, 0x00, 0x00, 0x01, 0xC8, 0xC3,
+            0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        };
+        std::memcpy(elf.data() + 0x1000, fn_bytes, 16);
+        // .shstrtab @ file 0x1400
+        write_bytes(elf, 0x1401, ".text");
+        write_bytes(elf, 0x1407, ".shstrtab");
+        // SHDR 1 (.text)
+        const size_t sh1 = 0x1800 + 64;
+        set_u32(elf, sh1 + 0, 1); set_u32(elf, sh1 + 4, 1); set_u64(elf, sh1 + 8, 6);
+        set_u64(elf, sh1 + 16, 0x401000); set_u64(elf, sh1 + 24, 0x1000); set_u64(elf, sh1 + 32, 16);
+        // SHDR 2 (.shstrtab)
+        const size_t sh2 = 0x1800 + 128;
+        set_u32(elf, sh2 + 0, 7); set_u32(elf, sh2 + 4, 3);
+        set_u64(elf, sh2 + 24, 0x1400); set_u64(elf, sh2 + 32, 32);
+
+        auto elf_info = tajimari::binary::parse_binary(elf);
+        auto mf = tajimari::mutator::mutate_native_function(elf, elf_info, 0x401000, 16, 55);
+        auto inj = tajimari::injector::inject_mutated_functions(elf, elf_info, {mf}, 55, wm);
+        check(tajimari::read_u32(inj.image, 120, "phdr1") == 1 &&
+                  tajimari::read_u32(inj.image, 124, "phdr1 flags") == 5,
+              "ELF64 in-place injector converts PT_NOTE to executable PT_LOAD");
+        check(inj.image[0x1000] == 0xE9 && inj.image[0x1005] == 0xCC,
+              "ELF64 original entry patched with JMP rel32 and body scrubbed with INT3");
+        auto scan = tajimari::project::scan_watermark(inj.image, wm);
+        check(scan.found && scan.matched_expected,
+              "ELF64 in-place embedded watermark scanned and matched");
+
+        // Synthetic PE64 (.text @ RVA 0x1000, raw 0x400)
+        auto pe = make_pe64_import_fixture();
+        set_u32(pe, 0x98 + 32, 0x1000);  // SectionAlignment
+        set_u32(pe, 0x98 + 36, 0x200);   // FileAlignment
+        set_u32(pe, 0x98 + 56, 0x2000);  // SizeOfImage
+        set_u32(pe, 0x98 + 60, 0x400);   // SizeOfHeaders
+        std::memcpy(pe.data() + 0x400, fn_bytes, 16);
+        auto pe_info = tajimari::binary::parse_binary(pe);
+        auto pmf = tajimari::mutator::mutate_native_function(
+            pe, pe_info, pe_info.image_base + 0x1000, 16, 66);
+        auto pinj = tajimari::injector::inject_mutated_functions(pe, pe_info, {pmf}, 66, wm);
+        check(pinj.image.size() > pe.size() &&
+                  tajimari::read_u16(pinj.image, 0x86, "PE nsec") == 2,
+              "PE64 in-place injector appends .tjm section");
+        check(pinj.image[0x400] == 0xE9 && pinj.image[0x405] == 0xCC,
+              "PE64 original entry patched with JMP rel32 and scrubbed");
+        auto pscan = tajimari::project::scan_watermark(pinj.image, wm);
+        check(pscan.found && pscan.matched_expected,
+              "PE64 in-place embedded watermark scanned and matched");
+    }
+}
+
 struct TestCase {
     const char* name;
     void (*function)();
@@ -2031,6 +2732,7 @@ int main() {
         {"vm", test_vm},
         {"archive", test_archive},
         {"target machine translation", test_target_machine_translation},
+        {"selective function virtualization", test_selective_virtualization},
         {"translator extended instructions", test_translator_extended_instructions},
         {"flag semantics and translator fixes", test_flag_semantics_and_translator_fixes},
         {"atomics, SIMD, and inline jump tables", test_atomics_simd_and_jump_tables},
@@ -2038,6 +2740,10 @@ int main() {
         {"footer corruption offsets", test_footer_corruption_offsets},
         {"license and runtime config", test_license_and_runtime_config},
         {"platform memory query", test_platform_memory_query},
+        {"mutator, ultra, multi-VM, TJMB v4, threaded JIT, PE64 reloc",
+         test_mutator_ultra_multivm_v4},
+        {"lock-to-key, revocation, symbols, project, in-place injector",
+         test_lock_revocation_symbols_project_and_injector},
     };
 
     int failures = 0;

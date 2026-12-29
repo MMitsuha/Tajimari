@@ -7,6 +7,8 @@
 #include <iostream>
 #include <optional>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -14,7 +16,9 @@
 #include "tajimari/base.hpp"
 #include "tajimari/binary.hpp"
 #include "tajimari/license.hpp"
+#include "tajimari/packager.hpp"
 #include "tajimari/platform.hpp"
+#include "tajimari/project.hpp"
 #include "tajimari/runtime_config.hpp"
 #include "tajimari/targetvm.hpp"
 #include "tajimari/vm.hpp"
@@ -33,13 +37,25 @@ void print_usage() {
         "                          [--import-protection]\n"
         "                          [--license-secret <64-hex>]\n"
         "                          [--license-public-key <64-hex>]\n"
+        "                          [--revoke-serial <serial|64-hex-sha256>]\n"
         "                          [--virtual-file <name>=<path>]\n"
+        "                          [--virtualize-function <name|0xaddr>]\n"
+        "                          [--mutate-function <name|0xaddr>]\n"
+        "                          [--ultra-function <name|0xaddr>]\n"
+        "                          [--lock-function <name|0xaddr>]\n"
+        "                          [--lock-key <64-hex>]\n"
+        "                          [--ultra] [--vm-count <1..8>]\n"
+        "                          [--in-place]\n"
+        "                          [--symbols <path.dSYM|.pdb|.map>]\n"
+        "                          [--project <file.tjproj>]\n"
+        "                          [--watermark <text|hex:...>]\n"
         "                          [--string-protection]\n"
         "                          [--resource-protection]\n"
         "                          [--no-vm] [--no-target-vm] [--no-compress]\n"
         "                          [--shell <image>]\n"
         "                          [--seed <number>]\n"
-        "  tajimari inspect <executable-or-protected-file>\n"
+        "  tajimari inspect <executable-or-protected-file> [--symbols <path>]\n"
+        "  tajimari watermark scan <protected-file> [--watermark <text|hex:...>]\n"
         "  tajimari license generate (--secret <64-hex> | --private-key <64-hex>)\n"
         "                           [--user <name>] [--email <email>]\n"
         "                           [--expire YYYYMMDD] [--max-build YYYYMMDD]\n"
@@ -128,28 +144,7 @@ std::pair<uint8_t, uint64_t> parse_register_override(const std::string& spec) {
 }
 
 std::string flags_text(uint16_t flags) {
-    static constexpr std::pair<uint16_t, const char*> kFlagNames[] = {
-        {pack::FLAG_COMPRESSED, "compressed"},
-        {pack::FLAG_ANTI_DEBUG, "anti-debug"},
-        {pack::FLAG_ANTI_VM, "anti-vm"},
-        {pack::FLAG_MEMORY_PROTECTED, "memory-protected"},
-        {pack::FLAG_IMPORT_PROTECTED, "import-protected"},
-        {pack::FLAG_LICENSING, "licensing"},
-        {pack::FLAG_VIRTUAL_FILES, "virtual-files"},
-        {pack::FLAG_STRING_PROTECTED, "string-protected"},
-        {pack::FLAG_RESOURCE_PROTECTED, "resource-protected"},
-        {pack::FLAG_VM, "virtualized-guard"},
-        {pack::FLAG_TARGET_VM, "target-virtualization"},
-        {pack::FLAG_SCRUBBED, "code-scrubbed"},
-    };
-    std::string result;
-    for (const auto& [bit, name] : kFlagNames) {
-        if ((flags & bit) != 0) {
-            if (!result.empty()) result += ", ";
-            result += name;
-        }
-    }
-    return result.empty() ? "none" : result;
+    return packager::flags_text(flags);
 }
 
 template <typename Range, typename Printer>
@@ -235,37 +230,28 @@ bool is_branch_or_call(vm::Kind kind) {
     }
 }
 
-std::string default_pack_output(const std::string& input) {
-    const std::filesystem::path input_path(input);
-    const std::string filename =
-        input_path.stem().string() + "_protected" + input_path.extension().string();
-    return input_path.parent_path().empty()
-        ? filename
-        : (input_path.parent_path() / filename).string();
-}
-
 int command_pack(const std::vector<std::string>& args,
-                 std::span<const uint8_t> self_image) {
-    std::string input;
-    std::string output;
-    std::string shell_path;
-    pack::PackOptions options;
-    bool string_protection = false;
-    bool resource_protection = false;
-    bool no_vm = false;
-    bool no_target_vm = false;
-    bool no_compress = false;
-    runtime::Config runtime_config;
-    runtime_config.build_date = license::current_date();
-    std::vector<std::pair<std::string, std::string>> virtual_file_specs;
+                 std::span<const uint8_t> self_image,
+                 const std::string& self_path) {
+    packager::PackRequest request;
+    // Pre-scan for --project so subsequent CLI flags override project fields.
+    for (size_t i = 2; i < args.size(); ++i) {
+        if (args[i] == "--project") {
+            request = project::load_project(require_value(args, i));
+        }
+    }
+    bool no_vm = !request.virtualize_guard;
+    bool no_target_vm = !request.target_vm;
+    bool no_compress = !request.compress;
 
     const std::pair<const char*, bool*> bool_flags[] = {
-        {"--anti-debug", &options.anti_debug},
-        {"--anti-vm", &options.anti_vm},
-        {"--memory-protection", &options.memory_protection},
-        {"--import-protection", &options.import_protection},
-        {"--string-protection", &string_protection},
-        {"--resource-protection", &resource_protection},
+        {"--anti-debug", &request.anti_debug},
+        {"--anti-vm", &request.anti_vm},
+        {"--memory-protection", &request.memory_protection},
+        {"--import-protection", &request.import_protection},
+        {"--string-protection", &request.string_protection},
+        {"--resource-protection", &request.resource_protection},
+        {"--in-place", &request.in_place},
         {"--no-vm", &no_vm},
         {"--no-target-vm", &no_target_vm},
         {"--no-compress", &no_compress},
@@ -289,159 +275,128 @@ int command_pack(const std::vector<std::string>& args,
             continue;
         }
         if (arg == "-o" || arg == "--output") {
-            output = require_value(args, i);
+            request.output_path = require_value(args, i);
         } else if (arg == "--shell") {
-            shell_path = require_value(args, i);
+            request.shell_path = require_value(args, i);
         } else if (arg == "--license-secret") {
-            runtime_config.license_secret =
+            request.license_secret =
                 parse_hex32(require_value(args, i), "--license-secret");
-            runtime_config.has_license_secret = true;
         } else if (arg == "--license-public-key") {
-            runtime_config.license_public_key =
+            request.license_public_key =
                 parse_hex32(require_value(args, i), "--license-public-key");
-            runtime_config.has_license_public_key = true;
+        } else if (arg == "--revoke-serial") {
+            const std::string& val = require_value(args, i);
+            std::vector<uint8_t> raw;
+            if (val.size() == 64 && license::hex_decode(val, raw) && raw.size() == 32) {
+                std::array<uint8_t, 32> hash{};
+                std::memcpy(hash.data(), raw.data(), 32);
+                request.revoked_serial_hashes.push_back(hash);
+            } else {
+                request.revoked_serial_hashes.push_back(license::serial_hash(val));
+            }
         } else if (arg == "--virtual-file") {
             const std::string& spec = require_value(args, i);
             const size_t sep = spec.find('=');
             if (sep == std::string::npos || sep == 0 || sep + 1 >= spec.size()) {
                 throw Error("--virtual-file expects <name>=<path>");
             }
-            virtual_file_specs.emplace_back(spec.substr(0, sep), spec.substr(sep + 1));
+            request.virtual_files.emplace_back(spec.substr(0, sep), spec.substr(sep + 1));
+        } else if (arg == "--virtualize-function") {
+            request.selected_function_names.push_back(require_value(args, i));
+        } else if (arg == "--mutate-function") {
+            request.mutate_function_names.push_back(require_value(args, i));
+        } else if (arg == "--ultra-function") {
+            request.ultra_function_names.push_back(require_value(args, i));
+        } else if (arg == "--lock-function") {
+            request.lock_function_names.push_back(require_value(args, i));
+        } else if (arg == "--lock-key") {
+            request.lock_key = parse_hex32(require_value(args, i), "--lock-key");
+        } else if (arg == "--ultra") {
+            request.default_vm_mode = targetvm::ProtectionMode::Ultra;
+        } else if (arg == "--vm-count") {
+            const uint64_t n = parse_number(require_value(args, i), "--vm-count");
+            if (n < 1 || n > 8) {
+                throw Error("--vm-count must be in 1..8");
+            }
+            request.vm_count = static_cast<uint32_t>(n);
+        } else if (arg == "--project") {
+            (void)require_value(args, i);  // already loaded in pre-scan
+        } else if (arg == "--symbols") {
+            request.symbols_path = require_value(args, i);
+        } else if (arg == "--watermark") {
+            request.watermark = project::parse_watermark_spec(require_value(args, i));
         } else if (arg == "--seed") {
-            options.seed = parse_number(require_value(args, i), "seed");
+            request.seed = parse_number(require_value(args, i), "seed");
         } else if (!arg.empty() && arg[0] == '-') {
             throw Error("unknown pack option: " + arg);
         } else {
-            if (!input.empty()) {
+            if (!request.input_path.empty()) {
                 throw Error("pack expects exactly one input executable");
             }
-            input = arg;
+            request.input_path = arg;
         }
     }
 
-    if (input.empty()) {
-        throw Error("pack requires an input executable");
-    }
-    if (output.empty()) {
-        output = default_pack_output(input);
-    }
-
-    const std::vector<uint8_t> target = platform::read_file(input);
-    const binary::BinaryInfo info = binary::parse_binary(target);
-    if (!info.is_executable) {
-        throw Error("input image is not an executable: " + input);
+    request.compress = !no_compress;
+    request.virtualize_guard = !no_vm;
+    request.target_vm = !no_target_vm;
+    if (request.shell_path.empty()) {
+        request.shell_path = packager::find_default_stub(self_path);
     }
 
-    const std::vector<uint8_t> shell_bytes =
-        shell_path.empty()
-            ? std::vector<uint8_t>(self_image.begin(), self_image.end())
-            : platform::read_file(shell_path);
+    const packager::PackResult result =
+        packager::pack_executable(request, self_image);
 
-    for (const auto& [name, path] : virtual_file_specs) {
-        for (const runtime::VirtualFile& existing : runtime_config.virtual_files) {
-            if (existing.name == name) {
-                throw Error("duplicate virtual file name: " + name);
-            }
-        }
-        runtime_config.virtual_files.push_back(
-            runtime::VirtualFile{name, platform::read_file(path)});
+    for (const std::string& warning : result.warnings) {
+        std::cerr << warning << "\n";
     }
 
-    options.compress = !no_compress;
-    options.virtualize = !no_vm;
-    options.licensing =
-        runtime_config.has_license_secret || runtime_config.has_license_public_key;
-    options.virtual_files = !runtime_config.virtual_files.empty();
-
-    std::vector<uint8_t> payload_target = target;
-    size_t target_vm_instructions = 0;
-    size_t target_vm_functions = 0;
-    // Target VM startup models a user-level main(argc, argv). Mach-O LC_MAIN
-    // provides it directly; ELF/PE use a discovered main symbol or _start recovery.
-    if (!no_target_vm &&
-        (info.format == binary::Format::MachO || info.main_entry_point != 0)) {
-        try {
-            const uint64_t target_seed =
-                options.seed.has_value() ? (*options.seed == 0 ? 1ULL : *options.seed) : 0;
-            binary::BinaryInfo translation_info = info;
-            if (info.main_entry_point != 0) {
-                translation_info.entry_point = info.main_entry_point;
-            }
-            targetvm::Translation translation =
-                targetvm::translate_entry(target, translation_info, target_seed);
-            target_vm_instructions = translation.program.instructions.size();
-            target_vm_functions = translation.functions.size();
-            options.target_vm_blob = std::move(translation.blob);
-
-            // Once every user instruction lives in TJVM bytecode, destroy the
-            // original machine code in the stored payload so a decrypted
-            // payload cannot be disassembled back to the source.
-            const uint64_t scrub_seed = target_seed != 0 ? target_seed : random_u64();
-            try {
-                targetvm::scrub_user_code(payload_target, info, scrub_seed,
-                                          translation.preserved_ranges);
-                // The original initializer code has been erased; prevent the
-                // OS loader from calling it and let the VM run initializers.
-                targetvm::neutralize_init_arrays(payload_target, info);
-                options.code_scrubbed = true;
-            } catch (const Error& error) {
-                std::cerr << "Payload code scrubbing unavailable: "
-                          << error.what() << "\n";
-                payload_target = target;
-                options.code_scrubbed = false;
-            }
-        } catch (const Error& error) {
-            std::cerr << "Target user-function VM translation unavailable: "
-                      << error.what() << "\n";
-        }
-    } else if (!no_target_vm && info.format == binary::Format::ELF) {
-        std::cerr << "Target user-function VM translation unavailable: "
-                     "could not locate main entry point\n";
+    const binary::BinaryInfo& info = result.target_info;
+    if (result.in_place) {
+        std::cout << "In-place protected: " << result.input_path << " -> "
+                  << result.output_path << "\n"
+                  << "  target        : " << binary::format_name(info.format) << " "
+                  << binary::architecture_name(info.architecture)
+                  << (info.is_executable ? " (executable)" : " (shared library)") << "\n"
+                  << "  size          : " << result.original_size << " bytes -> "
+                  << result.output_file_size << " bytes\n"
+                  << "  injected      : " << result.mutated_functions
+                  << " mutated functions (" << result.injected_code_bytes
+                  << " B) @ 0x" << hex_u64(result.injected_section_va) << "\n"
+                  << "  mode          : in-place section injection (zero runtime shell)\n";
+        return 0;
     }
 
-    auto collect_ranges = [&](bool enabled, auto finder,
-                              std::vector<runtime::ByteRange>& out, bool& flag) {
-        if (!enabled) return;
-        out = finder(payload_target, info);
-        if (!out.empty()) {
-            runtime::ensure_payload_key(runtime_config);
-            flag = true;
-        }
-    };
-    collect_ranges(string_protection, runtime::find_string_ranges,
-                   runtime_config.string_ranges, options.string_protection);
-    collect_ranges(resource_protection, runtime::find_resource_ranges,
-                   runtime_config.resource_ranges, options.resource_protection);
-    if (options.string_protection || options.resource_protection) {
-        runtime::apply_payload_protection(payload_target, runtime_config);
-    }
-    if (!runtime_config.empty()) {
-        payload_target = runtime::append_config(std::move(payload_target), runtime_config);
-    }
+    const pack::Footer& footer = result.footer;
 
-    const std::vector<uint8_t> packed =
-        pack::create_pack(shell_bytes, payload_target, options);
-    platform::write_file(output, packed);
-    platform::make_executable(output);
-
-    const auto footer_opt = pack::parse_footer(packed);
-    if (!footer_opt.has_value()) {
-        throw Error("internal error: produced archive has no footer");
-    }
-    const pack::Footer& footer = *footer_opt;
-
-    std::cout << "Packed: " << input << " -> " << output << "\n"
+    std::cout << "Packed: " << result.input_path << " -> " << result.output_path << "\n"
               << "  target        : " << binary::format_name(info.format) << " "
               << binary::architecture_name(info.architecture)
               << ", entry 0x" << hex_u64(info.entry_point) << "\n"
-              << "  payload       : " << target.size() << " bytes -> "
+              << "  payload       : " << result.original_size << " bytes -> "
               << footer.payload_size << " encrypted bytes\n"
               << "  VM guard      : " << footer.vm_size << " encrypted bytes\n";
     if (footer.target_vm_size != 0) {
         std::cout << "  target VM     : " << footer.target_vm_size
-                  << " encrypted bytes (" << target_vm_instructions
-                  << " VM instructions, " << target_vm_functions
-                  << " virtualized user functions)\n";
+                  << " encrypted bytes (" << result.target_vm_instructions
+                  << " VM instructions, ";
+        if (result.vm_instances <= 1 && result.mutated_functions == 0 &&
+            result.locked_functions == 0) {
+            std::cout << result.target_vm_functions
+                      << (result.selective_vm ? " selected virtualized functions)\n"
+                                              : " virtualized user functions)\n");
+        } else {
+            std::cout << result.vm_instances << " VM"
+                      << (result.vm_instances == 1 ? "" : "s") << ", "
+                      << result.target_vm_functions << " virtualized";
+            if (result.mutated_functions > 0) {
+                std::cout << ", " << result.mutated_functions << " mutated";
+            }
+            if (result.locked_functions > 0) {
+                std::cout << ", " << result.locked_functions << " locked";
+            }
+            std::cout << (result.selective_vm ? ", selective)\n" : ")\n");
+        }
     }
     std::cout << "  mode          : " << flags_text(footer.flags) << "\n"
               << "  integrity     : FNV-1a 0x" << hex_u64(footer.fnv_hash) << "\n";
@@ -449,20 +404,112 @@ int command_pack(const std::vector<std::string>& args,
 }
 
 int command_inspect(const std::vector<std::string>& args) {
-    if (args.size() != 3) {
+    if (args.size() < 3) {
         throw Error("inspect expects one file");
     }
-    const std::vector<uint8_t> bytes = platform::read_file(args[2]);
-    if (const auto footer_opt = pack::parse_footer(bytes); footer_opt.has_value()) {
-        print_footer(*footer_opt);
-        const pack::Unpacked unpacked = pack::unpack(bytes);
-        runtime::Extracted extracted = runtime::extract_config(unpacked.payload);
-        runtime::apply_payload_protection(extracted.payload, extracted.config);
-        print_binary(binary::parse_binary(extracted.payload), "Protected payload");
-        return 0;
+    std::string target_path;
+    std::string symbols_path;
+    for (size_t i = 2; i < args.size(); ++i) {
+        if (args[i] == "--symbols") {
+            symbols_path = require_value(args, i);
+        } else if (!args[i].empty() && args[i][0] == '-') {
+            throw Error("unknown inspect option: " + args[i]);
+        } else {
+            if (!target_path.empty()) {
+                throw Error("inspect expects one file");
+            }
+            target_path = args[i];
+        }
+    }
+    if (target_path.empty()) {
+        throw Error("inspect expects one file");
+    }
+    const packager::InspectResult inspected =
+        packager::inspect_file(target_path, symbols_path);
+    if (inspected.is_protected && inspected.footer.has_value()) {
+        print_footer(*inspected.footer);
+        if (!inspected.runtime_config.watermark.empty()) {
+            std::cout << "  watermark    : "
+                      << inspected.runtime_config.watermark.size()
+                      << " bytes (hex:"
+                      << license::hex_encode(inspected.runtime_config.watermark)
+                      << ")\n";
+        }
+        if (!inspected.runtime_config.revoked_serial_hashes.empty()) {
+            std::cout << "  revoked keys : "
+                      << inspected.runtime_config.revoked_serial_hashes.size()
+                      << "\n";
+        }
+        print_binary(inspected.binary_info, "Protected payload");
+    } else {
+        print_binary(inspected.binary_info, "Executable");
     }
 
-    print_binary(binary::parse_binary(bytes), "Executable");
+    if (!inspected.functions.empty()) {
+        std::unordered_map<uint64_t, targetvm::BundleEntry> vm_entries;
+        std::unordered_map<uint64_t, size_t> mutated_sizes;
+        std::unordered_set<uint64_t> locked_offsets;
+        if (inspected.target_vm_bundle.has_value()) {
+            const auto& b = *inspected.target_vm_bundle;
+            for (const auto& entry : b.entries) {
+                vm_entries.emplace(entry.image_offset, entry);
+            }
+            for (const auto& entry : b.instruction_map) {
+                vm_entries.emplace(entry.image_offset, entry);
+            }
+            for (const auto& mf : b.mutated_functions) {
+                mutated_sizes.emplace(mf.image_offset, mf.code.size());
+            }
+            for (const auto& lf : b.locked_functions) {
+                locked_offsets.insert(lf.image_offset);
+            }
+        }
+        std::cout << "  functions    : " << inspected.functions.size();
+        if (inspected.target_vm_bundle.has_value()) {
+            const auto& b = *inspected.target_vm_bundle;
+            const bool is_v4 = b.vm_count() > 1 || !b.mutated_functions.empty() ||
+                               !b.locked_functions.empty();
+            if (!is_v4) {
+                std::cout << " ("
+                          << (b.selective ? "selective v3, " : "full v2, ")
+                          << b.entries.size() << " virtualized)";
+            } else {
+                std::cout << " (v4, " << b.vm_count() << " VM"
+                          << (b.vm_count() == 1 ? "" : "s")
+                          << ", " << b.entries.size() << " virtualized";
+                if (!b.mutated_functions.empty()) {
+                    std::cout << ", " << b.mutated_functions.size() << " mutated";
+                }
+                if (!b.locked_functions.empty()) {
+                    std::cout << ", " << b.locked_functions.size() << " locked";
+                }
+                std::cout << ")";
+            }
+        }
+        std::cout << "\n";
+        print_capped(inspected.functions, 24, "functions",
+                     [&](size_t, const targetvm::FunctionInfo& fn) {
+                         std::cout << "    func 0x" << hex_u64(fn.address)
+                                   << " (" << fn.size << " B) "
+                                   << targetvm::demangle_symbol(fn.name);
+                         if (fn.is_entry) std::cout << " [entry]";
+                         if (fn.is_exported) std::cout << " [export]";
+                         if (locked_offsets.count(fn.image_offset) != 0) {
+                             std::cout << " -> LOCKED";
+                         } else if (auto mit = mutated_sizes.find(fn.image_offset);
+                                    mit != mutated_sizes.end()) {
+                             std::cout << " -> MUTATED(" << mit->second << " B)";
+                         } else if (auto it = vm_entries.find(fn.image_offset);
+                                    it != vm_entries.end()) {
+                             const bool is_ultra =
+                                 (it->second.flags & targetvm::ENTRY_FLAG_ULTRA) != 0;
+                             std::cout << (is_ultra ? " -> ULTRA#" : " -> VM#")
+                                       << it->second.vm_index << "@"
+                                       << it->second.vm_entry;
+                         }
+                         std::cout << "\n";
+                     });
+    }
     return 0;
 }
 
@@ -607,8 +654,10 @@ int command_license_keygen(const std::vector<std::string>& args) {
     }
     const ed25519::Seed key_seed = seed.has_value() ? *seed : random_bytes<32>();
     const ed25519::PublicKey public_key = ed25519::public_key_from_seed(key_seed);
+    const std::array<uint8_t, 32> code_key = license::derive_code_key(key_seed);
     std::cout << "private " << license::hex_encode(key_seed) << "\n"
-              << "public " << license::hex_encode(public_key) << "\n";
+              << "public " << license::hex_encode(public_key) << "\n"
+              << "lock-key " << license::hex_encode(code_key) << "\n";
     return 0;
 }
 
@@ -681,6 +730,56 @@ int command_license(const std::vector<std::string>& args) {
     throw Error("unknown license subcommand: " + subcommand);
 }
 
+int command_watermark(const std::vector<std::string>& args) {
+    if (args.size() < 4 || args[2] != "scan") {
+        throw Error("watermark expects: scan <file> [--watermark <text|hex:...>]");
+    }
+    std::string target_path;
+    std::vector<uint8_t> expected;
+    for (size_t i = 3; i < args.size(); ++i) {
+        if (args[i] == "--watermark" || args[i] == "--expect") {
+            expected = project::parse_watermark_spec(require_value(args, i));
+        } else if (!args[i].empty() && args[i][0] == '-') {
+            throw Error("unknown watermark option: " + args[i]);
+        } else {
+            if (!target_path.empty()) {
+                throw Error("watermark scan expects one file");
+            }
+            target_path = args[i];
+        }
+    }
+    if (target_path.empty()) {
+        throw Error("watermark scan expects one file");
+    }
+    const std::vector<uint8_t> bytes = platform::read_file(target_path);
+    const project::WatermarkScanResult found =
+        project::scan_watermark(bytes, expected);
+    if (!found.found) {
+        std::cout << "No watermark found in " << target_path << "\n";
+        return 1;
+    }
+    std::cout << "Watermark found (" << found.location << ", "
+              << found.watermark.size() << " bytes)\n"
+              << "  hex  : " << license::hex_encode(found.watermark) << "\n";
+    bool all_printable = true;
+    for (uint8_t b : found.watermark) {
+        if (b < 0x20 || b > 0x7E) {
+            all_printable = false;
+            break;
+        }
+    }
+    if (all_printable) {
+        std::cout << "  text : "
+                  << std::string(found.watermark.begin(), found.watermark.end())
+                  << "\n";
+    }
+    if (!expected.empty()) {
+        std::cout << "  match: " << (found.matched_expected ? "YES" : "NO") << "\n";
+        return found.matched_expected ? 0 : 1;
+    }
+    return 0;
+}
+
 int command_vm(const std::vector<std::string>& args) {
     if (args.size() < 3) {
         throw Error("vm requires a subcommand: assemble, disassemble, or run");
@@ -697,7 +796,6 @@ int command_vm(const std::vector<std::string>& args) {
 int run(const std::vector<std::string>& arguments,
         std::span<const uint8_t> self_image,
         const std::string& self_path) {
-    (void)self_path;
     if (arguments.size() < 2) {
         print_usage();
         return 0;
@@ -708,10 +806,11 @@ int run(const std::vector<std::string>& arguments,
         print_usage();
         return 0;
     }
-    if (command == "pack") return command_pack(arguments, self_image);
+    if (command == "pack") return command_pack(arguments, self_image, self_path);
     if (command == "inspect") return command_inspect(arguments);
     if (command == "vm") return command_vm(arguments);
     if (command == "license") return command_license(arguments);
+    if (command == "watermark") return command_watermark(arguments);
     throw Error("unknown command: " + command);
 }
 

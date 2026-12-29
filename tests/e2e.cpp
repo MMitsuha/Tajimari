@@ -16,7 +16,9 @@
 #include "tajimari/archive.hpp"
 #include "tajimari/base.hpp"
 #include "tajimari/binary.hpp"
+#include "tajimari/license.hpp"
 #include "tajimari/platform.hpp"
+#include "tajimari/project.hpp"
 #include "tajimari/runtime_config.hpp"
 #include "tajimari/targetvm.hpp"
 #include "tajimari/vm.hpp"
@@ -791,7 +793,7 @@ void test_pack_modes_and_inspect(TestContext& context) {
         check(inspect.exit_code == 0 && contains(inspect.out, "anti-vm"), "inspect anti-vm flag");
         RunResult run = context.run(anti_vm_path, {"10"});
         if (tajimari::platform::virtual_machine_present()) {
-            expect_result(run, 1, "", "Tajimari: virtual machine detected\n",
+            expect_result(run, 1, "", "unsupported environment\n",
                           "anti-vm mode under hypervisor");
         } else {
             expect_result(run, 0, kFib10Out, "", "anti-vm mode on host");
@@ -807,11 +809,53 @@ void test_pack_modes_and_inspect(TestContext& context) {
               !contains(inspect_native.out, "Tajimari archive footer"),
           "inspect native executable prints headers without archive footer");
 
-    // Explicit shell image.
+    // Explicit shell image (--shell tajimari) vs default lightweight tajimari_stub.
     std::string shell_output = context.scratch_exe("shell_image");
     check(pack_executable(context, sample, shell_output, {"--seed", "11", "--shell", tajimari}).exit_code == 0,
           "pack with --shell exits 0");
     expect_result(context.run(shell_output, {"10"}), 0, kFib10Out, "", "--shell protected run");
+
+    std::string stub_output = context.scratch_exe("stub_default");
+    check(pack_executable(context, sample, stub_output, {"--seed", "11"}).exit_code == 0,
+          "default pack with tajimari_stub exits 0");
+    expect_result(context.run(stub_output, {"10"}), 0, kFib10Out, "", "default stub run");
+    {
+        auto stub_bytes = tajimari::platform::read_file(stub_output);
+        auto full_bytes = tajimari::platform::read_file(shell_output);
+        check(stub_bytes.size() < full_bytes.size(),
+              "default tajimari_stub output is smaller than full tajimari CLI shell");
+        std::string stub_raw(stub_bytes.begin(), stub_bytes.end());
+        std::string stub_lower = stub_raw;
+        std::transform(stub_lower.begin(), stub_lower.end(), stub_lower.begin(),
+                       [](unsigned char c) {
+                           return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a')
+                                                         : static_cast<char>(c);
+                       });
+        // Check against shell + footer regions (excluding only the target's
+        // filename identifier that macOS codesign may store when input is named
+        // tajimari_*). Re-pack with a neutral input filename to audit strictly.
+        std::string neutral_in =
+            context.write_exe("app_target", tajimari::platform::read_file(sample));
+        std::string neutral_out = context.scratch_exe("app_target_out");
+        check(pack_executable(context, neutral_in, neutral_out, {"--seed", "11"}).exit_code == 0,
+              "neutral-named pack exits 0");
+        auto neutral_bytes = tajimari::platform::read_file(neutral_out);
+        std::string neutral_raw(neutral_bytes.begin(), neutral_bytes.end());
+        std::string neutral_lower = neutral_raw;
+        std::transform(neutral_lower.begin(), neutral_lower.end(), neutral_lower.begin(),
+                       [](unsigned char c) {
+                           return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a')
+                                                         : static_cast<char>(c);
+                       });
+        check(!contains(neutral_lower, "tajimari") &&
+                  !contains(neutral_raw, "TJMR") &&
+                  !contains(neutral_raw, "TJHWID") &&
+                  !contains(neutral_raw, "PushImm") &&
+                  !contains(neutral_raw, "expand 32-byte k") &&
+                  !contains(neutral_raw, "HostNativeBridge") &&
+                  !contains(neutral_raw, "NativeHandlerTable"),
+              "default tajimari_stub output hides tool brand, magic, RTTI, and VM mnemonics");
+    }
 
     // Seed determinism.
     auto pack_seed = [&](const std::string& stem, const std::string& seed) {
@@ -842,14 +886,16 @@ void test_pack_modes_and_inspect(TestContext& context) {
     auto tampered = packed_bytes;
     tampered[static_cast<size_t>(footer->payload_offset)] ^= 0x5A;
     RunResult tampered_run = context.run(context.write_exe("tampered_run", tampered), {"10"});
-    check(tampered_run.exit_code != 0 && contains(tampered_run.err, "Tajimari error"),
-          "tampered payload reports integrity error");
+    check(tampered_run.exit_code != 0 && contains(tampered_run.err, "runtime error") &&
+              !contains(tampered_run.err, "Tajimari"),
+          "tampered payload reports neutral runtime error");
 
     auto bad_hash = packed_bytes;
     bad_hash[bad_hash.size() - tajimari::pack::FOOTER_SIZE + 64] ^= 1;
     RunResult bad_hash_run = context.run(context.write_exe("tampered_hash", bad_hash), {"10"});
-    check(bad_hash_run.exit_code != 0 && contains(bad_hash_run.err, "Tajimari error"),
-          "corrupted footer hash reports error");
+    check(bad_hash_run.exit_code != 0 && contains(bad_hash_run.err, "runtime error") &&
+              !contains(bad_hash_run.err, "Tajimari"),
+          "corrupted footer hash reports neutral runtime error");
 }
 
 void test_sdk_licensing_and_virtual_files(TestContext& context) {
@@ -1272,8 +1318,9 @@ void test_tampering_and_integrity(TestContext& context) {
         std::string path = context.write_exe(stem, mutated);
         if (check_launch) {
             RunResult run = context.run(path, {"10"});
-            check(run.exit_code != 0 && contains(run.err, needle),
-                  label + " fails launch: " + run.err);
+            check(run.exit_code != 0 && contains(run.err, "runtime error") &&
+                      !contains(run.err, "Tajimari"),
+                  label + " fails launch cleanly without tool brand: " + run.err);
         }
         RunResult inspect = context.run(tajimari, {"inspect", path});
         check(inspect.exit_code != 0 && contains(inspect.err, needle),
@@ -1334,7 +1381,8 @@ void test_tampering_and_integrity(TestContext& context) {
         bytes[static_cast<size_t>(f->payload_offset + f->payload_size / 2)] ^= 0x11;
         RunResult run =
             context.run(context.write_exe("tamper_mutated_" + flag.substr(2), bytes), {"10"});
-        check(run.exit_code != 0 && contains(run.err, "Tajimari error"),
+        check(run.exit_code != 0 && contains(run.err, "runtime error") &&
+                  !contains(run.err, "Tajimari"),
               "tampered payload rejected in " + flag + " mode");
     }
 
@@ -1861,6 +1909,449 @@ void test_concurrency_and_nested_callbacks(TestContext& context) {
     }
 }
 
+void test_selective_function_virtualization(TestContext& context) {
+    const std::string tajimari = context.binary("tajimari");
+    const std::string sample = context.binary("tajimari_fibonacci");
+
+    // CLI error handling for --virtualize-function works on all platforms.
+    expect_cli_fail(context, {"pack", sample, "--virtualize-function"},
+                    "--virtualize-function missing argument");
+    expect_cli_fail(context, {"pack", sample, "--virtualize-function", "main", "--no-target-vm"},
+                    "--virtualize-function with --no-target-vm");
+    expect_cli_fail(context,
+                    {"pack", sample, "--virtualize-function", "nonexistent_function_xyz_404"},
+                    "--virtualize-function unknown symbol");
+
+#if !defined(__APPLE__) && !defined(__linux__)
+    return;
+#else
+    auto original = tajimari::platform::read_file(sample);
+    auto info = tajimari::binary::parse_binary(original);
+    auto functions = tajimari::targetvm::discover_functions(original, info);
+    check(functions.size() >= 2,
+          "fibonacci sample exposes at least 2 functions for selective virtualization");
+
+    const tajimari::targetvm::FunctionInfo* entry_fn = nullptr;
+    std::vector<const tajimari::targetvm::FunctionInfo*> hookable_non_entry;
+    auto is_crt_helper = [](const std::string& name) {
+        return name == "_start" || name == "deregister_tm_clones" ||
+               name == "register_tm_clones" || name == "__do_global_dtors_aux" ||
+               name == "frame_dummy" || name == "_init" || name == "_fini";
+    };
+    for (const auto& fn : functions) {
+        if (fn.is_entry) {
+            entry_fn = &fn;
+        } else if (fn.can_hook_native && !fn.is_initializer && !is_crt_helper(fn.name)) {
+            hookable_non_entry.push_back(&fn);
+        }
+    }
+    check(entry_fn != nullptr, "fibonacci sample has an entry function");
+    check(!hookable_non_entry.empty(),
+          "fibonacci sample has hookable non-entry functions");
+
+    auto file_range_for = [&](const tajimari::targetvm::FunctionInfo& fn) -> std::pair<size_t, size_t> {
+        for (const auto& sec : info.sections) {
+            if (fn.address >= sec.address && fn.address < sec.address + sec.file_size) {
+                size_t off = static_cast<size_t>(sec.file_offset + (fn.address - sec.address));
+                size_t avail = static_cast<size_t>(sec.file_size - (fn.address - sec.address));
+                return {off, std::min<size_t>(static_cast<size_t>(fn.size), avail)};
+            }
+        }
+        throw Error("could not map function to file range");
+    };
+
+    const auto [entry_off, entry_len] = file_range_for(*entry_fn);
+    const auto [callee_off, callee_len] = file_range_for(*hookable_non_entry[0]);
+
+    // 1. Virtualize ONLY main (virtualized main calling unselected native helpers).
+    {
+        std::string out_path = context.scratch_exe("selective_main_only");
+        RunResult pack = pack_executable(
+            context, sample, out_path,
+            {"--seed", "1201", "--virtualize-function", "main"});
+        if (pack.exit_code != 0) {
+            throw Error("selective main-only pack failed: " + pack.err);
+        }
+        check(contains(pack.out, "1 selected virtualized functions") &&
+                  contains(pack.out, "target-virtualization") &&
+                  contains(pack.out, "code-scrubbed"),
+              "selective main-only pack summary matches: " + pack.out);
+
+        auto unpacked = tajimari::pack::unpack(tajimari::platform::read_file(out_path));
+        auto bundle = tajimari::targetvm::parse_bundle(unpacked.target_vm_blob);
+        check(bundle.selective && bundle.entries.size() == 1 &&
+                  bundle.entries[0].image_offset == entry_fn->image_offset &&
+                  bundle.entries[0].byte_size == entry_fn->size,
+              "main-only bundle is TJMB v3 with 1 entry");
+
+        // Entry function bytes scrubbed; unselected helper bytes preserved verbatim.
+        check(!std::equal(original.begin() + static_cast<std::ptrdiff_t>(entry_off),
+                          original.begin() + static_cast<std::ptrdiff_t>(entry_off + entry_len),
+                          unpacked.payload.begin() + static_cast<std::ptrdiff_t>(entry_off)),
+              "selected main bytes are scrubbed");
+        check(std::equal(original.begin() + static_cast<std::ptrdiff_t>(callee_off),
+                         original.begin() + static_cast<std::ptrdiff_t>(callee_off + callee_len),
+                         unpacked.payload.begin() + static_cast<std::ptrdiff_t>(callee_off)),
+              "unselected helper bytes remain intact native code");
+
+        expect_result(context.run(out_path, {"10"}), 0, kFib10Out, "",
+                      "selective main-only fib(10)");
+        expect_result(context.run(out_path, {"20"}), 0,
+                      "fib(20) = 6765\nfib_iterative(20) = 6765\n", "",
+                      "selective main-only fib(20)");
+
+        RunResult inspect = context.run(tajimari, {"inspect", out_path});
+        check(inspect.exit_code == 0 && contains(inspect.out, "selective v3, 1 virtualized"),
+              "inspect reports selective v3 bundle: " + inspect.out);
+    }
+
+    // 2. Virtualize ONLY hookable non-entry functions (leaving main 100% NATIVE!).
+    // Native main jumps into pre-signed native->VM trampolines for every virtualized callee.
+    {
+        std::string out_path = context.scratch_exe("selective_native_main");
+        std::vector<std::string> flags = {"--seed", "1202"};
+        for (const auto* fn : hookable_non_entry) {
+            flags.push_back("--virtualize-function");
+            flags.push_back("0x" + tajimari::hex_u64(fn->address));
+        }
+        RunResult pack = pack_executable(context, sample, out_path, flags);
+        if (pack.exit_code != 0) {
+            throw Error("selective native-main pack failed: " + pack.err);
+        }
+        check(contains(pack.out, std::to_string(hookable_non_entry.size()) +
+                                     " selected virtualized functions"),
+              "selective native-main pack count matches: " + pack.out);
+
+        auto unpacked = tajimari::pack::unpack(tajimari::platform::read_file(out_path));
+        auto bundle = tajimari::targetvm::parse_bundle(unpacked.target_vm_blob);
+        check(bundle.selective && bundle.entries.size() == hookable_non_entry.size(),
+              "native-main bundle has exact selected non-entry count");
+
+        // Unselected main remains intact native code; selected callee is scrubbed.
+        check(std::equal(original.begin() + static_cast<std::ptrdiff_t>(entry_off),
+                         original.begin() + static_cast<std::ptrdiff_t>(entry_off + entry_len),
+                         unpacked.payload.begin() + static_cast<std::ptrdiff_t>(entry_off)),
+              "unselected main remains intact native code");
+        check(!std::equal(original.begin() + static_cast<std::ptrdiff_t>(callee_off),
+                          original.begin() + static_cast<std::ptrdiff_t>(callee_off + callee_len),
+                          unpacked.payload.begin() + static_cast<std::ptrdiff_t>(callee_off)),
+              "selected non-entry callee bytes are scrubbed");
+
+        expect_result(context.run(out_path, {"10"}), 0, kFib10Out, "",
+                      "selective native-main fib(10)");
+        expect_result(context.run(out_path, {"20"}), 0,
+                      "fib(20) = 6765\nfib_iterative(20) = 6765\n", "",
+                      "selective native-main fib(20)");
+        expect_result(context.run(out_path, {"-1"}), 2, "",
+                      "fibonacci: n must be non-negative\n",
+                      "selective native-main error path");
+    }
+
+    // 3. Selective virtualization combined with hardening flags.
+    {
+        std::string out_path = context.scratch_exe("selective_hardened");
+        RunResult pack = pack_executable(
+            context, sample, out_path,
+            {"--seed", "1203",
+             "--virtualize-function", "0x" + tajimari::hex_u64(entry_fn->address),
+             "--virtualize-function", "0x" + tajimari::hex_u64(hookable_non_entry[0]->address),
+             "--memory-protection", "--string-protection"});
+        if (pack.exit_code != 0) {
+            throw Error("selective hardened pack failed: " + pack.err);
+        }
+        auto unpacked = tajimari::pack::unpack(tajimari::platform::read_file(out_path));
+        auto bundle = tajimari::targetvm::parse_bundle(unpacked.target_vm_blob);
+        check(bundle.selective && bundle.entries.size() == 2,
+              "selective hardened bundle has 2 selected functions");
+        expect_result(context.run(out_path, {"10"}), 0, kFib10Out, "",
+                      "selective hardened fib(10)");
+    }
+#endif
+}
+
+void test_mutation_ultra_and_multivm(TestContext& context) {
+#if !defined(__APPLE__) && !defined(__linux__)
+    (void)context;
+    return;
+#else
+    const std::string tajimari = context.binary("tajimari");
+    const std::string sample = context.binary("tajimari_fibonacci");
+    const std::string kFib20Out = "fib(20) = 6765\nfib_iterative(20) = 6765\n";
+
+    auto original = tajimari::platform::read_file(sample);
+    auto info = tajimari::binary::parse_binary(original);
+    auto funcs = tajimari::targetvm::discover_functions(original, info);
+    const tajimari::targetvm::FunctionInfo* helper_fn = nullptr;
+    for (const auto& fn : funcs) {
+        if (!fn.is_entry && fn.can_hook_native && !fn.is_initializer && fn.size >= 32) {
+            helper_fn = &fn;
+            break;
+        }
+    }
+    check(helper_fn != nullptr, "fibonacci exposes a hookable helper function");
+
+    // 1. Mutation-only on main.
+    {
+        std::string out_path = context.scratch_exe("m1_mutate_main");
+        RunResult pack = pack_executable(
+            context, sample, out_path, {"--seed", "1301", "--mutate-function", "main"});
+        if (pack.exit_code != 0) throw Error("mutate-only pack failed: " + pack.err);
+        check(contains(pack.out, "1 mutated"), "mutate-only summary reports 1 mutated: " + pack.out);
+        expect_result(context.run(out_path, {"20"}), 0, kFib20Out, "", "mutate-only fib(20)");
+    }
+
+    // 2. Full Ultra + Multi-VM (--ultra --vm-count 3).
+    {
+        std::string out_path = context.scratch_exe("m1_ultra_multivm");
+        RunResult pack = pack_executable(
+            context, sample, out_path, {"--seed", "1302", "--ultra", "--vm-count", "3"});
+        if (pack.exit_code != 0) throw Error("ultra multi-vm pack failed: " + pack.err);
+        check(contains(pack.out, "VMs"), "multi-vm pack summary reports VMs: " + pack.out);
+        RunResult insp = context.run(tajimari, {"inspect", out_path});
+        check(insp.exit_code == 0 && contains(insp.out, "v4"),
+              "inspect reports TJMB v4 for multi-VM ultra binary");
+        expect_result(context.run(out_path, {"20"}), 0, kFib20Out, "", "ultra multi-vm fib(20)");
+    }
+
+    // 3. Mixed-Mode (Mutated main + Ultra helper + Multi-VM + Memory Protection).
+    {
+        std::string out_path = context.scratch_exe("m1_mixed_mode");
+        RunResult pack = pack_executable(
+            context, sample, out_path,
+            {"--seed", "1303",
+             "--mutate-function", "main",
+             "--ultra-function", "0x" + tajimari::hex_u64(helper_fn->address),
+             "--vm-count", "2",
+             "--memory-protection"});
+        if (pack.exit_code != 0) throw Error("mixed-mode pack failed: " + pack.err);
+        check(contains(pack.out, "1 mutated"), "mixed-mode reports mutated function: " + pack.out);
+        expect_result(context.run(out_path, {"20"}), 0, kFib20Out, "", "mixed-mode fib(20)");
+    }
+#endif
+}
+
+void test_lock_to_key_revocation_and_crc(TestContext& context) {
+#if !defined(__APPLE__) && !defined(__linux__)
+    (void)context;
+    return;
+#else
+    const std::string tajimari = context.binary("tajimari");
+    const std::string sample = context.binary("tajimari_lock_to_key");
+
+    // 1. Capture expected native secret computation result.
+    RunResult native_res = context.run(sample, {"--no-serial"});
+    check(native_res.exit_code == 0 && contains(native_res.out, "unexpected="),
+          "native lock_to_key computes baseline: " + native_res.out);
+    const size_t eq_pos = native_res.out.find("unexpected=");
+    const size_t nl_pos = native_res.out.find('\n', eq_pos);
+    const std::string expected_val =
+        native_res.out.substr(eq_pos + 11, nl_pos - (eq_pos + 11));
+
+    // 2. Generate Ed25519 keypair + lock-key.
+    RunResult kg = context.run(
+        tajimari, {"license", "keygen", "--seed",
+                   "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff"});
+    check(kg.exit_code == 0, "license keygen succeeds");
+    std::string priv_key, pub_key, lock_key;
+    {
+        std::string txt = normalize_newlines(kg.out);
+        for (size_t s = 0; s < txt.size();) {
+            size_t e = txt.find('\n', s);
+            if (e == std::string::npos) e = txt.size();
+            std::string line = txt.substr(s, e - s);
+            if (line.rfind("private ", 0) == 0) priv_key = line.substr(8);
+            else if (line.rfind("public ", 0) == 0) pub_key = line.substr(7);
+            else if (line.rfind("lock-key ", 0) == 0) lock_key = line.substr(9);
+            s = e + 1;
+        }
+    }
+    check(is_hex64(priv_key) && is_hex64(pub_key) && is_hex64(lock_key),
+          "license keygen prints private, public, and lock-key");
+
+    RunResult gen_ok = context.run(
+        tajimari, {"license", "generate", "--private-key", priv_key, "--user", "ValidUser"});
+    RunResult gen_rev = context.run(
+        tajimari, {"license", "generate", "--private-key", priv_key, "--user", "RevokedUser"});
+    check(gen_ok.exit_code == 0 && gen_rev.exit_code == 0, "serial generation succeeds");
+    const std::string valid_serial = trim_newlines(gen_ok.out);
+    const std::string revoked_serial = trim_newlines(gen_rev.out);
+
+    // 3. Discover locked_secret_compute (by symbol name or sole hookable non-entry function).
+    std::string lock_target_spec = "locked_secret_compute";
+    {
+        auto raw_bin = tajimari::platform::read_file(sample);
+        auto binfo = tajimari::binary::parse_binary(raw_bin);
+        auto funcs = tajimari::targetvm::discover_functions(raw_bin, binfo);
+        bool has_named = false;
+        uint64_t fallback_va = 0;
+        for (const auto& fn : funcs) {
+            if (fn.name == "locked_secret_compute" || fn.name == "_locked_secret_compute") {
+                has_named = true;
+                break;
+            }
+            if (!fn.is_entry && fn.can_hook_native && !fn.is_initializer &&
+                fn.name != "_start" && fn.name != "deregister_tm_clones" &&
+                fn.name != "register_tm_clones" && fn.name != "__do_global_dtors_aux" &&
+                fn.name != "frame_dummy" && fn.name != "_init" && fn.name != "_fini" &&
+                fallback_va == 0) {
+                fallback_va = fn.address;
+            }
+        }
+        if (!has_named && fallback_va != 0) {
+            lock_target_spec = "0x" + tajimari::hex_u64(fallback_va);
+        }
+    }
+
+    // 4. Pack with Ed25519 public key + Lock-to-Key on locked_secret_compute + revocation.
+    const std::string out_path = context.scratch_exe("lock_to_key_protected");
+    RunResult pack = pack_executable(
+        context, sample, out_path,
+        {"--seed", "1401",
+         "--license-public-key", pub_key,
+         "--lock-key", lock_key,
+         "--lock-function", lock_target_spec,
+         "--revoke-serial", revoked_serial,
+         "--memory-protection"});
+    if (pack.exit_code != 0) throw Error("lock-to-key pack failed: " + pack.err);
+    check(contains(pack.out, "1 locked"), "pack reports 1 locked function: " + pack.out);
+
+    // Verify private key and lock_key never appear in the protected file.
+    const auto prot_bytes = tajimari::platform::read_file(out_path);
+    std::vector<uint8_t> raw_lock_key;
+    check(tajimari::license::hex_decode(lock_key, raw_lock_key) && raw_lock_key.size() == 32,
+          "decode lock_key");
+    check(std::search(prot_bytes.begin(), prot_bytes.end(),
+                      raw_lock_key.begin(), raw_lock_key.end()) == prot_bytes.end(),
+          "lock_key is absent from protected binary");
+
+    // 4a. Without a serial: calling locked_secret_compute hard-exits non-zero.
+    RunResult no_ser = context.run(out_path, {"--no-serial"});
+    check(no_ser.exit_code != 0 && !contains(no_ser.out, "unexpected="),
+          "locked function blocked without valid serial");
+
+    // 4b. With revoked serial: returns serial_state=4 (TAJIMARI_SERIAL_REVOKED) and exits 2.
+    RunResult rev_run = context.run(out_path, {revoked_serial});
+    check(rev_run.exit_code == 2 && contains(rev_run.out, "serial_state=4"),
+          "revoked serial rejected with TAJIMARI_SERIAL_REVOKED: " + rev_run.out);
+
+    // 4c. With valid serial: unlocks locked_secret_compute & returns exact value + CRC=1.
+    RunResult ok_run = context.run(out_path, {valid_serial});
+    check(ok_run.exit_code == 0 &&
+              contains(ok_run.out, "crc_before=1") &&
+              contains(ok_run.out, "serial_state=0") &&
+              contains(ok_run.out, "secret_result=" + expected_val),
+          "valid Ed25519 serial unlocks Lock-to-Key function: " + ok_run.out);
+
+    // 5. Real-time TajimariIsValidImageCRC() detects live disk tampering (1 -> 0).
+    const std::string crc_copy = context.scratch_exe("lock_to_key_crc_tamper");
+    std::filesystem::copy_file(out_path, crc_copy, std::filesystem::copy_options::overwrite_existing);
+    RunResult crc_run = context.run(crc_copy, {"ignored", "--tamper-file", crc_copy});
+    check(crc_run.exit_code == 0 &&
+              contains(crc_run.out, "crc_before=1") &&
+              contains(crc_run.out, "crc_after=0"),
+          "TajimariIsValidImageCRC detects live disk tamper (1 -> 0): " + crc_run.out);
+#endif
+}
+
+void test_symbols_project_watermark_and_inplace(TestContext& context) {
+#if !defined(__APPLE__) && !defined(__linux__)
+    (void)context;
+    return;
+#else
+    const std::string tajimari = context.binary("tajimari");
+    const std::string fib_bin = context.binary("tajimari_fibonacci");
+    const std::string kFib20Out = "fib(20) = 6765\nfib_iterative(20) = 6765\n";
+
+    // 1. External .map symbol loading + .tjproj project packing + watermark scan.
+    {
+        auto orig = tajimari::platform::read_file(fib_bin);
+        auto info = tajimari::binary::parse_binary(orig);
+        auto funcs = tajimari::targetvm::discover_functions(orig, info);
+        check(funcs.size() >= 2, "fibonacci has functions for external map");
+        uint64_t helper_va = 0;
+        for (const auto& fn : funcs) {
+            if (!fn.is_entry && fn.can_hook_native && !fn.is_initializer && fn.size >= 32) {
+                helper_va = fn.address;
+                break;
+            }
+        }
+        check(helper_va != 0, "found hookable helper VA");
+
+        const std::string map_path = context.write_text(
+            "custom_fib.map",
+            "0x" + tajimari::hex_u64(helper_va) + " external_secret_helper\n");
+        const std::string out_proj = context.scratch_exe("proj_wm_fib");
+
+        tajimari::packager::PackRequest req;
+        req.input_path = fib_bin;
+        req.output_path = out_proj;
+        req.symbols_path = map_path;
+        req.seed = 1501;
+        req.watermark = tajimari::project::parse_watermark_spec("Customer-ACME-2026");
+        req.ultra_function_names.push_back("external_secret_helper");
+        const std::string proj_path = context.scratch("fib.tjproj");
+        tajimari::project::save_project(proj_path, req);
+
+        RunResult pack = context.run(tajimari, {"pack", "--project", proj_path});
+        if (pack.exit_code != 0) throw Error("project pack failed: " + pack.err);
+        expect_result(context.run(out_proj, {"20"}), 0, kFib20Out, "",
+                      "project-packed binary with external .map symbol runs");
+
+        RunResult wm_ok = context.run(
+            tajimari, {"watermark", "scan", out_proj, "--watermark", "Customer-ACME-2026"});
+        check(wm_ok.exit_code == 0 && contains(wm_ok.out, "match: YES"),
+              "watermark scan matches expected string: " + wm_ok.out);
+        RunResult wm_bad = context.run(
+            tajimari, {"watermark", "scan", out_proj, "--watermark", "Wrong-Customer"});
+        check(wm_bad.exit_code == 1 && contains(wm_bad.out, "match: NO"),
+              "watermark scan rejects mismatched string: " + wm_bad.out);
+    }
+
+    // 2. In-Place Section Injection on executables (Tier-1 + Tier-2) & shared library!
+    {
+        // 2a. Executable Tier-1 (tajimari_fibonacci) — zero shell, tiny size, embedded watermark.
+        const std::string ip_fib = context.scratch_exe("inplace_fib");
+        RunResult pack = context.run(
+            tajimari, {"pack", fib_bin, "-o", ip_fib, "--in-place",
+                       "--watermark", "InPlace-Fib-OK", "--seed", "1502"});
+        if (pack.exit_code != 0) throw Error("in-place fib failed: " + pack.err);
+        check(contains(pack.out, "In-place protected:"), "in-place reports injection: " + pack.out);
+        expect_result(context.run(ip_fib, {"20"}), 0, kFib20Out, "", "in-place fib(20)");
+        RunResult wm = context.run(
+            tajimari, {"watermark", "scan", ip_fib, "--watermark", "InPlace-Fib-OK"});
+        check(wm.exit_code == 0 && contains(wm.out, "match: YES"),
+              "in-place executable watermark scanned: " + wm.out);
+
+        // 2b. Executable Tier-2 (tajimari_stress — large mutated section requiring new segment).
+        const std::string stress_bin = context.binary("tajimari_stress");
+        const std::string ip_stress = context.scratch_exe("inplace_stress");
+        RunResult spack = context.run(
+            tajimari, {"pack", stress_bin, "-o", ip_stress, "--in-place",
+                       "--watermark", "InPlace-Stress-T2", "--seed", "1503"});
+        if (spack.exit_code != 0) throw Error("in-place stress failed: " + spack.err);
+        expect_result(context.run(ip_stress, {}), 0, kStressOut, "", "in-place Tier-2 stress");
+        RunResult swm = context.run(
+            tajimari, {"watermark", "scan", ip_stress, "--watermark", "InPlace-Stress-T2"});
+        check(swm.exit_code == 0 && contains(swm.out, "match: YES"),
+              "in-place Tier-2 watermark scanned: " + swm.out);
+
+        // 2c. Shared library (.dylib / .so) in-place injection loaded via dlopen!
+        const std::string orig_lib = context.callback_library();
+        const std::string ext = std::filesystem::path(orig_lib).extension().string();
+        const std::string ip_lib = context.scratch("libcallback_inplace" + ext);
+        RunResult lpack = context.run(
+            tajimari, {"pack", orig_lib, "-o", ip_lib, "--in-place", "--seed", "1504"});
+        if (lpack.exit_code != 0) throw Error("in-place shared lib failed: " + lpack.err);
+        const std::string expected_out =
+            "nested 95 37.00\nconcurrent 12 1014\nqueue 16300100\n"
+            "atexit second\natexit first\n";
+        expect_result(context.run(context.binary("tajimari_concurrency_callbacks"), {ip_lib}),
+                      0, expected_out, "",
+                      "in-place mutated shared library loaded by concurrency_callbacks");
+    }
+#endif
+}
+
 struct TestCase {
     const char* name;
     void (*function)(TestContext&);
@@ -1901,6 +2392,11 @@ int main(int argc, char** argv) {
             {"stripped binary packing", test_stripped_binary_packing},
             {"runtime io and env edge cases", test_runtime_io_and_env_edge_cases},
             {"concurrency and nested callbacks", test_concurrency_and_nested_callbacks},
+            {"selective function virtualization", test_selective_function_virtualization},
+            {"mutation, ultra, and multi-VM", test_mutation_ultra_and_multivm},
+            {"lock-to-key, revocation, and real-time CRC", test_lock_to_key_revocation_and_crc},
+            {"external symbols, project, watermark, and in-place injection",
+             test_symbols_project_watermark_and_inplace},
             {"crafted bundle rejection", test_crafted_bundle_rejection},
         };
         for (const TestCase& test_case : cases) {

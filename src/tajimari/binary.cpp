@@ -17,7 +17,8 @@ constexpr uint32_t kMaxTableEntries = 200000;
 size_t require_range_u64(std::span<const uint8_t> data, uint64_t offset,
                          uint64_t length, const char* context) {
     if (offset > data.size() || length > data.size() - offset) {
-        throw Error(std::string("truncated data while reading ") + context);
+        (void)context;
+        throw Error(TAJIMARI_MSG(std::string("truncated data while reading ") + context));
     }
     return static_cast<size_t>(offset);
 }
@@ -26,7 +27,8 @@ size_t require_table(std::span<const uint8_t> data, uint64_t offset,
                      uint64_t count, size_t entry_size, const char* context) {
     if (offset > data.size() ||
         (entry_size != 0 && count > (data.size() - offset) / entry_size)) {
-        throw Error(std::string("truncated data while reading ") + context);
+        (void)context;
+        throw Error(TAJIMARI_MSG(std::string("truncated data while reading ") + context));
     }
     return static_cast<size_t>(offset);
 }
@@ -40,13 +42,15 @@ uint64_t read_word(std::span<const uint8_t> data, size_t offset, bool is64,
 std::string read_cstring(std::span<const uint8_t> data, size_t offset,
                          const char* context, size_t max_length = 1024) {
     if (offset >= data.size()) {
-        throw Error(std::string("string offset out of bounds while reading ") + context);
+        (void)context;
+        throw Error(TAJIMARI_MSG(std::string("string offset out of bounds while reading ") + context));
     }
     const size_t limit = std::min(max_length, data.size() - offset);
     const uint8_t* begin = data.data() + offset;
     const auto* nul = static_cast<const uint8_t*>(std::memchr(begin, 0, limit));
     if (nul == nullptr) {
-        throw Error(std::string("unterminated string while reading ") + context);
+        (void)context;
+        throw Error(TAJIMARI_MSG(std::string("unterminated string while reading ") + context));
     }
     return std::string(reinterpret_cast<const char*>(begin),
                        static_cast<size_t>(nul - begin));
@@ -57,7 +61,8 @@ std::string read_cstring_in_window(std::span<const uint8_t> data,
                                    uint64_t window_size, const char* context) {
     const size_t base = require_range_u64(data, window_offset, window_size, context);
     if (index >= window_size) {
-        throw Error(std::string("string index out of bounds while reading ") + context);
+        (void)context;
+        throw Error(TAJIMARI_MSG(std::string("string index out of bounds while reading ") + context));
     }
     return read_cstring(
         data.subspan(base, static_cast<size_t>(window_size)), index, context);
@@ -115,15 +120,18 @@ public:
             }
             const uint64_t delta = rva - section_rva;
             if (delta >= section.file_size) {
-                throw Error(std::string("RVA outside raw section data while reading ") + context);
+                (void)context;
+                throw Error(TAJIMARI_MSG(std::string("RVA outside raw section data while reading ") + context));
             }
             const uint64_t offset = section.file_offset + delta;
             if (offset >= data_.size()) {
-                throw Error(std::string("RVA file offset out of bounds while reading ") + context);
+                (void)context;
+                throw Error(TAJIMARI_MSG(std::string("RVA file offset out of bounds while reading ") + context));
             }
             return static_cast<size_t>(offset);
         }
-        throw Error("RVA " + hex_u64(rva) + " not found in any section while reading " + context);
+        (void)context;
+        throw Error(TAJIMARI_MSG("RVA " + hex_u64(rva) + " not found in any section while reading " + context));
     }
 
     void record_import_name(size_t file_offset, size_t length) {
@@ -313,6 +321,10 @@ void parse_pe_coff_symbols(std::span<const uint8_t> data, BinaryInfo& info,
             const bool is_main = is_main_symbol(name, true);
             if ((type & 0x20U) != 0 || is_main) {
                 info.function_addresses.push_back(address);
+                if (!name.empty()) {
+                    info.functions.push_back(
+                        FunctionSymbol{name, address, 0, storage_class == 2});
+                }
             }
             if (info.main_entry_point == 0 && is_main) {
                 info.main_entry_point = address;
@@ -450,20 +462,21 @@ struct ElfLayout {
     size_t sym_info_off;
     size_t sym_shndx_off;
     size_t sym_value_off;
+    size_t sym_size_off;
 };
 
 constexpr ElfLayout kElf32Layout{
     52, 28, 32, 42,
     32, 24, 4, 8, 16,
     40, 12, 16, 20, 24, 36,
-    16, 12, 14, 4,
+    16, 12, 14, 4, 8,
 };
 
 constexpr ElfLayout kElf64Layout{
     64, 32, 40, 54,
     56, 4, 8, 16, 32,
     64, 16, 24, 32, 40, 56,
-    24, 4, 6, 8,
+    24, 4, 6, 8, 16,
 };
 
 struct ElfLoadSegment {
@@ -810,8 +823,12 @@ void parse_elf_symbols(std::span<const uint8_t> data, BinaryInfo& info,
 
             const uint8_t bind = static_cast<uint8_t>(info_byte >> 4);
             const uint8_t type = static_cast<uint8_t>(info_byte & 0xF);
+            const uint64_t sym_size = read_word(data, offset + layout.sym_size_off,
+                                                elf64, "ELF symbol size");
             if (section_index != 0 && value != 0 && type == 2) {  // STT_FUNC
                 info.function_addresses.push_back(value);
+                info.functions.push_back(
+                    FunctionSymbol{name, value, sym_size, bind == 1 || bind == 2});
             }
             if (section_index == 0 && is_dynsym) {
                 record_import_range(info, str_address, name_index, name.size());
@@ -1078,8 +1095,10 @@ void parse_macho_symtab(std::span<const uint8_t> data, BinaryInfo& info,
 
         const uint8_t type_section = static_cast<uint8_t>(n_type & 0x0E);
         const bool external = (n_type & 0x01) != 0;  // N_EXT
-        if (type_section == 0x0E && value != 0) {  // N_SECT
+        const bool stab_debug = (n_type & 0xE0) != 0;  // N_STAB
+        if (!stab_debug && type_section == 0x0E && value != 0) {  // N_SECT
             info.function_addresses.push_back(value);
+            info.functions.push_back(FunctionSymbol{name, value, 0, external});
         }
         if (type_section == 0 && value == 0) {  // N_UNDF
             if (string_table_address != 0) {

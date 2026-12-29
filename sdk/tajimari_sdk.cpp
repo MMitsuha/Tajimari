@@ -28,10 +28,10 @@ TAJIMARI_SDK_SECTION DispatchFunction resolve_dispatch() {
         return nullptr;
     }
     return reinterpret_cast<DispatchFunction>(
-        GetProcAddress(module, "tajimari_sdk_dispatch"));
+        GetProcAddress(module, "rt_svc_dispatch"));
 #else
     return reinterpret_cast<DispatchFunction>(
-        dlsym(RTLD_DEFAULT, "tajimari_sdk_dispatch"));
+        dlsym(RTLD_DEFAULT, "rt_svc_dispatch"));
 #endif
 }
 

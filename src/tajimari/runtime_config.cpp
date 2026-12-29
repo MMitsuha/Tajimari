@@ -22,6 +22,9 @@ constexpr size_t MAX_PROTECTED_RANGES = 100000;
 constexpr uint8_t FLAG_LICENSE_SECRET = 1U;
 constexpr uint8_t FLAG_PAYLOAD_KEY = 2U;
 constexpr uint8_t FLAG_LICENSE_PUBLIC_KEY = 4U;
+constexpr uint8_t FLAG_MEMORY_CRC = 8U;
+constexpr size_t MAX_REVOKED_SERIALS = 16384;
+constexpr size_t MAX_WATERMARK_BYTES = 4096;
 
 std::span<const uint8_t> as_bytes(std::string_view text) {
     return {reinterpret_cast<const uint8_t*>(text.data()), text.size()};
@@ -33,7 +36,8 @@ struct BlobReader {
 
     void require(size_t count, const char* context) const {
         if (count > blob.size() - cursor) {
-            throw Error(std::string("runtime configuration ") + context + " is truncated");
+            (void)context;
+            throw Error(TAJIMARI_MSG(std::string("runtime configuration ") + context + " is truncated"));
         }
     }
 
@@ -61,7 +65,7 @@ struct BlobReader {
 };
 
 void xor_virtual_file(const std::string& name, std::vector<uint8_t>& data) {
-    const auto mask = crypto::sha256(as_bytes("TJRT-vfile-v1:" + name));
+    const auto mask = crypto::sha256(as_bytes(TAJIMARI_OBFSTR("TJRT-vfile-v1:") + name));
     for (size_t i = 0; i < data.size(); ++i) {
         const uint8_t stream = static_cast<uint8_t>(
             mask[i % mask.size()] ^ static_cast<uint8_t>((i * 0x5D + 0xA7) & 0xFF));
@@ -133,12 +137,16 @@ std::vector<uint8_t> append_config(std::vector<uint8_t> payload,
     if (config.empty()) {
         return payload;
     }
+    const bool needs_v4 = !config.revoked_serial_hashes.empty() ||
+                          !config.watermark.empty() ||
+                          config.memory_crc_enabled;
     std::vector<uint8_t> blob;
-    append_u8(blob, 3);  // version
+    append_u8(blob, needs_v4 ? 4U : 3U);  // version
     uint8_t flags = 0;
     if (config.has_license_secret) flags |= FLAG_LICENSE_SECRET;
     if (config.has_payload_key) flags |= FLAG_PAYLOAD_KEY;
     if (config.has_license_public_key) flags |= FLAG_LICENSE_PUBLIC_KEY;
+    if (config.memory_crc_enabled) flags |= FLAG_MEMORY_CRC;
     append_u8(blob, flags);
     if (config.has_license_secret) append_bytes(blob, config.license_secret);
     if (config.has_license_public_key) append_bytes(blob, config.license_public_key);
@@ -164,12 +172,35 @@ std::vector<uint8_t> append_config(std::vector<uint8_t> payload,
     }
     append_range_list(blob, config.string_ranges);
     append_range_list(blob, config.resource_ranges);
+    if (needs_v4) {
+        if (config.revoked_serial_hashes.size() > MAX_REVOKED_SERIALS) {
+            throw Error("too many revoked serial entries");
+        }
+        if (config.watermark.size() > MAX_WATERMARK_BYTES) {
+            throw Error("watermark exceeds maximum size");
+        }
+        append_u32(blob, static_cast<uint32_t>(config.revoked_serial_hashes.size()));
+        for (const std::array<uint8_t, 32>& h : config.revoked_serial_hashes) {
+            append_bytes(blob, h);
+        }
+        append_u16(blob, static_cast<uint16_t>(config.watermark.size()));
+        if (!config.watermark.empty()) {
+            std::vector<uint8_t> obf_wm = config.watermark;
+            const auto wm_mask = crypto::sha256(as_bytes(TAJIMARI_OBFSTR("TJRT-wm-v1")));
+            for (size_t i = 0; i < obf_wm.size(); ++i) {
+                obf_wm[i] ^= static_cast<uint8_t>(wm_mask[i % wm_mask.size()] ^ (i * 0x3DU));
+            }
+            append_bytes(blob, obf_wm);
+        }
+    }
     if (blob.size() > MAX_CONFIG_SIZE) {
         throw Error("runtime configuration is too large");
     }
     append_bytes(payload, blob);
     append_u32(payload, static_cast<uint32_t>(blob.size()));
-    append_u32(payload, TRAILER_MAGIC);
+    volatile uint32_t magic_mask = 0x5C39A17EU;
+    const uint32_t magic = (TRAILER_MAGIC ^ 0x5C39A17EU) ^ magic_mask;
+    append_u32(payload, magic);
     return payload;
 }
 
@@ -180,7 +211,9 @@ Extracted extract_config(std::span<const uint8_t> payload_with_trailer) {
         return result;
     }
     const size_t suffix = result.payload.size() - TRAILER_SUFFIX;
-    if (read_u32(result.payload, suffix + 4, "runtime config magic") != TRAILER_MAGIC) {
+    volatile uint32_t magic_mask = 0x5C39A17EU;
+    const uint32_t expected_magic = (TRAILER_MAGIC ^ 0x5C39A17EU) ^ magic_mask;
+    if (read_u32(result.payload, suffix + 4, "runtime config magic") != expected_magic) {
         return result;
     }
     const uint32_t blob_size = read_u32(result.payload, suffix, "runtime config size");
@@ -190,14 +223,17 @@ Extracted extract_config(std::span<const uint8_t> payload_with_trailer) {
     const size_t blob_offset = suffix - blob_size;
     BlobReader reader{
         std::span<const uint8_t>(result.payload.data() + blob_offset, blob_size)};
-    if (reader.blob.size() < 2 || (reader.blob[0] != 2 && reader.blob[0] != 3)) {
+    if (reader.blob.size() < 2 ||
+        (reader.blob[0] != 2 && reader.blob[0] != 3 && reader.blob[0] != 4)) {
         throw Error("unsupported runtime configuration version");
     }
     const uint8_t version = reader.read<uint8_t>("header");
     const uint8_t flags = reader.read<uint8_t>("header");
     const uint8_t allowed_flags =
-        version >= 3 ? (FLAG_LICENSE_SECRET | FLAG_PAYLOAD_KEY | FLAG_LICENSE_PUBLIC_KEY)
-                     : (FLAG_LICENSE_SECRET | FLAG_PAYLOAD_KEY);
+        version >= 4 ? (FLAG_LICENSE_SECRET | FLAG_PAYLOAD_KEY |
+                        FLAG_LICENSE_PUBLIC_KEY | FLAG_MEMORY_CRC)
+        : (version >= 3 ? (FLAG_LICENSE_SECRET | FLAG_PAYLOAD_KEY | FLAG_LICENSE_PUBLIC_KEY)
+                        : (FLAG_LICENSE_SECRET | FLAG_PAYLOAD_KEY));
     if ((flags & ~allowed_flags) != 0) {
         throw Error("runtime configuration contains unknown flags");
     }
@@ -214,6 +250,9 @@ Extracted extract_config(std::span<const uint8_t> payload_with_trailer) {
     if ((flags & FLAG_PAYLOAD_KEY) != 0) {
         reader.array(config.payload_key, "payload key");
         config.has_payload_key = true;
+    }
+    if (version >= 4 && (flags & FLAG_MEMORY_CRC) != 0) {
+        config.memory_crc_enabled = true;
     }
     config.build_date.year = reader.read<uint16_t>("header");
     config.build_date.month = reader.read<uint8_t>("header");
@@ -235,6 +274,31 @@ Extracted extract_config(std::span<const uint8_t> payload_with_trailer) {
     }
     config.string_ranges = read_range_list(reader);
     config.resource_ranges = read_range_list(reader);
+    if (version >= 4) {
+        const uint32_t revoked_count = reader.read<uint32_t>("revoked list");
+        if (revoked_count > MAX_REVOKED_SERIALS) {
+            throw Error("runtime configuration has too many revoked serials");
+        }
+        config.revoked_serial_hashes.reserve(revoked_count);
+        for (uint32_t i = 0; i < revoked_count; ++i) {
+            std::array<uint8_t, 32> h{};
+            reader.array(h, "revoked hash");
+            config.revoked_serial_hashes.push_back(h);
+        }
+        const uint16_t wm_len = reader.read<uint16_t>("watermark length");
+        if (wm_len > MAX_WATERMARK_BYTES) {
+            throw Error("runtime configuration watermark is too large");
+        }
+        if (wm_len > 0) {
+            const auto wm_bytes = reader.slice(wm_len, "watermark");
+            config.watermark.assign(wm_bytes.begin(), wm_bytes.end());
+            const auto wm_mask = crypto::sha256(as_bytes(TAJIMARI_OBFSTR("TJRT-wm-v1")));
+            for (size_t i = 0; i < config.watermark.size(); ++i) {
+                config.watermark[i] ^=
+                    static_cast<uint8_t>(wm_mask[i % wm_mask.size()] ^ (i * 0x3DU));
+            }
+        }
+    }
     if (reader.cursor != reader.blob.size()) {
         throw Error("runtime configuration has trailing bytes");
     }

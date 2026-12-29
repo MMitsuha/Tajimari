@@ -72,8 +72,13 @@ private:
     }
 
     std::array<uint32_t, 16> build_state(uint32_t counter) const {
+        volatile uint32_t sigma_mask = 0xA55A3C69U;
+        const uint32_t m = sigma_mask;
         std::array<uint32_t, 16> state{
-            0x61707865U, 0x3320646eU, 0x79622d32U, 0x6b206574U};
+            (0x61707865U ^ 0xA55A3C69U) ^ m,
+            (0x3320646eU ^ 0xA55A3C69U) ^ m,
+            (0x79622d32U ^ 0xA55A3C69U) ^ m,
+            (0x6b206574U ^ 0xA55A3C69U) ^ m};
         for (size_t i = 0; i < 8; ++i) {
             state[4 + i] = load_le32(key_.data() + i * 4);
         }

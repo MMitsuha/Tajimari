@@ -210,9 +210,57 @@ constexpr std::array<KindInfo, static_cast<size_t>(Kind::Count)> kKindTable = {{
     {Kind::ExtOp,         "ExtOp",         "extop",         ParseForm::Imm,       WireForm::Imm64},
 }};
 
+constexpr WireForm wire_form_of(Kind kind) {
+    switch (kind) {
+        case Kind::PushImm:
+        case Kind::CallNative:
+        case Kind::ExtOp:
+            return WireForm::Imm64;
+        case Kind::PushReg:
+        case Kind::PopReg:
+        case Kind::CallNativeReg:
+            return WireForm::Reg1;
+        case Kind::Load8:
+        case Kind::Load16:
+        case Kind::Load32:
+        case Kind::Load64:
+        case Kind::Store8:
+        case Kind::Store16:
+        case Kind::Store32:
+        case Kind::Store64:
+            return WireForm::Reg3;
+        case Kind::Jmp:
+        case Kind::Je:
+        case Kind::Jne:
+        case Kind::Jlt:
+        case Kind::Jgt:
+        case Kind::Jle:
+        case Kind::Jge:
+        case Kind::JSlt:
+        case Kind::JSle:
+        case Kind::JSgt:
+        case Kind::JSge:
+        case Kind::Call:
+        case Kind::Jcs:
+        case Kind::Jcc:
+        case Kind::Jhi:
+        case Kind::Jls:
+        case Kind::Jmi:
+        case Kind::Jpl:
+        case Kind::Jvs:
+        case Kind::Jvc:
+            return WireForm::Target;
+        default:
+            return WireForm::None;
+    }
+}
+
 constexpr bool verify_kind_table() {
     for (size_t i = 0; i < kKindTable.size(); ++i) {
         if (static_cast<size_t>(kKindTable[i].kind) != i) {
+            return false;
+        }
+        if (wire_form_of(kKindTable[i].kind) != kKindTable[i].wire_form) {
             return false;
         }
     }
@@ -1115,11 +1163,10 @@ void encode_operands(FieldEncoder& encoder, uint64_t salt, uint32_t index,
     auto put = [&](unsigned width, uint64_t value) {
         encoder.put(slot, index, field++, width, value);
     };
-    const KindInfo* info = kind_info(instruction.kind);
-    if (info == nullptr) {
+    if (static_cast<size_t>(instruction.kind) >= static_cast<size_t>(Kind::Count)) {
         throw Error("invalid VM handler kind");
     }
-    switch (info->wire_form) {
+    switch (wire_form_of(instruction.kind)) {
         case WireForm::Imm64: {
             uint32_t lo = static_cast<uint32_t>(instruction.immediate & 0xFFFFFFFFULL);
             uint32_t hi = static_cast<uint32_t>(instruction.immediate >> 32);
@@ -1163,11 +1210,10 @@ void decode_operands(FieldDecoder& decoder, uint32_t index, uint8_t slot,
     auto get = [&](unsigned width) -> uint64_t {
         return decoder.get(slot, index, field++, width);
     };
-    const KindInfo* info = kind_info(instruction.kind);
-    if (info == nullptr) {
+    if (static_cast<size_t>(instruction.kind) >= static_cast<size_t>(Kind::Count)) {
         throw Error("invalid VM handler kind");
     }
-    switch (info->wire_form) {
+    switch (wire_form_of(instruction.kind)) {
         case WireForm::Imm64: {
             uint32_t a = static_cast<uint32_t>(get(32));
             uint32_t b = static_cast<uint32_t>(get(32));
@@ -1232,11 +1278,31 @@ struct NativeHandlerArgs {
 
 using NativeHandlerFunction = uint64_t (*)(NativeHandlerArgs*);
 
+struct ThreadedStep {
+    NativeHandlerFunction fn;  // offset 0
+    uint64_t expected_token;   // offset 8
+    uint64_t immediate;        // offset 16
+    uint64_t r0;               // offset 24
+    uint64_t r1;               // offset 32
+    uint64_t r2;               // offset 40
+};
+static_assert(sizeof(ThreadedStep) == 48, "ThreadedStep layout");
+
+struct ThreadedRunState {
+    NativeHandlerArgs* args;    // offset 0
+    const ThreadedStep* steps;  // offset 8
+    uint64_t count;             // offset 16
+};
+static_assert(sizeof(ThreadedRunState) == 24, "ThreadedRunState layout");
+
+using ThreadedRunnerFunction = uint64_t (*)(ThreadedRunState*);
+
 struct NativeHandlerTable {
     void* code = nullptr;
     size_t code_size = 0;
     std::array<NativeHandlerFunction, SLOT_COUNT> thunks{};
     std::array<NativeHandlerFunction, SLOT_COUNT> check_thunks{};
+    ThreadedRunnerFunction threaded_runner = nullptr;
     std::array<uint64_t, SLOT_COUNT> tokens{};
     std::array<Kind, SLOT_COUNT> kinds{};
     std::array<bool, SLOT_COUNT> native_semantics{};
@@ -1255,12 +1321,25 @@ constexpr uint64_t kHandlerCodeSecret = 0xE7D4B9F21A6C5307ULL;
 constexpr uint64_t kHandlerTokenSecret = 0x2C9F5B7E4A1D8033ULL;
 constexpr size_t THUNK_STRIDE = 512;
 
+bool is_direct_memory_kind(Kind kind) {
+    return (kind >= Kind::Load8 && kind <= Kind::Load64) ||
+           (kind >= Kind::Store8 && kind <= Kind::Store64);
+}
+
 bool is_native_semantic_kind(Kind kind) {
     switch (kind) {
         case Kind::PushImm:
         case Kind::PushReg:
         case Kind::PopReg:
         case Kind::Nop:
+        case Kind::Load8:
+        case Kind::Load16:
+        case Kind::Load32:
+        case Kind::Load64:
+        case Kind::Store8:
+        case Kind::Store16:
+        case Kind::Store32:
+        case Kind::Store64:
         case Kind::Add:
         case Kind::Sub:
         case Kind::Xor:
@@ -1439,6 +1518,44 @@ void emit_native_semantic_thunk(std::vector<uint8_t>& code, Kind kind,
             break;
         case Kind::Nop:
             break;
+        case Kind::Load8:
+        case Kind::Load16:
+        case Kind::Load32:
+        case Kind::Load64: {
+            // regs[r0] = *(uintN_t*)(regs[r1] + regs[r2])
+            emit.ldr(regs, args, 0);
+            emit.ldr(index, args, 56);          // r1
+            emit.ldr_index(index, regs, index); // regs[r1]
+            emit.ldr(value, args, 64);          // r2
+            emit.ldr_index(value, regs, value); // regs[r2]
+            emit.rrr(0x8B000000U, index, index, value);  // addr = x4
+            if (kind == Kind::Load8) emit.word(0x39400086U);       // LDRB W6, [X4]
+            else if (kind == Kind::Load16) emit.word(0x79400086U); // LDRH W6, [X4]
+            else if (kind == Kind::Load32) emit.word(0xB9400086U); // LDR  W6, [X4]
+            else emit.word(0xF9400086U);                           // LDR  X6, [X4]
+            emit.ldr(temp, args, 48);           // r0
+            emit.str_index(other, regs, temp);  // regs[r0] = x6
+            break;
+        }
+        case Kind::Store8:
+        case Kind::Store16:
+        case Kind::Store32:
+        case Kind::Store64: {
+            // *(uintN_t*)(regs[r0] + regs[r2]) = regs[r1]
+            emit.ldr(regs, args, 0);
+            emit.ldr(index, args, 48);          // r0
+            emit.ldr_index(index, regs, index); // regs[r0]
+            emit.ldr(value, args, 64);          // r2
+            emit.ldr_index(value, regs, value); // regs[r2]
+            emit.rrr(0x8B000000U, index, index, value);  // addr = x4
+            emit.ldr(other, args, 56);          // r1
+            emit.ldr_index(other, regs, other); // x6 = regs[r1]
+            if (kind == Kind::Store8) emit.word(0x39000086U);       // STRB W6, [X4]
+            else if (kind == Kind::Store16) emit.word(0x79000086U); // STRH W6, [X4]
+            else if (kind == Kind::Store32) emit.word(0xB9000086U); // STR  W6, [X4]
+            else emit.word(0xF9000086U);                            // STR  X6, [X4]
+            break;
+        }
         default: {
             if (!is_native_semantic_kind(kind)) {
                 break;
@@ -1482,6 +1599,51 @@ void emit_native_semantic_thunk(std::vector<uint8_t>& code, Kind kind,
         }
     }
     emit.mov_imm(0, token);
+    emit.ret();
+}
+
+void emit_threaded_runner(std::vector<uint8_t>& code) {
+    Arm64Emitter emit{code};
+    // Prologue: save x29, x30, x19..x23 (64-byte frame, 16-byte aligned).
+    emit.word(0xA9BC7BFDU);  // stp x29, x30, [sp, #-64]!
+    emit.word(0xA90153F3U);  // stp x19, x20, [sp, #16]
+    emit.word(0xA9025BF5U);  // stp x21, x22, [sp, #32]
+    emit.word(0xF9001BF7U);  // str x23, [sp, #48]
+
+    emit.ldr(19, 0, 0);      // x19 = state->args
+    emit.ldr(20, 0, 8);      // x20 = state->steps
+    emit.ldr(21, 0, 16);     // x21 = state->count
+
+    // Loop (word 7):
+    emit.word(0xB4000000U | (18U << 5) | 21U);  // cbz x21, done_ok (+18 words)
+    emit.ldr(22, 20, 0);     // x22 = step->fn
+    emit.ldr(23, 20, 8);     // x23 = step->expected_token
+    emit.ldr(8, 20, 16);     // step->immediate
+    emit.str(8, 19, 32);     // args->immediate
+    emit.ldr(8, 20, 24);     // step->r0
+    emit.str(8, 19, 48);     // args->r0
+    emit.ldr(8, 20, 32);     // step->r1
+    emit.str(8, 19, 56);     // args->r1
+    emit.ldr(8, 20, 40);     // step->r2
+    emit.str(8, 19, 64);     // args->r2
+    emit.word(0xAA1303E0U);  // mov x0, x19
+    emit.word(0xD63F02C0U);  // blr x22
+    emit.word(0xEB17001FU);  // cmp x0, x23
+    emit.word(0x54000001U | (6U << 5));  // b.ne fail (+6 words)
+    emit.add_imm(20, 20, 48);
+    emit.sub_imm(21, 21, 1);
+    emit.word(0x14000000U | (static_cast<uint32_t>(-17) & 0x03FFFFFFU));  // b loop
+
+    // done_ok (word 25):
+    emit.word(0xD2800020U);  // mov x0, #1
+    emit.word(0x14000002U);  // b epilogue (+2 words)
+    // fail (word 27):
+    emit.word(0xD2800000U);  // mov x0, #0
+    // epilogue (word 28):
+    emit.word(0xF9401BF7U);  // ldr x23, [sp, #48]
+    emit.word(0xA9425BF5U);  // ldp x21, x22, [sp, #32]
+    emit.word(0xA94153F3U);  // ldp x19, x20, [sp, #16]
+    emit.word(0xA8C47BFDU);  // ldp x29, x30, [sp], #64
     emit.ret();
 }
 #else
@@ -1666,6 +1828,54 @@ void emit_native_semantic_thunk(std::vector<uint8_t>& code, Kind kind,
         }
         case Kind::Nop:
             break;
+        case Kind::Load8:
+        case Kind::Load16:
+        case Kind::Load32:
+        case Kind::Load64: {
+            // regs[r0] = *(uintN_t*)(regs[r1] + regs[r2])
+            emit.load_disp(9, args, 0);          // r9 = regs
+            emit.load_disp(8, args, 56);         // r8 = r1
+            emit.mov_sib(true, 8, 9, 8, 0);      // r8 = regs[r1]
+            emit.load_disp(10, args, 64);        // r10 = r2
+            emit.mov_sib(true, 10, 9, 10, 0);    // r10 = regs[r2]
+            emit.rr(0x01, 8, 10);                // r8 += r10 (addr)
+            if (kind == Kind::Load8) {
+                emit.byte(0x41); emit.byte(0x0F); emit.byte(0xB6); emit.byte(0x00);
+            } else if (kind == Kind::Load16) {
+                emit.byte(0x41); emit.byte(0x0F); emit.byte(0xB7); emit.byte(0x00);
+            } else if (kind == Kind::Load32) {
+                emit.byte(0x41); emit.byte(0x8B); emit.byte(0x00);
+            } else {
+                emit.byte(0x49); emit.byte(0x8B); emit.byte(0x00);
+            }
+            emit.load_disp(10, args, 48);        // r10 = r0
+            emit.mov_sib(false, 0, 9, 10, 0);    // regs[r0] = rax
+            break;
+        }
+        case Kind::Store8:
+        case Kind::Store16:
+        case Kind::Store32:
+        case Kind::Store64: {
+            // *(uintN_t*)(regs[r0] + regs[r2]) = regs[r1]
+            emit.load_disp(9, args, 0);          // r9 = regs
+            emit.load_disp(8, args, 48);         // r8 = r0
+            emit.mov_sib(true, 8, 9, 8, 0);      // r8 = regs[r0]
+            emit.load_disp(10, args, 64);        // r10 = r2
+            emit.mov_sib(true, 10, 9, 10, 0);    // r10 = regs[r2]
+            emit.rr(0x01, 8, 10);                // r8 += r10 (addr)
+            emit.load_disp(10, args, 56);        // r10 = r1
+            emit.mov_sib(true, 0, 9, 10, 0);     // rax = regs[r1]
+            if (kind == Kind::Store8) {
+                emit.byte(0x41); emit.byte(0x88); emit.byte(0x00);
+            } else if (kind == Kind::Store16) {
+                emit.byte(0x66); emit.byte(0x41); emit.byte(0x89); emit.byte(0x00);
+            } else if (kind == Kind::Store32) {
+                emit.byte(0x41); emit.byte(0x89); emit.byte(0x00);
+            } else {
+                emit.byte(0x49); emit.byte(0x89); emit.byte(0x00);
+            }
+            break;
+        }
         default: {
             if (!is_native_semantic_kind(kind)) {
                 break;
@@ -1712,10 +1922,85 @@ void emit_native_semantic_thunk(std::vector<uint8_t>& code, Kind kind,
     emit.junk(rng);
     emit.byte(0xC3);  // RET
 }
+
+void emit_threaded_runner(std::vector<uint8_t>& code) {
+    X86Emitter emit{code};
+    auto push_r = [&](uint8_t r) {
+        if (r >= 8) emit.byte(0x41);
+        emit.byte(static_cast<uint8_t>(0x50 + (r & 7U)));
+    };
+    auto pop_r = [&](uint8_t r) {
+        if (r >= 8) emit.byte(0x41);
+        emit.byte(static_cast<uint8_t>(0x58 + (r & 7U)));
+    };
+    // Save 5 callee-saved regs (40B + 8B ret = 48B, 16-byte aligned).
+    for (uint8_t r : {uint8_t{3}, uint8_t{12}, uint8_t{13}, uint8_t{14}, uint8_t{15}}) {
+        push_r(r);
+    }
+#ifdef _WIN32
+    emit.alu_imm8(5, 4, 32);  // sub rsp, 32 (shadow space)
+    constexpr uint8_t arg_reg = 1;  // RCX
+#else
+    constexpr uint8_t arg_reg = 7;  // RDI
+#endif
+    emit.load_disp(12, arg_reg, 0);   // r12 = state->args
+    emit.load_disp(13, arg_reg, 8);   // r13 = state->steps
+    emit.load_disp(14, arg_reg, 16);  // r14 = state->count
+
+    const size_t loop_off = code.size();
+    // test r14, r14; jz done_ok
+    emit.byte(0x4D); emit.byte(0x85); emit.byte(0xF6);
+    emit.byte(0x0F); emit.byte(0x84);
+    const size_t jz_patch = code.size();
+    append_u32(code, 0);
+
+    emit.load_disp(3, 13, 0);         // rbx = step->fn
+    emit.load_disp(15, 13, 8);        // r15 = step->expected_token
+    emit.load_disp(0, 13, 16); emit.store_disp(12, 32, 0);  // immediate
+    emit.load_disp(0, 13, 24); emit.store_disp(12, 48, 0);  // r0
+    emit.load_disp(0, 13, 32); emit.store_disp(12, 56, 0);  // r1
+    emit.load_disp(0, 13, 40); emit.store_disp(12, 64, 0);  // r2
+    emit.mov_rr(arg_reg, 12);         // arg0 = args
+    // call rbx
+    emit.byte(0xFF); emit.byte(0xD3);
+    // cmp rax, r15; jne fail
+    emit.byte(0x4C); emit.byte(0x39); emit.byte(0xF8);
+    emit.byte(0x0F); emit.byte(0x85);
+    const size_t jne_patch = code.size();
+    append_u32(code, 0);
+
+    emit.alu_imm8(0, 13, 48);         // add r13, 48
+    emit.reg_ext(0xFF, 1, 14);        // dec r14
+    emit.byte(0xE9);                  // jmp loop_off
+    const int32_t back_disp = static_cast<int32_t>(
+        static_cast<int64_t>(loop_off) - static_cast<int64_t>(code.size() + 4));
+    append_u32(code, static_cast<uint32_t>(back_disp));
+
+    const size_t ok_off = code.size();
+    const int32_t jz_disp = static_cast<int32_t>(
+        static_cast<int64_t>(ok_off) - static_cast<int64_t>(jz_patch + 4));
+    std::memcpy(code.data() + jz_patch, &jz_disp, 4);
+    emit.mov_imm64(0, 1);
+    emit.byte(0xEB); emit.byte(2);    // jmp +2 (skip xor eax, eax)
+
+    const size_t fail_off = code.size();
+    const int32_t jne_disp = static_cast<int32_t>(
+        static_cast<int64_t>(fail_off) - static_cast<int64_t>(jne_patch + 4));
+    std::memcpy(code.data() + jne_patch, &jne_disp, 4);
+    emit.byte(0x31); emit.byte(0xC0); // xor eax, eax
+
+#ifdef _WIN32
+    emit.alu_imm8(0, 4, 32);  // add rsp, 32
+#endif
+    for (uint8_t r : {uint8_t{15}, uint8_t{14}, uint8_t{13}, uint8_t{12}, uint8_t{3}}) {
+        pop_r(r);
+    }
+    emit.byte(0xC3);
+}
 #endif
 
 std::shared_ptr<NativeHandlerTable> build_native_handler_table(uint64_t salt) {
-    constexpr size_t total_size = SLOT_COUNT * 2 * THUNK_STRIDE;
+    constexpr size_t total_size = (SLOT_COUNT * 2 + 1) * THUNK_STRIDE;
     void* memory = platform::allocate_executable_code(total_size);
     if (memory == nullptr) {
         return nullptr;
@@ -1775,6 +2060,16 @@ std::shared_ptr<NativeHandlerTable> build_native_handler_table(uint64_t salt) {
             slot, scratch,
             "native VM semantic handler stub exceeds slot stride");
     }
+    scratch.clear();
+    emit_threaded_runner(scratch);
+    if (scratch.size() > THUNK_STRIDE) {
+        throw Error("native VM threaded runner exceeds slot stride");
+    }
+    uint8_t* runner_dst =
+        static_cast<uint8_t*>(memory) + (SLOT_COUNT * 2) * THUNK_STRIDE;
+    std::memcpy(runner_dst, scratch.data(), scratch.size());
+    table->threaded_runner =
+        reinterpret_cast<ThreadedRunnerFunction>(runner_dst);
     platform::seal_executable_code(memory, total_size);
     return table;
 }
@@ -2817,7 +3112,8 @@ void execute_div_ext(unsigned width, bool is_signed, uint64_t high_raw,
 bool try_execute_native_handler(const NativeHandlerTable& table,
                                 Instruction& instruction,
                                 std::vector<uint64_t>& registers,
-                                std::vector<uint64_t>& stack) {
+                                std::vector<uint64_t>& stack,
+                                bool allow_direct_memory) {
     if (instruction.handler_index >= SLOT_COUNT) {
         throw Error("VM instruction references an invalid native handler slot");
     }
@@ -2825,19 +3121,23 @@ bool try_execute_native_handler(const NativeHandlerTable& table,
     Kind slot_kind = table.kinds[slot];
     bool run_native = table.native_semantics[slot];
     if (run_native) {
-        switch (slot_kind) {
-            case Kind::PushImm:
-            case Kind::PushReg:
-                run_native = stack.size() < stack.capacity();
-                break;
-            case Kind::PopReg:
-                run_native = !stack.empty();
-                break;
-            case Kind::Nop:
-                break;
-            default:
-                run_native = stack.size() >= 2;
-                break;
+        if (is_direct_memory_kind(slot_kind)) {
+            run_native = allow_direct_memory;
+        } else {
+            switch (slot_kind) {
+                case Kind::PushImm:
+                case Kind::PushReg:
+                    run_native = stack.size() < stack.capacity();
+                    break;
+                case Kind::PopReg:
+                    run_native = !stack.empty();
+                    break;
+                case Kind::Nop:
+                    break;
+                default:
+                    run_native = stack.size() >= 2;
+                    break;
+            }
         }
     }
     size_t original_stack_size = stack.size();
@@ -3200,6 +3500,7 @@ uint64_t execute_from(const Program& program,
         native_handlers = native_handler_table_for(program.encoding_salt);
     }
 
+    const bool allow_direct_memory = (memory == nullptr);
     uint64_t steps = 0;
     while (true) {
         if (steps >= max_steps) {
@@ -3215,6 +3516,88 @@ uint64_t execute_from(const Program& program,
             throw Error("VM instruction pointer ran off the program");
         }
 
+        // Pure JIT Threaded-Code basic-block execution: execute runs of
+        // consecutive JIT-native ops (stack, ALU, direct loads/stores) inside
+        // native executable code without returning to C++ switch dispatch.
+        if (native_handlers != nullptr &&
+            native_handlers->threaded_runner != nullptr &&
+            ip + 1 < program.instructions.size()) {
+            constexpr size_t kMaxBatch = 64;
+            const size_t avail_insns = static_cast<size_t>(std::min<uint64_t>(
+                kMaxBatch,
+                std::min<uint64_t>(max_steps - steps,
+                                   program.instructions.size() - ip)));
+            ThreadedStep batch[kMaxBatch];
+            size_t batch_len = 0;
+            size_t sim_stack = stack.size();
+            size_t max_sim_stack = sim_stack;
+            for (; batch_len < avail_insns; ++batch_len) {
+                Instruction ins =
+                    program.instructions[static_cast<size_t>(ip + batch_len)];
+                if (program.instruction_key != 0) {
+                    transform_instruction_fields(
+                        program.instruction_key,
+                        static_cast<uint32_t>(ip + batch_len), ins);
+                }
+                if (ins.handler_index >= SLOT_COUNT) break;
+                const uint16_t slot = ins.handler_index;
+                if (!native_handlers->native_semantics[slot]) break;
+                const Kind kind = native_handlers->kinds[slot];
+                if (is_direct_memory_kind(kind)) {
+                    if (!allow_direct_memory) break;
+                } else if (kind == Kind::PushImm || kind == Kind::PushReg) {
+                    if (sim_stack + 1 > 1048576) break;
+                    ++sim_stack;
+                    if (sim_stack > max_sim_stack) max_sim_stack = sim_stack;
+                } else if (kind == Kind::PopReg) {
+                    if (sim_stack == 0) break;
+                    --sim_stack;
+                } else if (kind != Kind::Nop) {
+                    if (sim_stack < 2) break;
+                    --sim_stack;
+                }
+                batch[batch_len] = ThreadedStep{
+                    native_handlers->thunks[slot],
+                    native_handlers->tokens[slot],
+                    ins.immediate,
+                    ins.registers[0],
+                    ins.registers[1],
+                    ins.registers[2],
+                };
+            }
+            if (batch_len >= 2) {
+                const size_t start_stack = stack.size();
+                if (max_sim_stack > start_stack) {
+                    stack.resize(max_sim_stack);
+                }
+                uint64_t native_stack_size = start_stack;
+                NativeHandlerArgs args{
+                    registers.data(),
+                    stack.data(),
+                    &native_stack_size,
+                    nullptr,
+                    0, 0, 0, 0, 0,
+                };
+                ThreadedRunState run_state{&args, batch, batch_len};
+                const uint64_t ok =
+                    native_handlers->threaded_runner(&run_state);
+                if (program.instruction_key != 0) {
+                    volatile uint8_t* p =
+                        reinterpret_cast<volatile uint8_t*>(batch);
+                    for (size_t z = 0; z < batch_len * sizeof(ThreadedStep); ++z) {
+                        p[z] = 0;
+                    }
+                }
+                if (ok == 0) {
+                    throw Error("VM native handler token mismatch");
+                }
+                stack.resize(static_cast<size_t>(native_stack_size));
+                ip += batch_len;
+                steps += batch_len;
+                continue;
+            }
+        }
+
         Instruction instruction = program.instructions[static_cast<size_t>(ip)];
         if (program.instruction_key != 0) {
             transform_instruction_fields(program.instruction_key,
@@ -3225,7 +3608,7 @@ uint64_t execute_from(const Program& program,
         bool handled_native =
             native_handlers != nullptr &&
             try_execute_native_handler(*native_handlers, instruction,
-                                       registers, stack);
+                                       registers, stack, allow_direct_memory);
         ++steps;
         if (handled_native) {
             ++ip;

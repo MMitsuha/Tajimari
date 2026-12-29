@@ -49,6 +49,13 @@ struct Export {
     uint64_t address = 0;
 };
 
+struct FunctionSymbol {
+    std::string name;
+    uint64_t address = 0;
+    uint64_t size = 0;  // 0 when symbol table does not record a size
+    bool is_exported = false;
+};
+
 // Image-relative byte range of a sensitive string (for example an imported
 // symbol name) recorded by the parser. `offset` is relative to image_base so
 // host_base + offset addresses the string in a loaded image.
@@ -75,6 +82,9 @@ struct BinaryInfo {
     // x86-64 translator to resynchronize variable-length decoding at every
     // known function start instead of trusting alignment padding bytes.
     std::vector<uint64_t> function_addresses;
+    // Named function symbols discovered from PE COFF/exports, ELF symtab/dynsym,
+    // and Mach-O LC_SYMTAB. Used for selective function virtualization and UI.
+    std::vector<FunctionSymbol> functions;
     // Plaintext import library/symbol name strings. Used by import protection
     // to erase imported names from the loaded target image once the dynamic
     // linker has resolved them.

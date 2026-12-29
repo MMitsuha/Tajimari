@@ -12,6 +12,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -20,7 +21,9 @@
 #include "tajimari/archive.hpp"
 #include "tajimari/base.hpp"
 #include "tajimari/binary.hpp"
+#include "tajimari/crypto.hpp"
 #include "tajimari/license.hpp"
+#include "tajimari/mutator.hpp"
 #include "tajimari/platform.hpp"
 #include "tajimari/runtime_config.hpp"
 #include "tajimari/targetvm.hpp"
@@ -91,11 +94,21 @@ struct NativeCallFrame {
     uint64_t stack_pointer;
 };
 
-struct CallbackTarget {
-    const HostNativeBridge* bridge = nullptr;
+constexpr uint16_t kLockedVmIndex = 0xFFFFU;
+
+struct VmTarget {
+    uint16_t vm_index = 0;
     uint32_t vm_entry = 0;
 };
 
+struct CallbackTarget {
+    const HostNativeBridge* bridge = nullptr;
+    uint16_t vm_index = 0;
+    uint32_t vm_entry = 0;
+};
+
+bool sdk_runtime_get_code_key(std::array<uint8_t, 32>* out);
+bool verify_runtime_image_crc(bool check_file);
 void dispatch_callback(CallbackTarget* target, CallbackSavedState* saved);
 
 #if defined(__aarch64__) || defined(_M_ARM64) || \
@@ -502,7 +515,10 @@ class HostNativeBridge final : public vm::NativeBridge {
     class StructPatchGuard {
     public:
         explicit StructPatchGuard(const HostNativeBridge& bridge)
-            : bridge_(bridge) {}
+            : bridge_(bridge) {
+            patches.reserve(16);
+            write_scopes.reserve(16);
+        }
         ~StructPatchGuard() {
             bridge_.restore_struct_callbacks(patches, write_scopes);
         }
@@ -519,23 +535,91 @@ class HostNativeBridge final : public vm::NativeBridge {
 public:
     HostNativeBridge(
         binary::Architecture architecture, uint64_t host_base,
-        const vm::Program* program,
-        const std::unordered_map<uint64_t, uint32_t>* function_entries)
+        const targetvm::ParsedBundle* bundle,
+        const std::unordered_map<uint64_t, VmTarget>* function_entries,
+        const std::unordered_map<uint64_t, VmTarget>* callback_entries,
+        bool memory_protected = false)
         : architecture_(architecture),
-          program_(program),
-          function_entries_(function_entries) {
+          bundle_(bundle),
+          function_entries_(function_entries),
+          callback_entries_(callback_entries),
+          memory_protected_(memory_protected) {
         image_base = host_base;
         callback_stack_arena_ = std::make_unique<uint8_t[]>(
             kCallbackStackSlotCount * kCallbackStackBytes);
     }
 
+    // Resolves a VmTarget (regular VM instance 0..N-1 or kLockedVmIndex) to a
+    // live vm::Program and instruction index, lazily decrypting Lock-to-Key
+    // sub-bundles once a verified serial unlocks `code_key`.
+    void resolve_program_for(VmTarget target, const vm::Program** prog_out,
+                             uint32_t* entry_out) const {
+        if (bundle_ == nullptr) {
+            throw Error("VM bridge has no active target bundle");
+        }
+        if (target.vm_index != kLockedVmIndex) {
+            if (target.vm_index >= bundle_->vm_count()) {
+                throw Error("VM target instance index out of range");
+            }
+            const vm::Program& prog = bundle_->vm_for(target.vm_index);
+            if (target.vm_entry >= prog.instructions.size()) {
+                throw Error("VM target instruction index out of range");
+            }
+            *prog_out = &prog;
+            *entry_out = target.vm_entry;
+            return;
+        }
+        const uint32_t lock_idx = target.vm_entry;
+        if (lock_idx >= bundle_->locked_functions.size()) {
+            throw Error("locked function index out of range");
+        }
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (auto it = unlocked_bundles_.find(lock_idx);
+            it != unlocked_bundles_.end()) {
+            *prog_out = &it->second->program;
+            *entry_out = it->second->entries[0].vm_entry;
+            return;
+        }
+        std::array<uint8_t, 32> code_key{};
+        if (!sdk_runtime_get_code_key(&code_key)) {
+            throw Error("locked function requires a valid license serial");
+        }
+        const targetvm::LockedFunction& lf = bundle_->locked_functions[lock_idx];
+        std::vector<uint8_t> plain = lf.encrypted_bundle;
+        const std::array<uint8_t, 32> fn_key =
+            targetvm::derive_locked_function_key(code_key, lf.image_offset);
+        crypto::decrypt_bytes(plain, fn_key, lf.nonce);
+        auto parsed = std::make_unique<targetvm::ParsedBundle>(
+            targetvm::parse_bundle(plain));
+        if (parsed->entries.empty() || parsed->program.instructions.empty()) {
+            throw Error("decrypted locked function bundle is empty");
+        }
+        if (memory_protected_) {
+            vm::seal_program(parsed->program, random_u64() | 1ULL);
+        }
+        const vm::Program* prog_ptr = &parsed->program;
+        const uint32_t entry_pc = parsed->entries[0].vm_entry;
+        unlocked_bundles_.emplace(lock_idx, std::move(parsed));
+        *prog_out = prog_ptr;
+        *entry_out = entry_pc;
+    }
+
     void invoke(uint64_t host_address,
                 std::vector<uint64_t>& registers) const override {
-        // If the call target is a virtualized user function (or one of our
-        // callback trampolines patched into a vtable/data table), execute its
-        // VM entry directly instead of taking a native detour.
-        uint32_t vm_target = 0;
+        if (memory_protected_ &&
+            ((crc_check_counter_.fetch_add(1, std::memory_order_relaxed) & 1023U) == 1023U)) {
+            if (!verify_runtime_image_crc(/*check_file=*/false)) {
+                std::_Exit(1);
+            }
+        }
+        // If the call target is a virtualized/locked user function (or one of
+        // our callback trampolines patched into a vtable/data table), execute
+        // its VM entry directly instead of taking a native detour.
+        VmTarget vm_target{};
         if (resolve_vm_entry(host_address, &vm_target)) {
+            const vm::Program* target_program = nullptr;
+            uint32_t entry_pc = 0;
+            resolve_program_for(vm_target, &target_program, &entry_pc);
             RecursionGuard guard(thread_recursion_depth(),
                                  "VM native bridge recursion depth exceeded");
             const uint64_t budget = current_step_budget();
@@ -551,7 +635,7 @@ public:
                 registers[4] = caller_rsp - 8;
             }
             const uint64_t result = vm::execute_from(
-                *program_, vm_target, registers, nullptr, budget, this,
+                *target_program, entry_pc, registers, nullptr, budget, this,
                 &callee_registers, &used_steps);
             consume_step_budget(used_steps);
             propagate_guest_registers(registers, callee_registers);
@@ -684,24 +768,26 @@ public:
     }
 
     // Invoked from a generated native callback trampoline when a native
-    // library calls a virtualized function pointer.
-    void invoke_callback(uint32_t vm_entry, CallbackSavedState* saved) const {
-        if (program_ == nullptr || function_entries_ == nullptr ||
+    // library calls a virtualized or locked function pointer.
+    void invoke_callback(uint16_t vm_index, uint32_t vm_entry,
+                         CallbackSavedState* saved) const {
+        if (bundle_ == nullptr || function_entries_ == nullptr ||
             saved == nullptr) {
             throw Error("VM native callback invoked without an active VM program");
         }
-        if (vm_entry >= program_->instructions.size()) {
-            throw Error("VM native callback entry index is out of range");
-        }
+        const vm::Program* target_program = nullptr;
+        uint32_t entry_pc = 0;
+        resolve_program_for(VmTarget{vm_index, vm_entry}, &target_program,
+                            &entry_pc);
         RecursionGuard guard(thread_recursion_depth(),
                              "VM native callback recursion depth exceeded");
         if (architecture_ == binary::Architecture::ARM_64) {
-            if (program_->register_count < 37) {
+            if (target_program->register_count < 37) {
                 throw Error(
                     "ARM64 callback VM program does not declare scratch registers");
             }
         } else if (architecture_ == binary::Architecture::X86_64) {
-            if (program_->register_count < 20) {
+            if (target_program->register_count < 20) {
                 throw Error(
                     "x86-64 callback VM program does not declare scratch registers");
             }
@@ -789,7 +875,7 @@ public:
                         stack.data, copied_stack_args);
         }
 
-        std::vector<uint64_t> registers(program_->register_count, 0);
+        std::vector<uint64_t> registers(target_program->register_count, 0);
         if (architecture_ == binary::Architecture::ARM_64) {
             for (size_t i = 0; i < 9; ++i) {
                 registers[i] = saved->gp[i];
@@ -825,8 +911,8 @@ public:
         uint64_t result = 0;
         {
             ActiveVmStackScope stack_scope(stack.data, stack.size);
-            result = vm::execute_from(*program_, vm_entry, registers, nullptr,
-                                      budget, this, &final_registers,
+            result = vm::execute_from(*target_program, entry_pc, registers,
+                                      nullptr, budget, this, &final_registers,
                                       &used_steps);
         }
         consume_step_budget(used_steps);
@@ -851,7 +937,8 @@ public:
     // callback trampolines so native libraries (e.g. std::thread) can invoke
     // virtual methods on scrubbed target code asynchronously across threads.
     void redirect_image_data_callbacks(const binary::BinaryInfo& info) const {
-        if (program_ == nullptr || function_entries_ == nullptr) {
+        if (bundle_ == nullptr || function_entries_ == nullptr ||
+            function_entries_->empty()) {
             return;
         }
         auto should_scan_section = [&](const binary::Section& section) -> bool {
@@ -939,6 +1026,13 @@ public:
                 remaining -= readable;
             }
         }
+    }
+
+    uint64_t create_entry_trampoline(uint64_t image_offset,
+                                     VmTarget target) const {
+        void* stub = ensure_callback_stub(image_offset, target,
+                                          /*allow_shared_page=*/true);
+        return stub != nullptr ? reinterpret_cast<uint64_t>(stub) : 0;
     }
 
     ~HostNativeBridge() override {
@@ -1061,11 +1155,16 @@ private:
     }
 
     bool lookup_stub_for_pointer(uint64_t value, bool allow_shared_page,
-                                 uint64_t* stub_address_out) const {
+                                 uint64_t* stub_address_out,
+                                 bool entries_only = false) const {
         if (value < image_base) return false;
         const uint64_t image_offset = value - image_base;
-        auto it = function_entries_->find(image_offset);
-        if (it == function_entries_->end()) return false;
+        const auto* table =
+            (entries_only && callback_entries_ != nullptr && !callback_entries_->empty())
+                ? callback_entries_
+                : function_entries_;
+        auto it = table->find(image_offset);
+        if (it == table->end()) return false;
         void* stub =
             ensure_callback_stub(image_offset, it->second, allow_shared_page);
         if (stub == nullptr) return false;
@@ -1076,14 +1175,15 @@ private:
     }
 
     // Scans bounded non-executable data behind integer pointer arguments for
-    // values naming translated instructions and temporarily replaces them with
-    // callback trampolines for the duration of the native call.
+    // values naming virtualized function entry points and temporarily replaces
+    // them with callback trampolines for the duration of the native call.
     void patch_struct_callbacks(
         const uint64_t* candidates, size_t count,
         std::vector<StructPatch>& patches,
         std::vector<platform::MemoryWriteScope>& write_scopes) const {
-        if (program_ == nullptr || function_entries_ == nullptr) return;
-        constexpr uint64_t kScanBytes = 4096;
+        if (bundle_ == nullptr || function_entries_ == nullptr ||
+            function_entries_->empty()) return;
+        constexpr uint64_t kScanBytes = 256;
         std::array<uint8_t, static_cast<size_t>(kScanBytes)> scan_buffer{};
         for (size_t index = 0; index < count; ++index) {
             const uint64_t candidate = candidates[index];
@@ -1104,7 +1204,8 @@ private:
                 uint64_t value = 0;
                 std::memcpy(&value, scan_buffer.data() + offset, sizeof(value));
                 uint64_t stub_address = 0;
-                if (!lookup_stub_for_pointer(value, false, &stub_address)) {
+                if (!lookup_stub_for_pointer(value, false, &stub_address,
+                                             /*entries_only=*/true)) {
                     continue;
                 }
                 uint8_t* slot = base + offset;
@@ -1183,12 +1284,12 @@ private:
 #endif
     }
 
-    bool resolve_vm_entry(uint64_t host_address, uint32_t* vm_entry) const {
-        if (program_ == nullptr || function_entries_ == nullptr) return false;
+    bool resolve_vm_entry(uint64_t host_address, VmTarget* target) const {
+        if (bundle_ == nullptr || function_entries_ == nullptr) return false;
         if (host_address >= image_base) {
             auto it = function_entries_->find(host_address - image_base);
             if (it != function_entries_->end()) {
-                *vm_entry = it->second;
+                *target = it->second;
                 return true;
             }
         }
@@ -1196,7 +1297,7 @@ private:
             std::lock_guard<std::mutex> lock(state_mutex_);
             auto stub_it = callback_stub_entries_.find(host_address);
             if (stub_it != callback_stub_entries_.end()) {
-                *vm_entry = stub_it->second;
+                *target = stub_it->second;
                 return true;
             }
         }
@@ -1204,14 +1305,14 @@ private:
     }
 
     uint64_t redirect_callback(uint64_t value) const {
-        if (program_ == nullptr || function_entries_ == nullptr) return value;
+        if (bundle_ == nullptr || function_entries_ == nullptr) return value;
         uint64_t stub_address = 0;
         return lookup_stub_for_pointer(value, false, &stub_address)
                    ? stub_address
                    : value;
     }
 
-    void* ensure_callback_stub(uint64_t image_offset, uint32_t vm_entry,
+    void* ensure_callback_stub(uint64_t image_offset, VmTarget target,
                                bool allow_shared_page = false) const {
         std::lock_guard<std::mutex> lock(state_mutex_);
         if (auto found = callback_stubs_.find(image_offset);
@@ -1220,7 +1321,7 @@ private:
         }
 #if !defined(__aarch64__) && !defined(_M_ARM64) && \
     !defined(__x86_64__) && !defined(_M_X64)
-        (void)vm_entry;
+        (void)target;
         (void)allow_shared_page;
         return nullptr;
 #else
@@ -1234,7 +1335,8 @@ private:
         // Share executable pages only during single-threaded load setup. Lazy
         // runtime stubs always get a dedicated page sealed before publishing so
         // concurrent threads never execute from a page being rewritten.
-        callback_targets_.push_back(CallbackTarget{this, vm_entry});
+        callback_targets_.push_back(
+            CallbackTarget{this, target.vm_index, target.vm_entry});
         std::vector<uint8_t> code;
         code.reserve(kStubStride);
         build_callback_stub(code, &callback_targets_.back());
@@ -1275,22 +1377,27 @@ private:
         }
         callback_stubs_.emplace(image_offset, destination);
         callback_stub_entries_.emplace(
-            reinterpret_cast<uint64_t>(destination), vm_entry);
+            reinterpret_cast<uint64_t>(destination), target);
         has_callback_stubs_.store(true, std::memory_order_release);
         return destination;
 #endif
     }
 
     binary::Architecture architecture_;
-    const vm::Program* program_;
-    const std::unordered_map<uint64_t, uint32_t>* function_entries_;
+    const targetvm::ParsedBundle* bundle_;
+    const std::unordered_map<uint64_t, VmTarget>* function_entries_;
+    const std::unordered_map<uint64_t, VmTarget>* callback_entries_;
+    bool memory_protected_ = false;
     mutable std::mutex state_mutex_;
     mutable std::atomic<uint64_t> remaining_steps_{kDefaultStepBudget};
+    mutable std::atomic<uint64_t> crc_check_counter_{0};
     mutable std::atomic<bool> has_callback_stubs_{false};
     mutable std::vector<CallbackPage> callback_pages_;
     mutable std::unordered_map<uint64_t, void*> callback_stubs_;
-    mutable std::unordered_map<uint64_t, uint32_t> callback_stub_entries_;
+    mutable std::unordered_map<uint64_t, VmTarget> callback_stub_entries_;
     mutable std::deque<CallbackTarget> callback_targets_;
+    mutable std::unordered_map<uint32_t, std::unique_ptr<targetvm::ParsedBundle>>
+        unlocked_bundles_;
     mutable std::unique_ptr<uint8_t[]> callback_stack_arena_;
     mutable std::atomic<uint32_t> callback_stack_slots_{0};
     mutable void* native_call_stub_ = nullptr;
@@ -1299,7 +1406,19 @@ private:
 };
 
 void dispatch_callback(CallbackTarget* target, CallbackSavedState* saved) {
-    target->bridge->invoke_callback(target->vm_entry, saved);
+    try {
+        target->bridge->invoke_callback(target->vm_index, target->vm_entry,
+                                        saved);
+    } catch (const std::exception& error) {
+#ifndef TAJIMARI_STUB_BUILD
+        std::cerr << "Tajimari runtime error: " << error.what() << "\n";
+#else
+        (void)error;
+#endif
+        std::_Exit(1);
+    } catch (...) {
+        std::_Exit(1);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1309,6 +1428,12 @@ void dispatch_callback(CallbackTarget* target, CallbackSavedState* saved) {
 // exported `tajimari_sdk_dispatch` symbol and forwards SDK API calls here.
 // State lives in an intentionally leaked heap allocation so delayed callbacks
 // remain valid throughout process shutdown.
+
+struct RuntimeCrcRegion {
+    uint64_t address = 0;
+    uint64_t size = 0;
+    uint64_t fnv64 = 0;
+};
 
 struct SdkRuntimeState {
     std::mutex mutex;
@@ -1321,14 +1446,131 @@ struct SdkRuntimeState {
     std::chrono::steady_clock::time_point start_time{};
     bool has_serial = false;
     license::SerialData serial_data;
+    bool has_code_key = false;
+    std::array<uint8_t, 32> code_key{};
+    std::vector<std::array<uint8_t, 32>> revoked_serial_hashes;
     std::string hwid;
     std::vector<runtime::VirtualFile> virtual_files;
     std::unordered_map<void*, size_t> decrypted_allocations;
+    // Live memory & on-disk file CRC baseline for TajimariIsValidImageCRC()
+    // and periodic --memory-protection integrity checkpoints.
+    std::string self_file_path;
+    uint64_t self_file_fnv64 = 0;
+    bool has_self_file_crc = false;
+    std::vector<RuntimeCrcRegion> memory_crc_regions;
 };
+
+uint64_t hash_live_memory_fnv64(uint64_t address, uint64_t size, bool* ok_out) {
+    uint64_t h = 14695981039346656037ULL;
+    std::array<uint8_t, 4096> buf{};
+    uint64_t remaining = size;
+    uint64_t cursor = address;
+    while (remaining > 0) {
+        const size_t chunk =
+            static_cast<size_t>(std::min<uint64_t>(remaining, buf.size()));
+        const size_t got = platform::safe_read_memory(
+            reinterpret_cast<const void*>(static_cast<uintptr_t>(cursor)),
+            buf.data(), chunk);
+        if (got != chunk) {
+            if (ok_out != nullptr) *ok_out = false;
+            return 0;
+        }
+        for (size_t i = 0; i < got; ++i) {
+            h ^= buf[i];
+            h *= 1099511628211ULL;
+        }
+        cursor += got;
+        remaining -= got;
+    }
+    if (ok_out != nullptr) *ok_out = true;
+    return h;
+}
 
 SdkRuntimeState& sdk_runtime_state() {
     static auto* state = new SdkRuntimeState();
     return *state;
+}
+
+bool verify_runtime_image_crc(bool check_file) {
+    std::vector<RuntimeCrcRegion> regions;
+    std::string file_path;
+    uint64_t expected_file_fnv = 0;
+    bool has_file_crc = false;
+    {
+        SdkRuntimeState& state = sdk_runtime_state();
+        std::lock_guard<std::mutex> lock(state.mutex);
+        regions = state.memory_crc_regions;
+        file_path = state.self_file_path;
+        expected_file_fnv = state.self_file_fnv64;
+        has_file_crc = state.has_self_file_crc;
+    }
+    for (const RuntimeCrcRegion& r : regions) {
+        if (r.size == 0) continue;
+        bool ok = false;
+        const uint64_t live = hash_live_memory_fnv64(r.address, r.size, &ok);
+        if (!ok || live != r.fnv64) {
+            return false;
+        }
+    }
+    if (check_file && has_file_crc && !file_path.empty()) {
+        try {
+            const std::vector<uint8_t> disk_bytes = platform::read_file(file_path);
+            if (fnv1a64(disk_bytes) != expected_file_fnv) {
+                return false;
+            }
+        } catch (...) {
+            // If file was unlinked or moved after exec, rely on live memory CRC.
+        }
+    }
+    return true;
+}
+
+void snapshot_runtime_crc(
+    const binary::BinaryInfo& info, uint64_t host_base,
+    void* mutated_buf, size_t mutated_size,
+    const std::vector<std::pair<void*, size_t>>& import_pages) {
+    std::vector<RuntimeCrcRegion> regions;
+    for (const binary::Section& sec : info.sections) {
+        if (!sec.executable || sec.size == 0 || sec.address < info.image_base) {
+            continue;
+        }
+        const uint64_t rel = sec.address - info.image_base;
+        if (rel > UINT64_MAX - host_base) continue;
+        const uint64_t addr = host_base + rel;
+        bool ok = false;
+        const uint64_t digest = hash_live_memory_fnv64(addr, sec.size, &ok);
+        if (ok) {
+            regions.push_back(RuntimeCrcRegion{addr, sec.size, digest});
+        }
+    }
+    if (mutated_buf != nullptr && mutated_size > 0) {
+        const uint64_t addr = reinterpret_cast<uint64_t>(mutated_buf);
+        bool ok = false;
+        const uint64_t digest = hash_live_memory_fnv64(addr, mutated_size, &ok);
+        if (ok) {
+            regions.push_back(RuntimeCrcRegion{addr, mutated_size, digest});
+        }
+    }
+    for (const auto& [ptr, sz] : import_pages) {
+        if (ptr == nullptr || sz == 0) continue;
+        const uint64_t addr = reinterpret_cast<uint64_t>(ptr);
+        bool ok = false;
+        const uint64_t digest = hash_live_memory_fnv64(addr, sz, &ok);
+        if (ok) {
+            regions.push_back(RuntimeCrcRegion{addr, sz, digest});
+        }
+    }
+    SdkRuntimeState& state = sdk_runtime_state();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.memory_crc_regions = std::move(regions);
+}
+
+bool sdk_runtime_get_code_key(std::array<uint8_t, 32>* out) {
+    SdkRuntimeState& state = sdk_runtime_state();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (!state.has_code_key) return false;
+    *out = state.code_key;
+    return true;
 }
 
 void zero_and_free(void* pointer, size_t size) {
@@ -1345,7 +1587,9 @@ int sdk_elapsed_minutes(const SdkRuntimeState& state) {
     return static_cast<int>(elapsed.count());
 }
 
-void configure_sdk_runtime(const runtime::Config& config) {
+void configure_sdk_runtime(const runtime::Config& config,
+                           const std::string& self_path = {},
+                           std::span<const uint8_t> self_image = {}) {
     SdkRuntimeState& state = sdk_runtime_state();
     std::lock_guard<std::mutex> lock(state.mutex);
     state.active = true;
@@ -1354,12 +1598,19 @@ void configure_sdk_runtime(const runtime::Config& config) {
     state.has_license_public_key = config.has_license_public_key;
     state.license_public_key = config.license_public_key;
     state.build_date = config.build_date;
+    state.revoked_serial_hashes = config.revoked_serial_hashes;
     state.virtual_files = config.virtual_files;
     state.start_time = std::chrono::steady_clock::now();
     state.hwid = license::current_hwid();
     state.has_serial = false;
     state.serial_data = license::SerialData{};
     state.serial_data.state = license::kSerialInvalid;
+    state.has_code_key = false;
+    state.code_key.fill(0);
+    state.self_file_path = self_path;
+    state.has_self_file_crc = !self_image.empty();
+    state.self_file_fnv64 = self_image.empty() ? 0 : fnv1a64(self_image);
+    state.memory_crc_regions.clear();
     for (const auto& [ptr, size] : state.decrypted_allocations) {
         zero_and_free(ptr, size);
     }
@@ -1458,7 +1709,7 @@ uint64_t sdk_dispatch_impl(int opcode, uint64_t a, uint64_t b, uint64_t c,
         case TAJIMARI_SDK_OP_IS_VM:
             return platform::virtual_machine_present() ? 1U : 0U;
         case TAJIMARI_SDK_OP_IS_VALID_CRC:
-            return 1U;
+            return verify_runtime_image_crc(/*check_file=*/true) ? 1U : 0U;
         case TAJIMARI_SDK_OP_MARKER:
             return 0U;
         case TAJIMARI_SDK_OP_DECRYPT_STRING: {
@@ -1495,19 +1746,29 @@ uint64_t sdk_dispatch_impl(int opcode, uint64_t a, uint64_t b, uint64_t c,
             std::lock_guard<std::mutex> lock(state.mutex);
             license::SerialData data;
             data.state = license::kSerialInvalid;
+            bool ok = false;
             if (!serial.empty()) {
                 const int elapsed = sdk_elapsed_minutes(state);
-                if (serial.starts_with("TJE1.")) {
+                if (serial.starts_with(TAJIMARI_OBFSTR("TJE1."))) {
                     if (state.has_license_public_key) {
-                        license::verify_serial_ed25519(
+                        ok = license::verify_serial_ed25519(
                             serial, state.license_public_key, state.hwid,
-                            state.build_date, elapsed, data);
+                            state.build_date, elapsed, data,
+                            state.revoked_serial_hashes);
                     }
                 } else if (state.has_license_secret) {
-                    license::verify_serial(serial, state.license_secret,
-                                           state.hwid, state.build_date,
-                                           elapsed, data);
+                    ok = license::verify_serial(
+                        serial, state.license_secret, state.hwid,
+                        state.build_date, elapsed, data,
+                        state.revoked_serial_hashes);
                 }
+            }
+            if (ok && data.state == license::kSerialOk && data.has_code_key) {
+                state.has_code_key = true;
+                state.code_key = data.code_key;
+            } else {
+                state.has_code_key = false;
+                state.code_key.fill(0);
             }
             state.serial_data = std::move(data);
             state.has_serial = true;
@@ -1582,21 +1843,21 @@ uint64_t sdk_dispatch_impl(int opcode, uint64_t a, uint64_t b, uint64_t c,
         }
         case TAJIMARI_SDK_OP_ACTIVATE_LICENSE: {
             const std::string code = sdk_read_cstring(a, 8192);
-            constexpr std::string_view kPrefix = "TJACT.";
-            if (!code.starts_with(kPrefix)) {
+            const std::string prefix = TAJIMARI_OBFSTR("TJACT.");
+            if (!code.starts_with(prefix)) {
                 return TAJIMARI_ACTIVATION_BAD_CODE;
             }
             return sdk_write_activation_buffer(
-                b, c, std::string_view(code).substr(kPrefix.size()));
+                b, c, std::string_view(code).substr(prefix.size()));
         }
         case TAJIMARI_SDK_OP_DEACTIVATE_LICENSE:
             return TAJIMARI_ACTIVATION_OK;
         case TAJIMARI_SDK_OP_OFFLINE_ACTIVATION:
             return sdk_write_activation_buffer(
-                b, c, "TJACT." + sdk_read_cstring(a, 8192));
+                b, c, TAJIMARI_OBFSTR("TJACT.") + sdk_read_cstring(a, 8192));
         case TAJIMARI_SDK_OP_OFFLINE_DEACTIVATION:
             return sdk_write_activation_buffer(
-                b, c, "TJDACT." + sdk_read_cstring(a, 8192));
+                b, c, TAJIMARI_OBFSTR("TJDACT.") + sdk_read_cstring(a, 8192));
         case TAJIMARI_SDK_OP_VFILE_COUNT: {
             std::lock_guard<std::mutex> lock(state.mutex);
             return state.virtual_files.size();
@@ -1641,12 +1902,159 @@ uint64_t sdk_dispatch_impl(int opcode, uint64_t a, uint64_t b, uint64_t c,
 struct RetainedTargetRuntime {
     platform::LoadedImage image;
     targetvm::ParsedBundle bundle;
-    std::unordered_map<uint64_t, uint32_t> function_entries;
+    std::unordered_map<uint64_t, VmTarget> function_entries;
+    std::unordered_map<uint64_t, VmTarget> callback_entries;
     std::unique_ptr<HostNativeBridge> bridge;
+    void* mutated_code_buf = nullptr;
+    size_t mutated_code_size = 0;
+    std::vector<std::pair<void*, size_t>> import_trampoline_pages;
     std::vector<std::string> arguments;
     std::vector<const char*> argument_pointers;
     std::vector<uint8_t> main_stack;
 };
+
+// Replaces executable imported function pointers in the loaded target's
+// GOT/IAT sections with randomized XOR-obfuscated JIT indirect jump stubs so
+// memory dumpers cannot recover direct libc/system API addresses from GOT/IAT.
+void obfuscate_import_pointers(
+    const binary::BinaryInfo& info, uint64_t host_base,
+    std::vector<std::pair<void*, size_t>>& allocated_pages) {
+#if !defined(__aarch64__) && !defined(_M_ARM64) && \
+    !defined(__x86_64__) && !defined(_M_X64)
+    (void)info;
+    (void)host_base;
+    (void)allocated_pages;
+    return;
+#else
+    auto is_import_ptr_section = [&](const binary::Section& sec) -> bool {
+        if (sec.executable || sec.size < sizeof(uint64_t)) return false;
+        if (info.format == binary::Format::MachO) {
+            return sec.name == "__got" || sec.name == "__la_symbol_ptr" ||
+                   sec.name == "__nl_symbol_ptr";
+        }
+        if (info.format == binary::Format::ELF) {
+            return sec.name == ".got" || sec.name == ".got.plt";
+        }
+        if (info.format == binary::Format::PE) {
+            return sec.name == ".idata" || sec.name == ".rdata";
+        }
+        return false;
+    };
+
+    uint64_t image_span = 0;
+    for (const binary::Section& sec : info.sections) {
+        if (sec.address >= info.image_base) {
+            const uint64_t end = (sec.address - info.image_base) + sec.size;
+            if (end > image_span) image_span = end;
+        }
+    }
+
+    struct ImportSlot {
+        uint8_t* slot_addr = nullptr;
+        uint64_t target_fn = 0;
+    };
+    std::vector<ImportSlot> slots;
+    for (const binary::Section& sec : info.sections) {
+        if (!is_import_ptr_section(sec) || sec.address < info.image_base) {
+            continue;
+        }
+        const uint64_t rel = sec.address - info.image_base;
+        if (rel > UINT64_MAX - host_base) continue;
+        const uint64_t sec_start = host_base + rel;
+        const uint64_t count = sec.size / sizeof(uint64_t);
+        std::vector<uint64_t> words(static_cast<size_t>(count), 0);
+        const size_t got = platform::safe_read_memory(
+            reinterpret_cast<const void*>(static_cast<uintptr_t>(sec_start)),
+            words.data(), words.size() * sizeof(uint64_t));
+        const size_t nwords = got / sizeof(uint64_t);
+        for (size_t i = 0; i < nwords; ++i) {
+            const uint64_t ptr = words[i];
+            if (ptr == 0 || (ptr >> 48) != 0) continue;
+            // Skip pointers inside the target image itself.
+            if (ptr >= host_base && ptr < host_base + image_span) continue;
+            platform::MemoryRegionInfo reg;
+            if (!platform::query_memory_region(
+                    reinterpret_cast<const void*>(static_cast<uintptr_t>(ptr)),
+                    &reg) ||
+                !reg.executable) {
+                continue;
+            }
+            auto* slot = reinterpret_cast<uint8_t*>(
+                static_cast<uintptr_t>(sec_start + i * sizeof(uint64_t)));
+            slots.push_back(ImportSlot{slot, ptr});
+        }
+    }
+    if (slots.empty()) return;
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+    constexpr size_t kTrampStride = 48;
+#else
+    constexpr size_t kTrampStride = 32;
+#endif
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(_M_ARM64))
+    constexpr size_t kPageAlign = 16U * 1024U;
+#else
+    constexpr size_t kPageAlign = 4096U;
+#endif
+    const size_t raw_bytes = slots.size() * kTrampStride;
+    const size_t alloc_size =
+        ((raw_bytes + kPageAlign - 1U) / kPageAlign) * kPageAlign;
+    void* mem = platform::allocate_executable_code(alloc_size);
+    if (mem == nullptr) return;
+
+    uint64_t rng = random_u64() | 1ULL;
+    auto* base = static_cast<uint8_t*>(mem);
+    std::vector<uint8_t> stub;
+    stub.reserve(kTrampStride);
+
+    std::vector<uint64_t> stub_addrs(slots.size(), 0);
+    for (size_t i = 0; i < slots.size(); ++i) {
+        const uint64_t mask = splitmix64(rng);
+        const uint64_t masked = slots[i].target_fn ^ mask;
+        stub.clear();
+#if defined(__aarch64__) || defined(_M_ARM64)
+        auto emit_mov64 = [&](uint8_t rd, uint64_t v) {
+            append_u32(stub, 0xD2800000U |
+                                 (static_cast<uint32_t>(v & 0xFFFFU) << 5) | rd);
+            for (uint32_t hw = 1; hw < 4; ++hw) {
+                const uint32_t chunk =
+                    static_cast<uint32_t>((v >> (hw * 16U)) & 0xFFFFULL);
+                append_u32(stub, 0xF2800000U | (hw << 21) | (chunk << 5) | rd);
+            }
+        };
+        emit_mov64(16, masked);
+        emit_mov64(17, mask);
+        append_u32(stub, 0xCA110210U);  // EOR X16, X16, X17
+        append_u32(stub, 0xD61F0200U);  // BR  X16
+#else
+        // 49 BB <imm64>: movabs r11, masked
+        stub.push_back(0x49); stub.push_back(0xBB);
+        append_u64(stub, masked);
+        // 49 BA <imm64>: movabs r10, mask
+        stub.push_back(0x49); stub.push_back(0xBA);
+        append_u64(stub, mask);
+        // 4D 31 D3: xor r11, r10
+        stub.push_back(0x4D); stub.push_back(0x31); stub.push_back(0xD3);
+        // 41 FF E3: jmp r11
+        stub.push_back(0x41); stub.push_back(0xFF); stub.push_back(0xE3);
+#endif
+        uint8_t* dst = base + i * kTrampStride;
+        std::memcpy(dst, stub.data(), stub.size());
+        stub_addrs[i] = reinterpret_cast<uint64_t>(dst);
+    }
+    platform::seal_executable_code(mem, alloc_size);
+    allocated_pages.emplace_back(mem, alloc_size);
+
+    for (size_t i = 0; i < slots.size(); ++i) {
+        platform::MemoryWriteScope scope;
+        if (platform::begin_memory_write(slots[i].slot_addr, sizeof(uint64_t),
+                                         &scope)) {
+            std::memcpy(slots[i].slot_addr, &stub_addrs[i], sizeof(uint64_t));
+            platform::end_memory_write(scope);
+        }
+    }
+#endif
+}
 
 std::vector<std::unique_ptr<RetainedTargetRuntime>>& retained_target_runtimes() {
     // Intentionally never destroyed: atexit/thread callbacks may execute after
@@ -1702,9 +2110,9 @@ std::vector<uint64_t> init_entry_registers(binary::Architecture architecture,
     return registers;
 }
 
-uint32_t resolve_entry_instruction(
+VmTarget resolve_entry_instruction(
     const binary::BinaryInfo& info, const targetvm::ParsedBundle& bundle,
-    const std::unordered_map<uint64_t, uint32_t>& function_entries) {
+    const std::unordered_map<uint64_t, VmTarget>& function_entries) {
     if (info.format == binary::Format::MachO || info.main_entry_point != 0) {
         const uint64_t target_entry = info.main_entry_point != 0
                                           ? info.main_entry_point
@@ -1721,11 +2129,13 @@ uint32_t resolve_entry_instruction(
     const uint32_t entry = bundle.program.entry;
     const bool known = std::any_of(
         bundle.entries.begin(), bundle.entries.end(),
-        [&](const targetvm::BundleEntry& e) { return e.vm_entry == entry; });
+        [&](const targetvm::BundleEntry& e) {
+            return e.vm_index == 0 && e.vm_entry == entry;
+        });
     if (!known || entry >= bundle.program.instructions.size()) {
         throw Error("target VM bundle has no entry for the target entry point");
     }
-    return entry;
+    return VmTarget{0, entry};
 }
 
 void validate_target_architecture(binary::Architecture architecture,
@@ -1755,40 +2165,275 @@ void validate_target_architecture(binary::Architecture architecture,
     }
 }
 
+void write_le_u32(std::vector<uint8_t>& buf, size_t off, uint32_t value) {
+    buf[off + 0] = static_cast<uint8_t>(value & 0xFFU);
+    buf[off + 1] = static_cast<uint8_t>((value >> 8) & 0xFFU);
+    buf[off + 2] = static_cast<uint8_t>((value >> 16) & 0xFFU);
+    buf[off + 3] = static_cast<uint8_t>((value >> 24) & 0xFFU);
+}
+
+void write_le_u64(std::vector<uint8_t>& buf, size_t off, uint64_t value) {
+    for (size_t i = 0; i < 8; ++i) {
+        buf[off + i] = static_cast<uint8_t>((value >> (i * 8U)) & 0xFFU);
+    }
+}
+
+bool patch_single_entry_trampoline(std::vector<uint8_t>& payload,
+                                   const binary::BinaryInfo& info,
+                                   uint64_t slice_offset,
+                                   uint64_t va,
+                                   uint32_t byte_size,
+                                   uint64_t dest_addr) {
+    if (dest_addr == 0) return false;
+    auto locate_file_offset = [&](size_t needed) -> std::optional<size_t> {
+        for (const binary::Section& sec : info.sections) {
+            if (!sec.executable || sec.file_size == 0 || va < sec.address) {
+                continue;
+            }
+            const uint64_t delta = va - sec.address;
+            if (delta >= sec.file_size || needed > sec.file_size - delta) {
+                continue;
+            }
+            const uint64_t file_off = slice_offset + sec.file_offset + delta;
+            if (file_off > payload.size() || needed > payload.size() - file_off) {
+                continue;
+            }
+            return static_cast<size_t>(file_off);
+        }
+        return std::nullopt;
+    };
+
+    if (info.architecture == binary::Architecture::ARM_64) {
+        if (byte_size < 16U) return false;
+        const auto file_off = locate_file_offset(16);
+        if (!file_off.has_value()) return false;
+        // LDR X16, #8  (0x58000050)
+        // BR  X16      (0xD61F0200)
+        // .quad dest_addr
+        write_le_u32(payload, *file_off + 0, 0x58000050U);
+        write_le_u32(payload, *file_off + 4, 0xD61F0200U);
+        write_le_u64(payload, *file_off + 8, dest_addr);
+        return true;
+    }
+    if (info.architecture == binary::Architecture::X86_64) {
+        if (byte_size < 13U) return false;
+        const bool use_rip_jmp = byte_size >= 14U;
+        const size_t needed = use_rip_jmp ? 14 : 13;
+        const auto file_off = locate_file_offset(needed);
+        if (!file_off.has_value()) return false;
+        if (use_rip_jmp) {
+            // FF 25 00 00 00 00 : jmp qword ptr [rip + 0]
+            // .quad dest_addr
+            payload[*file_off + 0] = 0xFF;
+            payload[*file_off + 1] = 0x25;
+            payload[*file_off + 2] = 0x00;
+            payload[*file_off + 3] = 0x00;
+            payload[*file_off + 4] = 0x00;
+            payload[*file_off + 5] = 0x00;
+            write_le_u64(payload, *file_off + 6, dest_addr);
+        } else {
+            // 49 BB <imm64> : movabs r11, dest_addr
+            // 41 FF E3      : jmp r11
+            payload[*file_off + 0] = 0x49;
+            payload[*file_off + 1] = 0xBB;
+            write_le_u64(payload, *file_off + 2, dest_addr);
+            payload[*file_off + 10] = 0x41;
+            payload[*file_off + 11] = 0xFF;
+            payload[*file_off + 12] = 0xE3;
+        }
+        return true;
+    }
+    return false;
+}
+
+uint64_t detect_macho_slice_offset(const binary::BinaryInfo& info,
+                                   std::span<const uint8_t> payload) {
+    if (info.format == binary::Format::MachO && payload.size() >= 24 &&
+        payload[0] == 0xCA && payload[1] == 0xFE &&
+        payload[2] == 0xBA && payload[3] == 0xBE) {
+        return read_be32(payload, 16, "fat Mach-O slice offset");
+    }
+    return 0;
+}
+
+// Patches tiny native->VM / native->Locked entry trampolines directly into the
+// unpacked payload bytes before writing/signing/loading the image.
+void patch_selective_entry_trampolines(std::vector<uint8_t>& payload,
+                                       const binary::BinaryInfo& info,
+                                       const targetvm::ParsedBundle& bundle,
+                                       const HostNativeBridge& bridge) {
+    const uint64_t slice_offset = detect_macho_slice_offset(info, payload);
+    if (bundle.selective) {
+        for (const targetvm::BundleEntry& entry : bundle.entries) {
+            const uint64_t va = info.image_base + entry.image_offset;
+            const uint64_t stub_addr = bridge.create_entry_trampoline(
+                entry.image_offset, VmTarget{entry.vm_index, entry.vm_entry});
+            patch_single_entry_trampoline(payload, info, slice_offset, va,
+                                          entry.byte_size, stub_addr);
+        }
+    }
+    for (uint32_t i = 0; i < bundle.locked_functions.size(); ++i) {
+        const targetvm::LockedFunction& lf = bundle.locked_functions[i];
+        const uint64_t va = info.image_base + lf.image_offset;
+        const uint64_t stub_addr = bridge.create_entry_trampoline(
+            lf.image_offset, VmTarget{kLockedVmIndex, i});
+        patch_single_entry_trampoline(payload, info, slice_offset, va,
+                                      lf.original_size, stub_addr);
+    }
+}
+
 int run_virtualized_target(const binary::BinaryInfo& info,
                            const std::vector<std::string>& arguments,
                            targetvm::ParsedBundle bundle,
                            const std::string& payload_path,
                            std::vector<uint64_t> init_offsets,
-                           std::span<const uint8_t> payload_bytes,
-                           bool import_protected) {
+                           std::vector<uint8_t> payload_bytes,
+                           bool scrubbed,
+                           bool import_protected,
+                           bool memory_protected) {
     auto runtime = std::make_unique<RetainedTargetRuntime>();
-    runtime->image = platform::load_image(payload_path, info.image_base);
-#if !defined(_WIN32)
-    {
-        std::error_code remove_error;
-        std::filesystem::remove(payload_path, remove_error);
-    }
-#endif
     runtime->bundle = std::move(bundle);
 
+    const size_t vm_total = runtime->bundle.vm_count();
+    for (size_t v = 0; v < vm_total; ++v) {
+        validate_target_architecture(
+            info.architecture,
+            runtime->bundle.vm_for(static_cast<uint16_t>(v)).register_count);
+    }
+
+    auto& function_entries = runtime->function_entries;
+    auto& callback_entries = runtime->callback_entries;
+    function_entries.reserve(runtime->bundle.entries.size() +
+                             runtime->bundle.instruction_map.size() +
+                             runtime->bundle.locked_functions.size());
+    callback_entries.reserve(runtime->bundle.entries.size() +
+                             runtime->bundle.locked_functions.size());
+    for (const targetvm::BundleEntry& entry : runtime->bundle.entries) {
+        const VmTarget target{entry.vm_index, entry.vm_entry};
+        function_entries[entry.image_offset] = target;
+        callback_entries[entry.image_offset] = target;
+    }
+    for (const targetvm::BundleEntry& entry : runtime->bundle.instruction_map) {
+        function_entries[entry.image_offset] =
+            VmTarget{entry.vm_index, entry.vm_entry};
+    }
+    for (uint32_t i = 0; i < runtime->bundle.locked_functions.size(); ++i) {
+        const VmTarget target{kLockedVmIndex, i};
+        function_entries[runtime->bundle.locked_functions[i].image_offset] = target;
+        callback_entries[runtime->bundle.locked_functions[i].image_offset] = target;
+    }
+
+    // Create bridge prior to loading so selective-mode native->VM and locked
+    // entry trampolines can bind to live JIT stubs before ad-hoc signing.
+    runtime->bridge = std::make_unique<HostNativeBridge>(
+        info.architecture, 0, &runtime->bundle, &function_entries,
+        &callback_entries, memory_protected);
+
+    // Stage mutated native functions into an executable buffer and pre-sign
+    // patch their entry trampolines in payload_bytes before writing/signing.
+    std::vector<size_t> mutated_slot_offsets;
+    if (!runtime->bundle.mutated_functions.empty()) {
+        mutated_slot_offsets.reserve(runtime->bundle.mutated_functions.size());
+        size_t total_mutated = 0;
+        for (const mutator::MutatedFunction& mf :
+             runtime->bundle.mutated_functions) {
+            total_mutated = (total_mutated + 15U) & ~size_t{15};
+            mutated_slot_offsets.push_back(total_mutated);
+            total_mutated += mf.code.size();
+        }
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(_M_ARM64))
+        constexpr size_t kPageAlign = 16U * 1024U;
+#else
+        constexpr size_t kPageAlign = 4096U;
+#endif
+        const size_t alloc_size =
+            ((total_mutated + kPageAlign - 1U) / kPageAlign) * kPageAlign;
+        runtime->mutated_code_buf =
+            platform::allocate_executable_code(alloc_size);
+        if (runtime->mutated_code_buf == nullptr) {
+            throw Error("failed to allocate executable memory for mutated functions");
+        }
+        runtime->mutated_code_size = alloc_size;
+        const uint64_t slice_offset =
+            detect_macho_slice_offset(info, payload_bytes);
+        auto* buf_bytes = static_cast<uint8_t*>(runtime->mutated_code_buf);
+        const uint64_t buf_base = reinterpret_cast<uint64_t>(buf_bytes);
+        for (size_t i = 0; i < runtime->bundle.mutated_functions.size(); ++i) {
+            const mutator::MutatedFunction& mf =
+                runtime->bundle.mutated_functions[i];
+            const size_t off = mutated_slot_offsets[i];
+            std::memcpy(buf_bytes + off, mf.code.data(), mf.code.size());
+            patch_single_entry_trampoline(
+                payload_bytes, info, slice_offset,
+                info.image_base + mf.image_offset, mf.original_size,
+                buf_base + off);
+        }
+    }
+
+    if (runtime->bundle.selective || !runtime->bundle.locked_functions.empty()) {
+        patch_selective_entry_trampolines(payload_bytes, info, runtime->bundle,
+                                          *runtime->bridge);
+    }
+
+    const bool payload_modified =
+        scrubbed || runtime->bundle.selective ||
+        !runtime->bundle.mutated_functions.empty() ||
+        !runtime->bundle.locked_functions.empty();
+
+#if defined(__linux__)
+    runtime->image = platform::load_image_from_memory(payload_bytes, info.image_base);
+#endif
+    if (runtime->image.handle == nullptr) {
+        platform::write_file(payload_path, payload_bytes);
+        platform::make_executable(payload_path);
+        if (payload_modified) {
+            platform::ad_hoc_sign(payload_path);
+        }
+
+        runtime->image = platform::load_image(payload_path, info.image_base);
+#if !defined(_WIN32)
+        {
+            std::error_code remove_error;
+            std::filesystem::remove(payload_path, remove_error);
+        }
+#endif
+    }
+    runtime->bridge->image_base = runtime->image.host_base;
+
+    // Now that host_base is known, apply PC-relative/absolute relocations to
+    // all mutated native functions and seal the buffer as RX.
+    if (runtime->mutated_code_buf != nullptr) {
+        platform::set_executable_code_writable(runtime->mutated_code_buf,
+                                               runtime->mutated_code_size,
+                                               true);
+        auto* buf_bytes = static_cast<uint8_t*>(runtime->mutated_code_buf);
+        const uint64_t buf_base = reinterpret_cast<uint64_t>(buf_bytes);
+        for (size_t i = 0; i < runtime->bundle.mutated_functions.size(); ++i) {
+            const mutator::MutatedFunction& mf =
+                runtime->bundle.mutated_functions[i];
+            const size_t off = mutated_slot_offsets[i];
+            mutator::apply_mutated_relocs(
+                std::span<uint8_t>(buf_bytes + off, mf.code.size()),
+                mf.relocs, runtime->image.host_base, buf_base + off);
+        }
+        platform::seal_executable_code(runtime->mutated_code_buf,
+                                       runtime->mutated_code_size);
+    }
+
     try {
-        const vm::Program& program = runtime->bundle.program;
-        validate_target_architecture(info.architecture, program.register_count);
+        const uint64_t target_main_va =
+            info.main_entry_point != 0 ? info.main_entry_point : info.entry_point;
+        const uint64_t main_offset =
+            target_main_va >= info.image_base ? (target_main_va - info.image_base) : 0;
+        const bool main_virtualized =
+            (!runtime->bundle.selective && vm_total > 0) ||
+            function_entries.find(main_offset) != function_entries.end();
 
-        auto& function_entries = runtime->function_entries;
-        function_entries.reserve(runtime->bundle.entries.size() +
-                                 runtime->bundle.instruction_map.size());
-        for (const targetvm::BundleEntry& entry : runtime->bundle.entries) {
-            function_entries[entry.image_offset] = entry.vm_entry;
+        VmTarget entry_target{};
+        if (main_virtualized) {
+            entry_target = resolve_entry_instruction(
+                info, runtime->bundle, function_entries);
         }
-        for (const targetvm::BundleEntry& entry :
-             runtime->bundle.instruction_map) {
-            function_entries[entry.image_offset] = entry.vm_entry;
-        }
-
-        const uint32_t entry_instruction =
-            resolve_entry_instruction(info, runtime->bundle, function_entries);
 
         runtime->arguments = arguments;
         runtime->argument_pointers.reserve(runtime->arguments.size());
@@ -1812,43 +2457,81 @@ int run_virtualized_target(const binary::BinaryInfo& info,
         }
         if (import_protected) {
             targetvm::wipe_import_names(info, runtime->image.host_base);
+            obfuscate_import_pointers(info, runtime->image.host_base,
+                                      runtime->import_trampoline_pages);
         }
 
-        runtime->bridge = std::make_unique<HostNativeBridge>(
-            info.architecture, runtime->image.host_base, &program,
-            &function_entries);
         runtime->bridge->redirect_image_data_callbacks(info);
+        snapshot_runtime_crc(info, runtime->image.host_base,
+                             runtime->mutated_code_buf,
+                             runtime->mutated_code_size,
+                             runtime->import_trampoline_pages);
 
         const uint64_t argc = runtime->arguments.size();
         const uint64_t argv_ptr =
             reinterpret_cast<uint64_t>(runtime->argument_pointers.data());
 
-        // Execute static initializers through the VM before main().
+        // Execute static initializers in order before main(). Virtualized
+        // initializers run through their assigned VM; unselected or mutated
+        // initializers run natively (mutated ones jump via their entry hook).
         ActiveVmStackScope stack_scope(runtime->main_stack.data(),
                                        runtime->main_stack.size());
         for (uint64_t init_offset : init_offsets) {
             auto init_it = function_entries.find(init_offset);
-            if (init_it == function_entries.end()) continue;
-            auto init_registers = init_entry_registers(
-                info.architecture, program.register_count, argc, argv_ptr,
-                stack_pointer, runtime->image.host_base);
-            uint64_t init_steps = 0;
-            vm::execute_from(program, init_it->second, init_registers, nullptr,
-                             kDefaultStepBudget, runtime->bridge.get(), nullptr,
-                             &init_steps);
+            if (init_it != function_entries.end()) {
+                const vm::Program* init_prog = nullptr;
+                uint32_t init_pc = 0;
+                runtime->bridge->resolve_program_for(init_it->second,
+                                                     &init_prog, &init_pc);
+                auto init_registers = init_entry_registers(
+                    info.architecture, init_prog->register_count, argc,
+                    argv_ptr, stack_pointer, runtime->image.host_base);
+                uint64_t init_steps = 0;
+                vm::execute_from(*init_prog, init_pc, init_registers,
+                                 nullptr, kDefaultStepBudget,
+                                 runtime->bridge.get(), nullptr, &init_steps);
+            } else if (runtime->bundle.selective) {
+                using InitFn = void (*)(int, char**, char**);
+                const uint64_t init_addr = runtime->image.host_base + init_offset;
+                reinterpret_cast<InitFn>(static_cast<uintptr_t>(init_addr))(
+                    static_cast<int>(argc),
+                    const_cast<char**>(runtime->argument_pointers.data()),
+                    nullptr);
+            }
         }
 
-        auto registers = init_entry_registers(
-            info.architecture, program.register_count, argc, argv_ptr,
-            stack_pointer, runtime->image.host_base);
-        const uint64_t result = vm::execute_from(
-            program, entry_instruction, registers, nullptr, kDefaultStepBudget,
-            runtime->bridge.get());
+        int exit_code = 0;
+        if (main_virtualized) {
+            const vm::Program* entry_prog = nullptr;
+            uint32_t entry_pc = 0;
+            runtime->bridge->resolve_program_for(entry_target, &entry_prog,
+                                                 &entry_pc);
+            auto registers = init_entry_registers(
+                info.architecture, entry_prog->register_count, argc, argv_ptr,
+                stack_pointer, runtime->image.host_base);
+            const uint64_t result = vm::execute_from(
+                *entry_prog, entry_pc, registers, nullptr,
+                kDefaultStepBudget, runtime->bridge.get());
+            exit_code = static_cast<int>(
+                static_cast<int32_t>(static_cast<uint32_t>(result)));
+        } else {
+            using MainFn = int (*)(int, char**);
+            const uint64_t main_addr = runtime->image.host_base + main_offset;
+            exit_code = reinterpret_cast<MainFn>(static_cast<uintptr_t>(main_addr))(
+                static_cast<int>(argc),
+                const_cast<char**>(runtime->argument_pointers.data()));
+        }
 
         retained_target_runtimes().push_back(std::move(runtime));
-        return static_cast<int>(
-            static_cast<int32_t>(static_cast<uint32_t>(result)));
+        return exit_code;
     } catch (...) {
+        if (runtime->mutated_code_buf != nullptr) {
+            platform::free_executable_code(runtime->mutated_code_buf,
+                                           runtime->mutated_code_size);
+        }
+        for (const auto& [ptr, sz] : runtime->import_trampoline_pages) {
+            platform::free_executable_code(ptr, sz);
+        }
         platform::unload_image(runtime->image);
         throw;
     }
@@ -1872,12 +2555,20 @@ int execute_packed(std::span<const uint8_t> self_image,
     }
     if ((footer_opt->flags & pack::FLAG_ANTI_DEBUG) != 0 &&
         platform::debugger_present()) {
+#ifdef TAJIMARI_STUB_BUILD
+        std::cerr << "initialization failed\n";
+#else
         std::cerr << "Tajimari: debugger detected\n";
+#endif
         return 1;
     }
     if ((footer_opt->flags & pack::FLAG_ANTI_VM) != 0 &&
         platform::virtual_machine_present()) {
+#ifdef TAJIMARI_STUB_BUILD
+        std::cerr << "unsupported environment\n";
+#else
         std::cerr << "Tajimari: virtual machine detected\n";
+#endif
         return 1;
     }
 
@@ -1886,7 +2577,9 @@ int execute_packed(std::span<const uint8_t> self_image,
     unpacked.payload = std::move(extracted.payload);
     runtime::apply_payload_protection(unpacked.payload, extracted.config);
     const binary::BinaryInfo info = binary::parse_binary(unpacked.payload);
-    configure_sdk_runtime(extracted.config);
+    const std::string self_path =
+        platform::executable_path(argv.empty() ? std::string{} : argv[0]);
+    configure_sdk_runtime(extracted.config, self_path, self_image);
 
     const char* extension = ".bin";
     if (info.format == binary::Format::PE) extension = ".exe";
@@ -1896,30 +2589,41 @@ int execute_packed(std::span<const uint8_t> self_image,
     TempDirGuard temp_dir{platform::make_temp_directory()};
     const std::string payload_path = temp_dir.path + "/payload" + extension;
 
-    platform::write_file(payload_path, unpacked.payload);
-    platform::make_executable(payload_path);
-    if ((unpacked.footer.flags & pack::FLAG_SCRUBBED) != 0) {
-        // Re-sign ad-hoc on Apple Silicon after scrubbing original user code.
-        platform::ad_hoc_sign(payload_path);
-    }
-
     const std::vector<std::string> child_arguments =
         argv.empty() ? std::vector<std::string>{payload_path} : argv;
+    const bool scrubbed = (unpacked.footer.flags & pack::FLAG_SCRUBBED) != 0;
 
     if (!unpacked.target_vm_blob.empty() &&
         (info.format == binary::Format::MachO ||
-         info.format == binary::Format::ELF || info.main_entry_point != 0)) {
+         info.format == binary::Format::ELF ||
+         info.format == binary::Format::PE || info.main_entry_point != 0)) {
         targetvm::ParsedBundle bundle =
             targetvm::parse_bundle(unpacked.target_vm_blob);
-        if ((unpacked.footer.flags & pack::FLAG_MEMORY_PROTECTED) != 0) {
-            vm::seal_program(bundle.program, random_u64() | 1ULL);
+        const bool memory_protected =
+            (unpacked.footer.flags & pack::FLAG_MEMORY_PROTECTED) != 0;
+        if (memory_protected) {
+            if (!bundle.program.instructions.empty()) {
+                vm::seal_program(bundle.program, random_u64() | 1ULL);
+            }
+            for (vm::Program& extra : bundle.extra_programs) {
+                if (!extra.instructions.empty()) {
+                    vm::seal_program(extra, random_u64() | 1ULL);
+                }
+            }
         }
         std::vector<uint64_t> init_offsets =
             targetvm::init_function_offsets(unpacked.payload, info);
         return run_virtualized_target(
             info, child_arguments, std::move(bundle), payload_path,
-            std::move(init_offsets), unpacked.payload,
-            (unpacked.footer.flags & pack::FLAG_IMPORT_PROTECTED) != 0);
+            std::move(init_offsets), std::move(unpacked.payload), scrubbed,
+            (unpacked.footer.flags & pack::FLAG_IMPORT_PROTECTED) != 0,
+            memory_protected);
+    }
+
+    platform::write_file(payload_path, unpacked.payload);
+    platform::make_executable(payload_path);
+    if (scrubbed) {
+        platform::ad_hoc_sign(payload_path);
     }
     return platform::spawn_process(payload_path, child_arguments);
 }
@@ -1933,9 +2637,9 @@ int execute_packed(std::span<const uint8_t> self_image,
 #endif
 
 namespace tajimari::shell {
-TAJIMARI_SDK_EXPORT uint64_t tajimari_sdk_dispatch(int opcode, uint64_t a,
-                                                   uint64_t b, uint64_t c,
-                                                   uint64_t d) {
+TAJIMARI_SDK_EXPORT uint64_t rt_svc_dispatch(int opcode, uint64_t a,
+                                             uint64_t b, uint64_t c,
+                                             uint64_t d) {
     return sdk_dispatch_impl(opcode, a, b, c, d);
 }
 }  // namespace tajimari::shell

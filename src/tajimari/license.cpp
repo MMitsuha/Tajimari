@@ -128,10 +128,14 @@ bool date_before(const Date& a, const Date& b) {
 }
 
 std::vector<uint8_t> encode_serial_payload(const SerialSpec& spec) {
+    const std::string magic = TAJIMARI_OBFSTR("TJL1");
+    const uint8_t version = spec.has_code_key ? 2U : 1U;
     std::vector<uint8_t> payload;
-    payload.reserve(32 + spec.user_name.size() + spec.email.size() +
+    payload.reserve(64 + spec.user_name.size() + spec.email.size() +
                     spec.required_hwid.size() + spec.user_data.size());
-    payload.insert(payload.end(), {'T', 'J', 'L', '1', 1, 0});
+    payload.insert(payload.end(), magic.begin(), magic.end());
+    payload.push_back(version);
+    payload.push_back(0);
     append_date(payload, spec.expire);
     append_date(payload, spec.max_build);
     append_u32(payload, static_cast<uint32_t>(spec.running_time));
@@ -139,17 +143,27 @@ std::vector<uint8_t> encode_serial_payload(const SerialSpec& spec) {
     append_string(payload, spec.email);
     append_string(payload, spec.required_hwid);
     append_blob(payload, spec.user_data);
+    if (spec.has_code_key) {
+        append_bytes(payload, spec.code_key);
+    }
     return payload;
 }
 
-bool validate_serial_payload(std::span<const uint8_t> payload,
-                             const std::string& hwid, const Date& build_date,
-                             int elapsed_minutes, SerialData& out) {
-    if (payload.size() < 16 || payload[0] != 'T' || payload[1] != 'J' ||
-        payload[2] != 'L' || payload[3] != '1' || payload[4] != 1) {
+bool validate_serial_payload(
+    std::span<const uint8_t> payload,
+    const std::string& serial_text,
+    const std::string& hwid, const Date& build_date,
+    int elapsed_minutes,
+    std::span<const std::array<uint8_t, 32>> revoked_hashes,
+    SerialData& out) {
+    const std::string magic = TAJIMARI_OBFSTR("TJL1");
+    if (payload.size() < 16 ||
+        std::memcmp(payload.data(), magic.data(), 4) != 0 ||
+        (payload[4] != 1 && payload[4] != 2)) {
         out.state = kSerialCorrupted;
         return false;
     }
+    const uint8_t version = payload[4];
     size_t cursor = 6;
     if (!read_date(payload, cursor, out.expire) ||
         !read_date(payload, cursor, out.max_build) ||
@@ -162,13 +176,33 @@ bool validate_serial_payload(std::span<const uint8_t> payload,
     if (!read_string(payload, cursor, out.user_name) ||
         !read_string(payload, cursor, out.email) ||
         !read_string(payload, cursor, out.required_hwid) ||
-        !read_blob(payload, cursor, out.user_data) ||
-        cursor != payload.size()) {
+        !read_blob(payload, cursor, out.user_data)) {
+        out.state = kSerialCorrupted;
+        return false;
+    }
+    if (version >= 2) {
+        if (cursor + 32 != payload.size()) {
+            out.state = kSerialCorrupted;
+            return false;
+        }
+        std::memcpy(out.code_key.data(), payload.data() + cursor, 32);
+        out.has_code_key = true;
+        cursor += 32;
+    } else if (cursor != payload.size()) {
         out.state = kSerialCorrupted;
         return false;
     }
 
     int state = kSerialOk;
+    if (!revoked_hashes.empty()) {
+        const std::array<uint8_t, 32> digest = serial_hash(serial_text);
+        for (const std::array<uint8_t, 32>& entry : revoked_hashes) {
+            if (constant_time_equal(digest, entry)) {
+                state |= kSerialRevoked;
+                break;
+            }
+        }
+    }
     if (date_is_set(out.expire) && date_before(out.expire, current_date())) {
         state |= kSerialExpired;
     }
@@ -183,7 +217,12 @@ bool validate_serial_payload(std::span<const uint8_t> payload,
         state |= kSerialHwidMismatch;
     }
     out.state = state;
-    return state == kSerialOk;
+    if (state != kSerialOk) {
+        out.has_code_key = false;
+        out.code_key.fill(0);
+        return false;
+    }
+    return true;
 }
 
 bool split_serial(std::string_view serial, std::string_view prefix,
@@ -211,10 +250,12 @@ std::string format_serial(std::string_view prefix,
 }
 
 template <typename VerifyFn>
-bool verify_serial_impl(const std::string& serial, std::string_view prefix,
-                        VerifyFn&& verify_signature, const std::string& hwid,
-                        const Date& build_date, int elapsed_minutes,
-                        SerialData& out) {
+bool verify_serial_impl(
+    const std::string& serial, std::string_view prefix,
+    VerifyFn&& verify_signature, const std::string& hwid,
+    const Date& build_date, int elapsed_minutes,
+    std::span<const std::array<uint8_t, 32>> revoked_hashes,
+    SerialData& out) {
     out = SerialData{};
     out.state = kSerialInvalid;
     std::vector<uint8_t> payload;
@@ -223,11 +264,25 @@ bool verify_serial_impl(const std::string& serial, std::string_view prefix,
         !verify_signature(payload, signature)) {
         return false;
     }
-    return validate_serial_payload(payload, hwid, build_date, elapsed_minutes,
-                                   out);
+    return validate_serial_payload(payload, serial, hwid, build_date,
+                                   elapsed_minutes, revoked_hashes, out);
 }
 
 }  // namespace
+
+std::array<uint8_t, 32> derive_code_key(std::span<const uint8_t> key_material) {
+    const std::string label = TAJIMARI_OBFSTR("TJ-code-key-v1:");
+    std::vector<uint8_t> buf;
+    buf.reserve(label.size() + key_material.size());
+    buf.insert(buf.end(), label.begin(), label.end());
+    append_bytes(buf, key_material);
+    return crypto::sha256(buf);
+}
+
+std::array<uint8_t, 32> serial_hash(std::string_view serial) {
+    return crypto::sha256(std::span<const uint8_t>(
+        reinterpret_cast<const uint8_t*>(serial.data()), serial.size()));
+}
 
 bool date_is_set(const Date& date) {
     return date.year != 0 && date.month != 0 && date.day != 0;
@@ -251,44 +306,59 @@ std::string create_serial(const SerialSpec& spec,
     if (secret.empty()) {
         throw Error("license secret is empty");
     }
-    std::vector<uint8_t> payload = encode_serial_payload(spec);
+    SerialSpec effective = spec;
+    if (!effective.has_code_key) {
+        effective.code_key = derive_code_key(secret);
+        effective.has_code_key = true;
+    }
+    std::vector<uint8_t> payload = encode_serial_payload(effective);
     std::array<uint8_t, 32> mac = crypto::hmac_sha256(secret, payload);
-    return format_serial("TJ1.", payload, mac);
+    return format_serial(TAJIMARI_OBFSTR("TJ1."), payload, mac);
 }
 
 std::string create_serial_ed25519(const SerialSpec& spec,
                                   const ed25519::Seed& seed) {
-    std::vector<uint8_t> payload = encode_serial_payload(spec);
+    SerialSpec effective = spec;
+    if (!effective.has_code_key) {
+        effective.code_key = derive_code_key(seed);
+        effective.has_code_key = true;
+    }
+    std::vector<uint8_t> payload = encode_serial_payload(effective);
     ed25519::PublicKey public_key = ed25519::public_key_from_seed(seed);
     ed25519::Signature signature = ed25519::sign(payload, seed, public_key);
-    return format_serial("TJE1.", payload, signature);
+    return format_serial(TAJIMARI_OBFSTR("TJE1."), payload, signature);
 }
 
 bool verify_serial(const std::string& serial, std::span<const uint8_t> secret,
                    const std::string& hwid, const Date& build_date,
-                   int elapsed_minutes, SerialData& out) {
+                   int elapsed_minutes, SerialData& out,
+                   std::span<const std::array<uint8_t, 32>> revoked_hashes) {
     if (secret.empty()) {
         out = SerialData{};
         out.state = kSerialInvalid;
         return false;
     }
+    const std::string prefix = TAJIMARI_OBFSTR("TJ1.");
     return verify_serial_impl(
-        serial, "TJ1.",
+        serial, prefix,
         [&](const std::vector<uint8_t>& payload,
             const std::vector<uint8_t>& mac) {
             std::array<uint8_t, 32> expected =
                 crypto::hmac_sha256(secret, payload);
             return constant_time_equal(mac, expected);
         },
-        hwid, build_date, elapsed_minutes, out);
+        hwid, build_date, elapsed_minutes, revoked_hashes, out);
 }
 
-bool verify_serial_ed25519(const std::string& serial,
-                           const ed25519::PublicKey& public_key,
-                           const std::string& hwid, const Date& build_date,
-                           int elapsed_minutes, SerialData& out) {
+bool verify_serial_ed25519(
+    const std::string& serial,
+    const ed25519::PublicKey& public_key,
+    const std::string& hwid, const Date& build_date,
+    int elapsed_minutes, SerialData& out,
+    std::span<const std::array<uint8_t, 32>> revoked_hashes) {
+    const std::string prefix = TAJIMARI_OBFSTR("TJE1.");
     return verify_serial_impl(
-        serial, "TJE1.",
+        serial, prefix,
         [&](const std::vector<uint8_t>& payload,
             const std::vector<uint8_t>& sig_bytes) {
             if (sig_bytes.size() != 64) return false;
@@ -296,11 +366,11 @@ bool verify_serial_ed25519(const std::string& serial,
             std::memcpy(signature.data(), sig_bytes.data(), signature.size());
             return ed25519::verify(payload, signature, public_key);
         },
-        hwid, build_date, elapsed_minutes, out);
+        hwid, build_date, elapsed_minutes, revoked_hashes, out);
 }
 
 std::string current_hwid() {
-    std::string raw = "TJHWID-v1:" + platform::hardware_identifier();
+    std::string raw = TAJIMARI_OBFSTR("TJHWID-v1:") + platform::hardware_identifier();
     std::array<uint8_t, 32> digest = crypto::sha256(
         std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(raw.data()),
                                  raw.size()));

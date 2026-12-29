@@ -3,19 +3,23 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 #if !defined(_WIN32)
-#include <dlfcn.h>
+#include <cxxabi.h>
 #endif
 
 #include "tajimari/base.hpp"
+#include "tajimari/crypto.hpp"
+#include "tajimari/mutator.hpp"
 #include "tajimari/platform.hpp"
 
 namespace tajimari::targetvm {
@@ -110,6 +114,24 @@ bool address_in_text_sections(uint64_t address,
         }
     }
     return false;
+}
+
+bool address_in_code_ranges(
+    uint64_t address,
+    const std::vector<std::pair<uint64_t, uint64_t>>& ranges) {
+    for (const auto& range : ranges) {
+        if (address >= range.first && address < range.second) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_compiler_local_label(std::string_view name) {
+    if (name.empty()) return true;
+    return name.starts_with("ltmp") || name.starts_with("Ltmp") ||
+           name.starts_with("LBB") || name.starts_with(".L") ||
+           name.starts_with("l_switch") || name.starts_with("GCC_except_table");
 }
 
 std::vector<uint64_t> collect_boundary_candidates(
@@ -314,18 +336,27 @@ struct Arm64Decoder {
     const binary::BinaryInfo& info;
     std::vector<std::string>& lines;
     std::string& required_label;
+    const std::vector<std::pair<uint64_t, uint64_t>>* active_ranges;
     uint32_t mode;
     uint32_t top;
 
     Arm64Decoder(uint32_t w, uint64_t addr, const binary::BinaryInfo& bin,
-                 std::vector<std::string>& out, std::string& req_label)
+                 std::vector<std::string>& out, std::string& req_label,
+                 const std::vector<std::pair<uint64_t, uint64_t>>* ranges = nullptr)
         : word(w),
           pc(addr),
           info(bin),
           lines(out),
           required_label(req_label),
+          active_ranges(ranges),
           mode(w >> 22),
           top(w >> 24) {}
+
+    bool target_in_vm(uint64_t addr) const {
+        return active_ranges != nullptr
+                   ? address_in_code_ranges(addr, *active_ranges)
+                   : address_in_text_sections(addr, info);
+    }
 
     // Field extractors.
     uint8_t rd() const { return static_cast<uint8_t>(word & 31U); }
@@ -720,7 +751,7 @@ struct Arm64Decoder {
         if (branch_kind == 5U || branch_kind == 37U) {
             int64_t imm = sign_extend(word & 0x03FFFFFFU, 26);
             uint64_t target = pc + static_cast<uint64_t>(imm * 4LL);
-            if (branch_kind == 5U && address_in_text_sections(target, info)) {
+            if (branch_kind == 5U && target_in_vm(target)) {
                 required_label = branch_label(target);
                 emit("jmp " + required_label);
             } else {
@@ -742,8 +773,18 @@ struct Arm64Decoder {
             }
             uint64_t target =
                 pc + static_cast<uint64_t>(sign_extend((word >> 5) & 0x7FFFFU, 19) * 4LL);
-            required_label = branch_label(target);
-            emit(std::string(mnemonic) + " " + required_label);
+            if (target_in_vm(target)) {
+                required_label = branch_label(target);
+                emit(std::string(mnemonic) + " " + required_label);
+            } else {
+                std::string tag = "BCOND_" + hex_u64(pc);
+                emit(std::string(mnemonic) + " " + tag + "_taken");
+                emit("jmp " + tag + "_fall");
+                emit(tag + "_taken:");
+                emit("callnative " + hex_imm(target - info.image_base));
+                emit("ret r0");
+                emit(tag + "_fall:");
+            }
             return true;
         }
 
@@ -753,10 +794,20 @@ struct Arm64Decoder {
             bool is_zero = top == 0xB4U || top == 0x34U;
             uint64_t target =
                 pc + static_cast<uint64_t>(sign_extend((word >> 5) & 0x7FFFFU, 19) * 4LL);
-            required_label = branch_label(target);
             emit(std::string(is_w ? "cmp32 " : "cmp ") + arm_data_reg(rd()) +
                  ", 0");
-            emit(std::string(is_zero ? "je " : "jne ") + required_label);
+            if (target_in_vm(target)) {
+                required_label = branch_label(target);
+                emit(std::string(is_zero ? "je " : "jne ") + required_label);
+            } else {
+                std::string tag = "CBZ_" + hex_u64(pc);
+                emit(std::string(is_zero ? "je " : "jne ") + tag + "_taken");
+                emit("jmp " + tag + "_fall");
+                emit(tag + "_taken:");
+                emit("callnative " + hex_imm(target - info.image_base));
+                emit("ret r0");
+                emit(tag + "_fall:");
+            }
             return true;
         }
 
@@ -766,7 +817,6 @@ struct Arm64Decoder {
             uint32_t bit = ((word >> 19) & 31U) | (is_x ? 32U : 0U);
             uint64_t target =
                 pc + static_cast<uint64_t>(sign_extend((word >> 5) & 0x3FFFU, 14) * 4LL);
-            required_label = branch_label(target);
             std::string temp = vm_reg(ARM_TEMP_REG);
             std::string suffix = hex_u64(pc);
             std::string taken_label = "TBZ_" + suffix + "_taken";
@@ -782,7 +832,13 @@ struct Arm64Decoder {
             emit("jmp " + end_label);
             emit(taken_label + ":");
             emit("popflags");
-            emit("jmp " + required_label);
+            if (target_in_vm(target)) {
+                required_label = branch_label(target);
+                emit("jmp " + required_label);
+            } else {
+                emit("callnative " + hex_imm(target - info.image_base));
+                emit("ret r0");
+            }
             emit(end_label + ":");
             return true;
         }
@@ -3084,11 +3140,11 @@ struct Arm64Decoder {
     }
 };
 
-uint64_t decode_arm64_block(uint32_t word, uint64_t pc,
-                            const binary::BinaryInfo& info,
-                            std::vector<std::string>& lines,
-                            std::string& required_label) {
-    Arm64Decoder decoder(word, pc, info, lines, required_label);
+uint64_t decode_arm64_block(
+    uint32_t word, uint64_t pc, const binary::BinaryInfo& info,
+    std::vector<std::string>& lines, std::string& required_label,
+    const std::vector<std::pair<uint64_t, uint64_t>>* active_ranges = nullptr) {
+    Arm64Decoder decoder(word, pc, info, lines, required_label, active_ranges);
     return decoder.decode();
 }
 
@@ -3099,43 +3155,29 @@ uint64_t decode_arm64_block(uint32_t word, uint64_t pc,
 // ---------------------------------------------------------------------------
 
 constexpr uint32_t BUNDLE_MAGIC = 0x424D4A54U;  // little-endian bytes "TJMB"
-constexpr uint16_t BUNDLE_VERSION = 2;
-constexpr size_t BUNDLE_HEADER_SIZE = 18;  // magic(4)+version(2)+programSize(4)+entryCount(4)+instructionCount(4)
-constexpr size_t BUNDLE_ENTRY_SIZE = 12;   // image_offset(8)+vm_entry(4)
+constexpr uint16_t BUNDLE_VERSION_V2 = 2;
+constexpr uint16_t BUNDLE_VERSION_V3 = 3;
+constexpr uint16_t BUNDLE_VERSION_V4 = 4;
+constexpr uint16_t BUNDLE_FLAG_SELECTIVE = 1U << 0;
+constexpr size_t BUNDLE_HEADER_SIZE_V2 = 18;  // magic(4)+ver(2)+prog(4)+entries(4)+insns(4)
+constexpr size_t BUNDLE_HEADER_SIZE_V3 = 20;  // + flags(2)
+constexpr size_t BUNDLE_ENTRY_SIZE_V2 = 12;   // image_offset(8)+vm_entry(4)
+constexpr size_t BUNDLE_ENTRY_SIZE_V3 = 16;   // image_offset(8)+vm_entry(4)+byte_size(4)
 constexpr size_t MAX_FUNCTION_ENTRIES = 100000;
 constexpr size_t MAX_INSTRUCTION_ENTRIES = 500000;
 
 namespace {
 
 void append_bundle_entries(std::vector<uint8_t>& blob,
-                           const std::vector<BundleEntry>& entries) {
+                           const std::vector<BundleEntry>& entries,
+                           bool with_size) {
     for (const BundleEntry& entry : entries) {
         append_u64(blob, entry.image_offset);
         append_u32(blob, entry.vm_entry);
+        if (with_size) {
+            append_u32(blob, entry.byte_size);
+        }
     }
-}
-
-std::vector<BundleEntry> read_bundle_entries(std::span<const uint8_t> blob,
-                                             size_t& cursor, uint32_t count,
-                                             const std::string& context) {
-    require_range(blob, cursor,
-                  static_cast<size_t>(count) * BUNDLE_ENTRY_SIZE, context);
-    std::vector<BundleEntry> entries;
-    entries.reserve(count);
-    for (uint32_t i = 0; i < count; ++i) {
-        BundleEntry entry;
-        entry.image_offset = read_u64(blob, cursor, "bundle entry image offset");
-        entry.vm_entry = read_u32(blob, cursor + 8, "bundle entry VM index");
-        cursor += BUNDLE_ENTRY_SIZE;
-        entries.push_back(entry);
-    }
-    return entries;
-}
-
-bool is_macho_init_section(const binary::Section& section) {
-    uint32_t type = section.flags & 0xFFU;
-    return section.name == "__init_offsets" || type == 0x16U ||
-           section.name == "__mod_init_func" || type == 0x09U;
 }
 
 bool is_fat_macho(std::span<const uint8_t> payload) {
@@ -3152,30 +3194,6 @@ void write_le_bytes(std::span<uint8_t> buf, size_t offset, uint64_t value,
                     size_t byte_count) {
     for (size_t b = 0; b < byte_count; ++b) {
         buf[offset + b] = static_cast<uint8_t>((value >> (b * 8)) & 0xFFU);
-    }
-}
-
-void append_pointer_table_offsets(std::span<const uint8_t> payload,
-                                  const binary::Section& section, bool is_64,
-                                  uint64_t image_base, bool subtract_base,
-                                  const char* label,
-                                  std::vector<uint64_t>& out) {
-    uint64_t stride = is_64 ? 8U : 4U;
-    if (section.file_size < stride || section.file_offset > payload.size() ||
-        section.file_size > payload.size() - section.file_offset) {
-        return;
-    }
-    for (uint64_t pos = 0; pos + stride <= section.file_size; pos += stride) {
-        size_t at = static_cast<size_t>(section.file_offset + pos);
-        uint64_t value = is_64 ? read_u64(payload, at, label)
-                               : static_cast<uint64_t>(read_u32(payload, at, label));
-        if (value == 0) {
-            continue;
-        }
-        if (subtract_base && value >= image_base) {
-            value -= image_base;
-        }
-        out.push_back(value);
     }
 }
 
@@ -3288,47 +3306,102 @@ std::vector<BundleEntry> make_instruction_map(
     return map;
 }
 
+std::vector<FunctionInfo> select_function_infos(
+    std::span<const uint8_t> target, const binary::BinaryInfo& info,
+    std::span<const uint64_t> selected_functions) {
+    const std::vector<FunctionInfo> all = discover_functions(target, info);
+    std::unordered_map<uint64_t, const FunctionInfo*> by_addr;
+    by_addr.reserve(all.size());
+    for (const FunctionInfo& fn : all) {
+        by_addr.emplace(fn.address, &fn);
+    }
+    std::unordered_set<uint64_t> seen;
+    std::vector<FunctionInfo> selected;
+    selected.reserve(selected_functions.size());
+    for (uint64_t addr : selected_functions) {
+        auto it = by_addr.find(addr);
+        if (it == by_addr.end()) {
+            throw Error("selected function at 0x" + hex_u64(addr) +
+                        " was not found in target user code sections");
+        }
+        if (seen.insert(addr).second) {
+            selected.push_back(*it->second);
+        }
+    }
+    std::sort(selected.begin(), selected.end(),
+              [](const FunctionInfo& a, const FunctionInfo& b) {
+                  return a.address < b.address;
+              });
+    if (selected.empty()) {
+        throw Error("no valid functions selected for virtualization");
+    }
+    return selected;
+}
+
 // Assemble decoded target blocks into a serialized Translation, validating all
 // internal branch label references and populating function/instruction maps.
 template <typename Block>
 Translation finalize_translation(
+    std::span<const uint8_t> target,
     const binary::BinaryInfo& info, const std::vector<Block>& blocks,
     const std::unordered_set<uint64_t>& decoded_addresses,
     const std::vector<std::pair<uint64_t, uint64_t>>& ranges,
     std::vector<std::pair<uint64_t, uint64_t>> preserved_ranges,
     const char* arch_name, const char* arch_label,
-    const std::string& block_prologue, uint64_t seed) {
-    std::vector<uint64_t> offsets =
-        discover_function_offsets(info, blocks, decoded_addresses, ranges);
+    const std::string& block_prologue, uint64_t seed,
+    const std::vector<FunctionInfo>* selected_infos = nullptr,
+    const std::vector<std::pair<uint64_t, uint64_t>>* ultra_ranges = nullptr,
+    bool all_ultra = false) {
+    const bool selective = selected_infos != nullptr && !selected_infos->empty();
+    std::vector<uint64_t> offsets;
+    if (!selective) {
+        offsets = discover_function_offsets(info, blocks, decoded_addresses, ranges);
+    }
 
+    auto is_ultra_addr = [&](uint64_t addr) -> bool {
+        if (all_ultra) return true;
+        if (ultra_ranges == nullptr) return false;
+        return address_in_code_ranges(addr, *ultra_ranges);
+    };
+
+    const uint64_t ultra_seed_base = seed != 0 ? seed : 0x517CC1B727220A95ULL;
     std::string script;
     script.reserve(blocks.size() * 16);
     for (const Block& block : blocks) {
         script += branch_label(block.address) + ":\n";
         script += block_prologue;
+        const bool block_ultra = is_ultra_addr(block.address);
+        std::string block_body;
         for (const std::string& line : block.lines) {
-            script += line + "\n";
             size_t space = line.find(' ');
-            if (space == std::string::npos) {
-                continue;
-            }
-            std::string operand = line.substr(space + 1);
-            if (operand.rfind("L_", 0) == 0) {
-                uint64_t target_address = 0;
-                try {
-                    target_address = std::stoull(operand.substr(2), nullptr, 16);
-                } catch (const std::exception&) {
-                    throw Error(std::string("invalid generated ") + arch_label +
-                                " branch label: " + operand);
+            if (space != std::string::npos) {
+                std::string operand = line.substr(space + 1);
+                if (operand.rfind("L_", 0) == 0) {
+                    uint64_t target_address = 0;
+                    try {
+                        target_address = std::stoull(operand.substr(2), nullptr, 16);
+                    } catch (const std::exception&) {
+                        throw Error(std::string("invalid generated ") + arch_label +
+                                    " branch label: " + operand);
+                    }
+                    if (decoded_addresses.find(target_address) ==
+                        decoded_addresses.end()) {
+                        throw Error(std::string(arch_label) + " branch target 0x" +
+                                    hex_u64(target_address) + " from 0x" +
+                                    hex_u64(block.address) + " (" + line +
+                                    ") lies outside the decoded entry function");
+                    }
                 }
-                if (decoded_addresses.find(target_address) ==
-                    decoded_addresses.end()) {
-                    throw Error(std::string(arch_label) + " branch target 0x" +
-                                hex_u64(target_address) + " from 0x" +
-                                hex_u64(block.address) + " (" + line +
-                                ") lies outside the decoded entry function");
-                }
             }
+            if (block_ultra) {
+                block_body += line + "\n";
+            } else {
+                script += line + "\n";
+            }
+        }
+        if (block_ultra && !block_body.empty()) {
+            uint64_t st = ultra_seed_base ^ (block.address * 0x9E3779B97F4A7C15ULL);
+            script += mutator::mutate_vm_script(block_body, splitmix64(st));
         }
     }
 
@@ -3338,36 +3411,269 @@ Translation finalize_translation(
     script += "mov r" + std::to_string(vm::aux::AUX_REF_REG) + ", r" +
               std::to_string(vm::aux::AUX_REF_REG) + "\n";
     vm::AssembledVm assembled = vm::assemble_script_labeled(script, seed);
-    std::vector<BundleEntry> entries =
-        make_bundle_entries(info, offsets, assembled);
+
+    std::vector<BundleEntry> entries;
+    std::vector<std::pair<uint64_t, uint64_t>> scrub_ranges;
+    if (selective) {
+        entries.reserve(selected_infos->size());
+        scrub_ranges.reserve(selected_infos->size());
+        for (const FunctionInfo& fn : *selected_infos) {
+            auto it = assembled.labels.find(branch_label(fn.address));
+            if (it == assembled.labels.end()) {
+                throw Error("no VM label found for selected function " +
+                            fn.name + " at 0x" + hex_u64(fn.address));
+            }
+            const uint32_t clamped_size = static_cast<uint32_t>(
+                std::min<uint64_t>(fn.size, std::numeric_limits<uint32_t>::max()));
+            BundleEntry entry;
+            entry.image_offset = fn.image_offset;
+            entry.vm_entry = it->second;
+            entry.byte_size = clamped_size;
+            if (is_ultra_addr(fn.address)) {
+                entry.flags |= ENTRY_FLAG_ULTRA;
+            }
+            entries.push_back(entry);
+            const size_t file_off =
+                address_to_file_offset(target, info, fn.address, fn.size);
+            scrub_ranges.emplace_back(static_cast<uint64_t>(file_off), fn.size);
+        }
+    } else {
+        entries = make_bundle_entries(info, offsets, assembled);
+        if (all_ultra || (ultra_ranges != nullptr && !ultra_ranges->empty())) {
+            for (BundleEntry& entry : entries) {
+                if (is_ultra_addr(info.image_base + entry.image_offset)) {
+                    entry.flags |= ENTRY_FLAG_ULTRA;
+                }
+            }
+        }
+    }
     std::vector<BundleEntry> instruction_map =
         make_instruction_map(info, blocks, assembled);
 
+    uint64_t entry_address = info.entry_point;
+    uint32_t entry_instruction = 0;
     auto entry_it = assembled.labels.find(branch_label(info.entry_point));
-    if (entry_it == assembled.labels.end()) {
+    if (entry_it != assembled.labels.end()) {
+        entry_instruction = entry_it->second;
+    } else if (selective && !entries.empty()) {
+        entry_address = info.image_base + entries[0].image_offset;
+        entry_instruction = entries[0].vm_entry;
+    } else {
         throw Error(std::string(arch_label) +
                     " entry point is not represented in the VM program");
     }
 
     Translation translation;
     translation.program = std::move(assembled.program);
-    translation.program.entry = entry_it->second;
+    translation.program.entry = entry_instruction;
     translation.blob =
-        serialize_bundle(translation.program, entries, instruction_map);
-    translation.entry_address = info.entry_point;
-    translation.entry_instruction = entry_it->second;
+        serialize_bundle(translation.program, entries, instruction_map, selective);
+    translation.entry_address = entry_address;
+    translation.entry_instruction = entry_instruction;
     translation.architecture = arch_name;
     translation.functions = std::move(entries);
     translation.instruction_map = std::move(instruction_map);
     translation.preserved_ranges = std::move(preserved_ranges);
+    translation.selective = selective;
+    translation.scrub_ranges = std::move(scrub_ranges);
     return translation;
 }
 
 }  // namespace
 
+size_t min_native_hook_size(binary::Architecture arch) {
+    if (arch == binary::Architecture::ARM_64) return 16;
+    if (arch == binary::Architecture::X86_64) return 13;
+    return 0;
+}
+
+std::string demangle_symbol(const std::string& name) {
+    if (name.empty()) return name;
+#if !defined(_WIN32)
+    std::string candidate = name;
+    if (candidate.starts_with("__Z")) {
+        candidate.erase(0, 1);  // strip Mach-O leading '_'
+    }
+    if (candidate.starts_with("_Z")) {
+        int status = 0;
+        char* demangled = abi::__cxa_demangle(candidate.c_str(), nullptr, nullptr, &status);
+        if (status == 0 && demangled != nullptr) {
+            std::string out(demangled);
+            std::free(demangled);
+            return out;
+        }
+        std::free(demangled);
+    }
+#endif
+    return name;
+}
+
+std::vector<FunctionInfo> discover_functions(std::span<const uint8_t> target,
+                                             const binary::BinaryInfo& info) {
+    std::vector<const binary::Section*> text_sections;
+    for (const binary::Section& sec : info.sections) {
+        if (sec.executable && (sec.name == ".text" || sec.name == "__text") &&
+            sec.file_size > 0) {
+            text_sections.push_back(&sec);
+        }
+    }
+    if (text_sections.empty()) {
+        return {};
+    }
+
+    auto find_section = [&](uint64_t addr) -> const binary::Section* {
+        for (const binary::Section* sec : text_sections) {
+            if (addr >= sec->address && addr < sec->address + sec->file_size) {
+                return sec;
+            }
+        }
+        return nullptr;
+    };
+
+    struct Candidate {
+        std::string name;
+        std::string section;
+        uint64_t address = 0;
+        uint64_t known_size = 0;
+        bool is_entry = false;
+        bool is_initializer = false;
+        bool is_exported = false;
+    };
+
+    std::unordered_map<uint64_t, Candidate> map;
+    auto add_candidate = [&](uint64_t addr, const std::string& name,
+                             uint64_t sym_size, bool is_entry,
+                             bool is_init, bool is_exp) {
+        const binary::Section* sec = find_section(addr);
+        if (sec == nullptr) return;
+        if (info.architecture == binary::Architecture::ARM_64 &&
+            (addr & 3ULL) != 0) {
+            return;
+        }
+        auto& c = map[addr];
+        if (c.address == 0) {
+            c.address = addr;
+            c.section = sec->name;
+        }
+        if (!name.empty() && !is_compiler_local_label(name)) {
+            if (c.name.empty() ||
+                (is_exp && !c.is_exported) ||
+                (name == "main" || name == "_main")) {
+                c.name = name;
+            }
+        }
+        if (sym_size > c.known_size) {
+            c.known_size = sym_size;
+        }
+        c.is_entry = c.is_entry || is_entry;
+        c.is_initializer = c.is_initializer || is_init;
+        c.is_exported = c.is_exported || is_exp;
+    };
+
+    const uint64_t primary_entry =
+        info.main_entry_point != 0 ? info.main_entry_point : info.entry_point;
+    if (primary_entry != 0) {
+        add_candidate(primary_entry, "", 0, true, false, false);
+    }
+    if (info.entry_point != 0 && info.entry_point != primary_entry) {
+        add_candidate(info.entry_point, "", 0, false, false, false);
+    }
+
+    for (const binary::FunctionSymbol& sym : info.functions) {
+        if (!is_compiler_local_label(sym.name)) {
+            add_candidate(sym.address, sym.name, sym.size,
+                          sym.address == primary_entry, false, sym.is_exported);
+        }
+    }
+    for (const binary::Export& exp : info.exports) {
+        if (!is_compiler_local_label(exp.name)) {
+            add_candidate(exp.address, exp.name, 0,
+                          exp.address == primary_entry, false, true);
+        }
+    }
+    for (uint64_t addr : info.function_addresses) {
+        add_candidate(addr, "", 0, addr == primary_entry, false, false);
+    }
+    for (uint64_t init_off : init_function_offsets(target, info)) {
+        add_candidate(info.image_base + init_off, "", 0, false, true, false);
+    }
+
+    // On ARM64, fixed 4-byte instruction alignment lets us also discover
+    // stripped internal helper functions targeted by direct BL calls.
+    if (info.architecture == binary::Architecture::ARM_64 && info.is_64) {
+        for (const binary::Section* sec : text_sections) {
+            if (sec->file_offset > target.size() ||
+                sec->file_size > target.size() - sec->file_offset) {
+                continue;
+            }
+            for (uint64_t off = 0; off + 4 <= sec->file_size; off += 4) {
+                const uint32_t word = read_u32(
+                    target, static_cast<size_t>(sec->file_offset + off),
+                    "ARM64 BL scan");
+                if ((word >> 26) == 37U) {  // BL
+                    const int64_t imm = sign_extend(word & 0x03FFFFFFU, 26);
+                    const uint64_t dest =
+                        (sec->address + off) + static_cast<uint64_t>(imm * 4LL);
+                    if (find_section(dest) != nullptr) {
+                        add_candidate(dest, "", 0, dest == primary_entry,
+                                      false, false);
+                    }
+                }
+            }
+        }
+    }
+
+    std::vector<Candidate> sorted;
+    sorted.reserve(map.size());
+    for (auto& [addr, cand] : map) {
+        sorted.push_back(std::move(cand));
+    }
+    std::sort(sorted.begin(), sorted.end(),
+              [](const Candidate& a, const Candidate& b) {
+                  return a.address < b.address;
+              });
+
+    const size_t min_hook = min_native_hook_size(info.architecture);
+    std::vector<FunctionInfo> result;
+    result.reserve(sorted.size());
+    for (size_t i = 0; i < sorted.size(); ++i) {
+        const Candidate& c = sorted[i];
+        const binary::Section* sec = find_section(c.address);
+        if (sec == nullptr) continue;
+        const uint64_t sec_end = sec->address + sec->file_size;
+        uint64_t next_bound = sec_end;
+        if (i + 1 < sorted.size() && sorted[i + 1].section == c.section &&
+            sorted[i + 1].address > c.address) {
+            next_bound = std::min(next_bound, sorted[i + 1].address);
+        }
+        uint64_t size = next_bound - c.address;
+        if (c.known_size > 0 && c.known_size <= size) {
+            size = c.known_size;
+        }
+        if (size == 0) continue;
+
+        FunctionInfo fn;
+        fn.name = !c.name.empty()
+                      ? c.name
+                      : (c.is_entry ? "main" : ("sub_" + hex_u64(c.address)));
+        fn.section = c.section;
+        fn.address = c.address;
+        fn.image_offset = c.address >= info.image_base
+                              ? (c.address - info.image_base)
+                              : 0;
+        fn.size = size;
+        fn.is_entry = c.is_entry;
+        fn.is_initializer = c.is_initializer;
+        fn.is_exported = c.is_exported;
+        fn.can_hook_native = (min_hook > 0 && size >= min_hook);
+        result.push_back(std::move(fn));
+    }
+    return result;
+}
+
 std::vector<uint8_t> serialize_bundle(
     const vm::Program& program, const std::vector<BundleEntry>& entries,
-    const std::vector<BundleEntry>& instruction_map) {
+    const std::vector<BundleEntry>& instruction_map, bool selective) {
     std::vector<uint8_t> program_blob = vm::serialize_program(program);
     if (program_blob.size() > std::numeric_limits<uint32_t>::max()) {
         throw Error("serialized target VM program is too large");
@@ -3379,68 +3685,148 @@ std::vector<uint8_t> serialize_bundle(
         throw Error("target VM bundle has too many instruction entries");
     }
 
+    const size_t header_size =
+        selective ? BUNDLE_HEADER_SIZE_V3 : BUNDLE_HEADER_SIZE_V2;
+    const size_t fn_entry_size =
+        selective ? BUNDLE_ENTRY_SIZE_V3 : BUNDLE_ENTRY_SIZE_V2;
+
     std::vector<uint8_t> blob;
-    blob.reserve(BUNDLE_HEADER_SIZE +
-                 (entries.size() + instruction_map.size()) * BUNDLE_ENTRY_SIZE +
+    blob.reserve(header_size + entries.size() * fn_entry_size +
+                 instruction_map.size() * BUNDLE_ENTRY_SIZE_V2 +
                  program_blob.size());
     append_u32(blob, BUNDLE_MAGIC);
-    append_u16(blob, BUNDLE_VERSION);
+    append_u16(blob, selective ? BUNDLE_VERSION_V3 : BUNDLE_VERSION_V2);
+    if (selective) {
+        append_u16(blob, BUNDLE_FLAG_SELECTIVE);
+    }
     append_u32(blob, static_cast<uint32_t>(program_blob.size()));
     append_u32(blob, static_cast<uint32_t>(entries.size()));
     append_u32(blob, static_cast<uint32_t>(instruction_map.size()));
-    append_bundle_entries(blob, entries);
-    append_bundle_entries(blob, instruction_map);
+    append_bundle_entries(blob, entries, selective);
+    append_bundle_entries(blob, instruction_map, false);
     append_bytes(blob, program_blob);
     return blob;
 }
 
-ParsedBundle parse_bundle(std::span<const uint8_t> blob) {
-    require_range(blob, 0, BUNDLE_HEADER_SIZE, "target VM bundle header");
-    if (read_u32(blob, 0, "bundle magic") != BUNDLE_MAGIC) {
-        throw Error("invalid target VM bundle magic");
+std::vector<uint8_t> serialize_bundle_v4(const ParsedBundle& bundle) {
+    const size_t vm_prog_count = bundle.vm_count();
+    if (vm_prog_count > 16) {
+        throw Error("target VM bundle v4 supports at most 16 VM instances");
     }
-    if (read_u16(blob, 4, "bundle version") != BUNDLE_VERSION) {
-        throw Error("unsupported target VM bundle version");
-    }
-    uint32_t program_size = read_u32(blob, 6, "bundle program size");
-    uint32_t entry_count = read_u32(blob, 10, "bundle function entry count");
-    uint32_t instruction_count =
-        read_u32(blob, 14, "bundle instruction entry count");
-    if (entry_count > MAX_FUNCTION_ENTRIES) {
-        throw Error("target VM bundle has too many function entries");
-    }
-    if (instruction_count > MAX_INSTRUCTION_ENTRIES) {
-        throw Error("target VM bundle has too many instruction entries");
+    if (bundle.entries.size() > MAX_FUNCTION_ENTRIES ||
+        bundle.instruction_map.size() > MAX_INSTRUCTION_ENTRIES) {
+        throw Error("target VM bundle v4 entry count exceeds limit");
     }
 
-    size_t cursor = BUNDLE_HEADER_SIZE;
-    std::vector<BundleEntry> entries =
-        read_bundle_entries(blob, cursor, entry_count, "target VM bundle entries");
-    std::vector<BundleEntry> instruction_map = read_bundle_entries(
-        blob, cursor, instruction_count, "target VM bundle instruction map");
-
-    require_range(blob, cursor, program_size, "bundle VM program");
-    ParsedBundle result;
-    result.program = vm::parse_blob(blob.subspan(cursor, program_size));
-    cursor += program_size;
-    if (cursor != blob.size()) {
-        throw Error("target VM bundle has trailing bytes");
+    std::vector<std::vector<uint8_t>> serialized_vms;
+    serialized_vms.reserve(vm_prog_count);
+    for (size_t v = 0; v < vm_prog_count; ++v) {
+        std::vector<uint8_t> prog_blob =
+            vm::serialize_program(bundle.vm_for(static_cast<uint16_t>(v)));
+        if (prog_blob.size() > std::numeric_limits<uint32_t>::max()) {
+            throw Error("serialized VM program exceeds 4 GiB");
+        }
+        serialized_vms.push_back(std::move(prog_blob));
     }
 
-    const size_t instruction_total = result.program.instructions.size();
-    for (const BundleEntry& entry : entries) {
-        if (entry.vm_entry >= instruction_total) {
-            throw Error("bundle function VM entry index is out of range");
+    std::vector<uint8_t> blob;
+    blob.reserve(256 + bundle.entries.size() * 20 +
+                 bundle.instruction_map.size() * 16);
+
+    // 28-byte v4 header
+    append_u32(blob, BUNDLE_MAGIC);
+    append_u16(blob, BUNDLE_VERSION_V4);
+    append_u16(blob, bundle.selective ? BUNDLE_FLAG_SELECTIVE : 0U);
+    append_u32(blob, static_cast<uint32_t>(vm_prog_count));
+    append_u32(blob, static_cast<uint32_t>(bundle.entries.size()));
+    append_u32(blob, static_cast<uint32_t>(bundle.instruction_map.size()));
+    append_u32(blob, static_cast<uint32_t>(bundle.mutated_functions.size()));
+    append_u32(blob, static_cast<uint32_t>(bundle.locked_functions.size()));
+
+    // 1. Entries (20 bytes each)
+    for (const BundleEntry& e : bundle.entries) {
+        append_u64(blob, e.image_offset);
+        append_u32(blob, e.vm_entry);
+        append_u32(blob, e.byte_size);
+        append_u16(blob, e.vm_index);
+        append_u16(blob, e.flags);
+    }
+
+    // 2. Instruction map (16 bytes each)
+    for (const BundleEntry& e : bundle.instruction_map) {
+        append_u64(blob, e.image_offset);
+        append_u32(blob, e.vm_entry);
+        append_u16(blob, e.vm_index);
+        append_u16(blob, e.flags);
+    }
+
+    // 3. Mutated native functions
+    for (const mutator::MutatedFunction& mf : bundle.mutated_functions) {
+        append_u64(blob, mf.image_offset);
+        append_u32(blob, mf.original_size);
+        append_u32(blob, static_cast<uint32_t>(mf.code.size()));
+        append_u32(blob, static_cast<uint32_t>(mf.relocs.size()));
+        append_bytes(blob, mf.code);
+        for (const mutator::MutatedReloc& r : mf.relocs) {
+            append_u32(blob, r.code_offset);
+            blob.push_back(static_cast<uint8_t>(r.kind));
+            blob.push_back(0);
+            blob.push_back(0);
+            blob.push_back(0);
+            append_u64(blob, r.target_image_offset);
         }
     }
-    for (const BundleEntry& entry : instruction_map) {
-        if (entry.vm_entry >= instruction_total) {
-            throw Error("bundle instruction VM entry index is out of range");
-        }
+
+    // 4. Lock-to-Key encrypted sub-bundles
+    for (const LockedFunction& lf : bundle.locked_functions) {
+        append_u64(blob, lf.image_offset);
+        append_u32(blob, lf.original_size);
+        append_bytes(blob, lf.nonce);
+        append_u32(blob, static_cast<uint32_t>(lf.encrypted_bundle.size()));
+        append_bytes(blob, lf.encrypted_bundle);
     }
-    result.entries = std::move(entries);
-    result.instruction_map = std::move(instruction_map);
-    return result;
+
+    // 5. Serialized VM programs
+    for (const std::vector<uint8_t>& prog_blob : serialized_vms) {
+        append_u32(blob, static_cast<uint32_t>(prog_blob.size()));
+        append_bytes(blob, prog_blob);
+    }
+
+    return blob;
+}
+
+void scrub_code_ranges(
+    std::span<uint8_t> target,
+    std::span<const std::pair<uint64_t, uint64_t>> ranges, uint64_t seed,
+    std::span<const std::pair<uint64_t, uint64_t>> preserved_ranges) {
+    uint64_t state = seed != 0 ? seed : 0x9E3779B97F4A7C15ULL;
+    auto is_preserved = [&](uint64_t offset) -> bool {
+        for (const auto& range : preserved_ranges) {
+            if (offset >= range.first && offset < range.first + range.second) {
+                return true;
+            }
+        }
+        return false;
+    };
+    bool scrubbed = false;
+    for (const auto& [file_offset, length] : ranges) {
+        if (length == 0) continue;
+        if (file_offset > target.size() || length > target.size() - file_offset) {
+            throw Error("target code range extends past file data");
+        }
+        state = splitmix64(state) ^ (file_offset * 0x9E3779B97F4A7C15ULL);
+        for (uint64_t i = 0; i < length; ++i) {
+            uint8_t byte = static_cast<uint8_t>(splitmix64(state) & 0xFFU);
+            uint64_t at = file_offset + i;
+            if (!is_preserved(at)) {
+                target[static_cast<size_t>(at)] = byte;
+            }
+        }
+        scrubbed = true;
+    }
+    if (!scrubbed) {
+        throw Error("no target code ranges were scrubbed");
+    }
 }
 
 void scrub_user_code(
@@ -3480,62 +3866,6 @@ void scrub_user_code(
     if (!scrubbed) {
         throw Error("target has no file-backed executable user code section");
     }
-}
-
-std::vector<uint64_t> init_function_offsets(std::span<const uint8_t> payload,
-                                            const binary::BinaryInfo& info) {
-    std::vector<uint64_t> offsets;
-    if (info.format == binary::Format::ELF) {
-        bool executable_type =
-            payload.size() >= 18 && payload[0] == 0x7F && payload[1] == 'E' &&
-            payload[2] == 'L' && payload[3] == 'F' &&
-            read_u16(payload, 16, "ELF type") == 2;  // ET_EXEC
-        bool subtract_base = executable_type || info.image_base != 0;
-        for (const binary::Section& section : info.sections) {
-            if (section.name == ".init_array") {
-                append_pointer_table_offsets(payload, section, info.is_64,
-                                             info.image_base, subtract_base,
-                                             "ELF init pointer", offsets);
-            }
-        }
-        return offsets;
-    }
-    if (info.format == binary::Format::PE) {
-        for (const binary::Section& section : info.sections) {
-            if (is_pe_init_section(section.name)) {
-                append_pointer_table_offsets(payload, section, info.is_64,
-                                             info.image_base, true,
-                                             "PE init pointer", offsets);
-            }
-        }
-        return offsets;
-    }
-    if (info.format != binary::Format::MachO || is_fat_macho(payload)) {
-        return offsets;
-    }
-    for (const binary::Section& section : info.sections) {
-        if (!is_macho_init_section(section) || section.file_size == 0 ||
-            section.file_offset > payload.size() ||
-            section.file_size > payload.size() - section.file_offset) {
-            continue;
-        }
-        uint32_t type = section.flags & 0xFFU;
-        if (section.name == "__init_offsets" || type == 0x16U) {
-            for (uint64_t pos = 0; pos + 4 <= section.file_size; pos += 4) {
-                uint32_t value = read_u32(
-                    payload, static_cast<size_t>(section.file_offset + pos),
-                    "Mach-O init offset");
-                if (value != 0) {
-                    offsets.push_back(static_cast<uint64_t>(value));
-                }
-            }
-        } else {
-            append_pointer_table_offsets(payload, section, info.is_64,
-                                         info.image_base, true,
-                                         "Mach-O init pointer", offsets);
-        }
-    }
-    return offsets;
 }
 
 void neutralize_init_arrays(std::span<uint8_t> payload,
@@ -3646,191 +3976,15 @@ void neutralize_init_arrays(std::span<uint8_t> payload,
     }
 }
 
-void fixup_loaded_elf_copy_relocations(std::span<const uint8_t> payload,
-                                       const binary::BinaryInfo& info,
-                                       uint64_t host_base) {
-#if !defined(_WIN32)
-    if (info.format != binary::Format::ELF || !info.is_64) {
-        return;
-    }
-    if (payload.size() < 64 || payload[0] != 0x7F || payload[1] != 'E' ||
-        payload[2] != 'L' || payload[3] != 'F' || payload[4] != 2 ||
-        payload[5] != 1) {
-        return;
-    }
-    uint64_t shoff = read_u64(payload, 40, "ELF section header offset");
-    uint16_t shentsize = read_u16(payload, 58, "ELF section header size");
-    uint16_t shnum = read_u16(payload, 60, "ELF section count");
-    uint16_t shstrndx = read_u16(payload, 62, "ELF section string index");
-    if (shentsize < 64 || shoff > payload.size() ||
-        static_cast<uint64_t>(shentsize) * shnum > payload.size() - shoff ||
-        shstrndx >= shnum) {
-        return;
-    }
-    auto section_at = [&](uint16_t index) -> uint64_t {
-        return shoff + static_cast<uint64_t>(index) * shentsize;
-    };
-    uint64_t shstr_hdr = section_at(shstrndx);
-    if (shstr_hdr + 64 > payload.size()) {
-        return;
-    }
-    uint64_t shstr_off = read_u64(payload, static_cast<size_t>(shstr_hdr + 24),
-                                  "ELF section string offset");
-    uint64_t shstr_size = read_u64(payload, static_cast<size_t>(shstr_hdr + 32),
-                                   "ELF section string size");
-    if (shstr_off > payload.size() || shstr_size > payload.size() - shstr_off) {
-        return;
-    }
-    auto read_cstr = [&](uint64_t table_off, uint64_t table_size,
-                         uint32_t name_off) -> std::string {
-        if (name_off >= table_size) {
-            return {};
-        }
-        const char* text = reinterpret_cast<const char*>(
-            payload.data() + table_off + name_off);
-        size_t limit = static_cast<size_t>(table_size - name_off);
-        size_t len = 0;
-        while (len < limit && text[len] != '\0') {
-            ++len;
-        }
-        return std::string(text, len);
-    };
-
-    uint64_t dynsym_off = 0, dynsym_size = 0, dynsym_entsize = 24;
-    uint64_t dynstr_off = 0, dynstr_size = 0;
-    bool have_dynsym = false;
-    for (uint16_t i = 0; i < shnum; ++i) {
-        uint64_t hdr = section_at(i);
-        if (hdr + 64 > payload.size() ||
-            read_u32(payload, static_cast<size_t>(hdr + 4), "ELF section type") != 11U) {
-            continue;  // SHT_DYNSYM
-        }
-        uint64_t offset = read_u64(payload, static_cast<size_t>(hdr + 24), "ELF dynsym offset");
-        uint64_t size = read_u64(payload, static_cast<size_t>(hdr + 32), "ELF dynsym size");
-        uint64_t entsize = read_u64(payload, static_cast<size_t>(hdr + 56), "ELF dynsym entry size");
-        uint32_t link = read_u32(payload, static_cast<size_t>(hdr + 40), "ELF dynsym string link");
-        if (link >= shnum || offset > payload.size() ||
-            size > payload.size() - offset || entsize < 24) {
-            continue;
-        }
-        uint64_t linked = section_at(static_cast<uint16_t>(link));
-        if (linked + 64 > payload.size()) {
-            continue;
-        }
-        uint64_t str_off = read_u64(payload, static_cast<size_t>(linked + 24), "ELF dynstr offset");
-        uint64_t str_size = read_u64(payload, static_cast<size_t>(linked + 32), "ELF dynstr size");
-        if (str_off > payload.size() || str_size > payload.size() - str_off) {
-            continue;
-        }
-        dynsym_off = offset;
-        dynsym_size = size;
-        dynsym_entsize = entsize;
-        dynstr_off = str_off;
-        dynstr_size = str_size;
-        have_dynsym = true;
-        break;
-    }
-    if (!have_dynsym) {
-        return;
-    }
-
-    for (uint16_t i = 0; i < shnum; ++i) {
-        uint64_t hdr = section_at(i);
-        if (hdr + 64 > payload.size()) {
-            continue;
-        }
-        uint32_t type = read_u32(payload, static_cast<size_t>(hdr + 4),
-                                 "ELF relocation section type");
-        if (type != 4U && type != 9U) {  // SHT_RELA / SHT_REL
-            continue;
-        }
-        std::string sec_name = read_cstr(
-            shstr_off, shstr_size,
-            read_u32(payload, static_cast<size_t>(hdr), "ELF section name offset"));
-        if (sec_name != ".rela.dyn" && sec_name != ".rel.dyn") {
-            continue;
-        }
-        uint64_t offset = read_u64(payload, static_cast<size_t>(hdr + 24), "ELF relocation offset");
-        uint64_t size = read_u64(payload, static_cast<size_t>(hdr + 32), "ELF relocation size");
-        uint64_t entsize = read_u64(payload, static_cast<size_t>(hdr + 56), "ELF relocation entry size");
-        uint64_t min_entry = type == 4U ? 24U : 16U;
-        if (entsize < min_entry || offset > payload.size() ||
-            size > payload.size() - offset) {
-            continue;
-        }
-        for (uint64_t pos = 0; pos + min_entry <= size; pos += entsize) {
-            size_t at = static_cast<size_t>(offset + pos);
-            uint64_t rel_off = read_u64(payload, at, "ELF relocation offset");
-            uint64_t rel_info = read_u64(payload, at + 8, "ELF relocation info");
-            uint32_t rel_type = static_cast<uint32_t>(rel_info & 0xFFFFFFFFULL);
-            uint32_t sym_idx = static_cast<uint32_t>(rel_info >> 32);
-            // R_X86_64_COPY == 5 and R_AARCH64_COPY == 1024.
-            if (rel_type != 5U && rel_type != 1024U) {
-                continue;
-            }
-            uint64_t sym_at = static_cast<uint64_t>(sym_idx) * dynsym_entsize;
-            if (sym_at + 24 > dynsym_size) {
-                continue;
-            }
-            size_t sym_entry = static_cast<size_t>(dynsym_off + sym_at);
-            uint32_t name_off = read_u32(payload, sym_entry, "ELF symbol name offset");
-            uint64_t sym_size = read_u64(payload, sym_entry + 16, "ELF symbol size");
-            if (sym_size == 0 || sym_size > (1U << 20)) {
-                continue;
-            }
-            std::string name_copy = read_cstr(dynstr_off, dynstr_size, name_off);
-            if (name_copy.empty()) {
-                continue;
-            }
-            void* source = ::dlsym(RTLD_DEFAULT, name_copy.c_str());
-            if (source == nullptr || rel_off < info.image_base) {
-                continue;
-            }
-            uint64_t dst_off = rel_off - info.image_base;
-            if (dst_off > UINT64_MAX - host_base) {
-                continue;
-            }
-            void* destination = reinterpret_cast<void*>(
-                static_cast<uintptr_t>(host_base + dst_off));
-            platform::MemoryWriteScope scope;
-            if (!platform::begin_memory_write(
-                    destination, static_cast<size_t>(sym_size), &scope)) {
-                continue;
-            }
-            std::memcpy(destination, source, static_cast<size_t>(sym_size));
-            platform::end_memory_write(scope);
-        }
-    }
-#else
-    (void)payload;
-    (void)info;
-    (void)host_base;
-#endif
-}
-
-void wipe_import_names(const binary::BinaryInfo& info, uint64_t host_base) {
-    for (const binary::AddressRange& range : info.import_name_ranges) {
-        if (range.size == 0 || range.size > (1U << 20) ||
-            range.offset > UINT64_MAX - host_base) {
-            continue;
-        }
-        void* address = reinterpret_cast<void*>(
-            static_cast<uintptr_t>(host_base + range.offset));
-        platform::MemoryWriteScope scope;
-        if (!platform::begin_memory_write(
-                address, static_cast<size_t>(range.size), &scope)) {
-            continue;
-        }
-        std::memset(address, 0, static_cast<size_t>(range.size));
-        platform::end_memory_write(scope);
-    }
-}
-
 namespace {
 
-Translation translate_arm64_entry(std::span<const uint8_t> target,
-                                  const binary::BinaryInfo& info,
-                                  uint64_t seed) {
+Translation translate_arm64_entry(
+    std::span<const uint8_t> target,
+    const binary::BinaryInfo& info,
+    uint64_t seed,
+    std::span<const uint64_t> selected_functions,
+    const std::vector<std::pair<uint64_t, uint64_t>>* ultra_ranges = nullptr,
+    bool all_ultra = false) {
     if (info.architecture != binary::Architecture::ARM_64 || !info.is_64) {
         throw Error("target entry machine-code virtualization currently supports "
                     "64-bit ARM64 entry functions");
@@ -3839,11 +3993,23 @@ Translation translate_arm64_entry(std::span<const uint8_t> target,
         throw Error("target has no entry point");
     }
 
-    std::vector<std::pair<uint64_t, uint64_t>> ranges = user_code_ranges(info);
+    const bool selective = !selected_functions.empty();
+    std::vector<FunctionInfo> selected_infos;
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    if (selective) {
+        selected_infos = select_function_infos(target, info, selected_functions);
+        ranges.reserve(selected_infos.size());
+        for (const FunctionInfo& fn : selected_infos) {
+            ranges.emplace_back(fn.address, fn.address + fn.size);
+        }
+    } else {
+        ranges = user_code_ranges(info);
+    }
     if (ranges.empty()) {
         throw Error("ARM64 target has no user executable code section (.text/__text)");
     }
 
+    const auto* active_ranges = selective ? &ranges : nullptr;
     std::vector<uint64_t> boundary_candidates =
         collect_boundary_candidates(target, info);
 
@@ -3941,7 +4107,8 @@ Translation translate_arm64_entry(std::span<const uint8_t> target,
             block.word = word;
 
             std::string required_label;
-            decode_arm64_block(word, pc, info, block.lines, required_label);
+            decode_arm64_block(word, pc, info, block.lines, required_label,
+                               active_ranges);
             if (required_label.rfind("L_", 0) == 0) {
                 try {
                     branch_targets.insert(
@@ -3969,9 +4136,11 @@ Translation translate_arm64_entry(std::span<const uint8_t> target,
     std::string prologue =
         "mov r" + std::to_string(ARM_ZERO_REG) + ", 0\n" +
         "mov r" + std::to_string(ARM_OFF8_REG) + ", 8\n";
-    return finalize_translation(info, blocks, decoded_addresses, ranges,
+    return finalize_translation(target, info, blocks, decoded_addresses, ranges,
                                 std::move(preserved_ranges), "arm64", "ARM64",
-                                prologue, seed);
+                                prologue, seed,
+                                selective ? &selected_infos : nullptr,
+                                ultra_ranges, all_ultra);
 }
 
 }  // namespace
@@ -4104,6 +4273,7 @@ struct X86Decoder {
     uint64_t pc;
     std::vector<std::string>& lines;
     std::unordered_set<uint64_t>& rip_data_targets;
+    const std::vector<std::pair<uint64_t, uint64_t>>* active_ranges;
 
     size_t len = 0;
     uint32_t rex = 0;
@@ -4119,12 +4289,14 @@ struct X86Decoder {
 
     X86Decoder(std::span<const uint8_t> tgt, const binary::BinaryInfo& bin,
                uint64_t addr, std::vector<std::string>& out,
-               std::unordered_set<uint64_t>& rip_targets)
+               std::unordered_set<uint64_t>& rip_targets,
+               const std::vector<std::pair<uint64_t, uint64_t>>* ranges = nullptr)
         : target(tgt),
           info(bin),
           pc(addr),
           lines(out),
-          rip_data_targets(rip_targets) {}
+          rip_data_targets(rip_targets),
+          active_ranges(ranges) {}
 
     uint8_t byte_at(uint64_t address) const {
         return target[address_to_file_offset(target, info, address, 1)];
@@ -4813,7 +4985,10 @@ struct X86Decoder {
                                       uint64_t target_addr,
                                       bool adjust_rsp_on_tail) {
         bool uncond = (cond_mnemonic == nullptr);
-        if (address_in_text_sections(target_addr, info)) {
+        bool in_vm = active_ranges != nullptr
+                         ? address_in_code_ranges(target_addr, *active_ranges)
+                         : address_in_text_sections(target_addr, info);
+        if (in_vm) {
             emit(std::string(uncond ? "jmp " : (std::string(cond_mnemonic) + " ")) +
                  branch_label(target_addr));
             return finish(false, true, target_addr);
@@ -8460,9 +8635,13 @@ struct X86Decoder {
     }
 };
 
-Translation translate_x86_entry(std::span<const uint8_t> target,
-                                const binary::BinaryInfo& info,
-                                uint64_t seed) {
+Translation translate_x86_entry(
+    std::span<const uint8_t> target,
+    const binary::BinaryInfo& info,
+    uint64_t seed,
+    std::span<const uint64_t> selected_functions,
+    const std::vector<std::pair<uint64_t, uint64_t>>* ultra_ranges = nullptr,
+    bool all_ultra = false) {
     if (info.architecture != binary::Architecture::X86_64 || !info.is_64) {
         throw Error("x86 translator requires a 64-bit x86-64 image");
     }
@@ -8470,11 +8649,23 @@ Translation translate_x86_entry(std::span<const uint8_t> target,
         throw Error("target has no entry point");
     }
 
-    std::vector<std::pair<uint64_t, uint64_t>> ranges = user_code_ranges(info);
+    const bool selective = !selected_functions.empty();
+    std::vector<FunctionInfo> selected_infos;
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    if (selective) {
+        selected_infos = select_function_infos(target, info, selected_functions);
+        ranges.reserve(selected_infos.size());
+        for (const FunctionInfo& fn : selected_infos) {
+            ranges.emplace_back(fn.address, fn.address + fn.size);
+        }
+    } else {
+        ranges = user_code_ranges(info);
+    }
     if (ranges.empty()) {
         throw Error("x86-64 target has no user executable code section (.text/__text)");
     }
 
+    const auto* active_ranges = selective ? &ranges : nullptr;
     std::vector<uint64_t> boundary_candidates =
         collect_boundary_candidates(target, info);
 
@@ -8543,7 +8734,8 @@ Translation translate_x86_entry(std::span<const uint8_t> target,
 
             X86Block block;
             block.address = pc;
-            X86Decoder decoder(target, info, pc, block.lines, rip_data_targets);
+            X86Decoder decoder(target, info, pc, block.lines, rip_data_targets,
+                               active_ranges);
             X86DecodedInstruction decoded = decoder.decode_one();
             if (decoded.has_branch_target) {
                 branch_targets.insert(decoded.branch_target);
@@ -8575,24 +8767,310 @@ Translation translate_x86_entry(std::span<const uint8_t> target,
     }
 
     std::string prologue = "mov r" + std::to_string(X86_ZERO_REG) + ", 0\n";
-    return finalize_translation(info, blocks, decoded_addresses, ranges,
+    return finalize_translation(target, info, blocks, decoded_addresses, ranges,
                                 std::move(preserved_ranges), "x86-64", "x86",
-                                prologue, seed);
+                                prologue, seed,
+                                selective ? &selected_infos : nullptr,
+                                ultra_ranges, all_ultra);
+}
+
+Translation translate_single_vm(
+    std::span<const uint8_t> target,
+    const binary::BinaryInfo& info,
+    uint64_t seed,
+    std::span<const uint64_t> selected_functions,
+    const std::vector<std::pair<uint64_t, uint64_t>>* ultra_ranges,
+    bool all_ultra) {
+    if (info.architecture == binary::Architecture::ARM_64 && info.is_64) {
+        return translate_arm64_entry(target, info, seed, selected_functions,
+                                     ultra_ranges, all_ultra);
+    }
+    if (info.architecture == binary::Architecture::X86_64 && info.is_64) {
+        return translate_x86_entry(target, info, seed, selected_functions,
+                                   ultra_ranges, all_ultra);
+    }
+    throw Error("target entry machine-code virtualization supports 64-bit "
+                "ARM64 and x86-64 images");
 }
 
 }  // namespace
 
 Translation translate_entry(std::span<const uint8_t> target,
                             const binary::BinaryInfo& info,
-                            uint64_t seed) {
-    if (info.architecture == binary::Architecture::ARM_64 && info.is_64) {
-        return translate_arm64_entry(target, info, seed);
+                            uint64_t seed,
+                            std::span<const uint64_t> selected_functions) {
+    return translate_single_vm(target, info, seed, selected_functions, nullptr,
+                               false);
+}
+
+Translation translate_with_options(std::span<const uint8_t> target,
+                                   const binary::BinaryInfo& info,
+                                   const TranslateOptions& options) {
+    const uint32_t vm_count = std::clamp<uint32_t>(options.vm_count, 1, 8);
+    const uint64_t base_seed =
+        options.seed != 0 ? options.seed : random_u64();
+
+    // Case 1: Full-binary mode (no per-function rules).
+    if (options.rules.empty()) {
+        const bool all_ultra = (options.default_mode == ProtectionMode::Ultra);
+        if (vm_count == 1) {
+            Translation t = translate_single_vm(
+                target, info, options.seed, {}, nullptr, all_ultra);
+            if (all_ultra) {
+                ParsedBundle pb;
+                pb.program = t.program;
+                pb.entries = t.functions;
+                pb.instruction_map = t.instruction_map;
+                pb.selective = false;
+                t.blob = serialize_bundle_v4(pb);
+            }
+            return t;
+        }
+        // Multi-VM full binary: partition discovered user functions across
+        // `vm_count` independent heterogeneous VM instances.
+        const std::vector<FunctionInfo> discovered =
+            discover_functions(target, info);
+        if (discovered.size() < 2) {
+            return translate_single_vm(target, info, options.seed, {}, nullptr,
+                                       all_ultra);
+        }
+        TranslateOptions expanded = options;
+        expanded.rules.reserve(discovered.size());
+        for (const FunctionInfo& fn : discovered) {
+            expanded.rules.push_back(FunctionRule{
+                fn.address,
+                all_ultra ? ProtectionMode::Ultra : ProtectionMode::Virtualization,
+                false});
+        }
+        Translation multi = translate_with_options(target, info, expanded);
+        // Preserve full-binary non-selective semantics when all functions were
+        // covered, so full-binary scrubbing and entry resolution stay intact.
+        multi.selective = false;
+        ParsedBundle pb;
+        pb.program = multi.program;
+        pb.extra_programs = multi.extra_programs;
+        pb.entries = multi.functions;
+        pb.instruction_map = multi.instruction_map;
+        pb.mutated_functions = multi.mutated_functions;
+        pb.locked_functions = multi.locked_functions;
+        pb.selective = false;
+        multi.blob = serialize_bundle_v4(pb);
+        return multi;
     }
-    if (info.architecture == binary::Architecture::X86_64 && info.is_64) {
-        return translate_x86_entry(target, info, seed);
+
+    // Case 2: Selective per-function rules (Mutation / Virtualization / Ultra / Lock-to-Key).
+    const std::vector<FunctionInfo> all_funcs = discover_functions(target, info);
+    std::unordered_map<uint64_t, const FunctionInfo*> by_addr;
+    by_addr.reserve(all_funcs.size());
+    for (const FunctionInfo& fn : all_funcs) {
+        by_addr.emplace(fn.address, &fn);
     }
-    throw Error("target entry machine-code virtualization supports 64-bit "
-                "ARM64 and x86-64 images");
+
+    std::vector<FunctionRule> dedup_rules;
+    std::unordered_map<uint64_t, size_t> rule_pos;
+    for (const FunctionRule& r : options.rules) {
+        if (r.mode == ProtectionMode::Native && !r.lock_to_key) {
+            continue;
+        }
+        auto it = by_addr.find(r.address);
+        if (it == by_addr.end()) {
+            throw Error("selected function at 0x" + hex_u64(r.address) +
+                        " was not found in target user code sections");
+        }
+        if (auto existing = rule_pos.find(r.address); existing != rule_pos.end()) {
+            dedup_rules[existing->second] = r;
+        } else {
+            rule_pos.emplace(r.address, dedup_rules.size());
+            dedup_rules.push_back(r);
+        }
+    }
+    if (dedup_rules.empty()) {
+        throw Error("no protected functions configured in rules");
+    }
+    std::sort(dedup_rules.begin(), dedup_rules.end(),
+              [](const FunctionRule& a, const FunctionRule& b) {
+                  return a.address < b.address;
+              });
+
+    std::vector<mutator::MutatedFunction> mutated_funcs;
+    std::vector<LockedFunction> locked_funcs;
+    std::vector<const FunctionInfo*> vm_funcs;
+    std::vector<std::pair<uint64_t, uint64_t>> ultra_ranges;
+    std::vector<std::pair<uint64_t, uint64_t>> scrub_ranges;
+    std::vector<std::pair<uint64_t, uint64_t>> preserved_ranges;
+
+    auto mix64 = [](uint64_t v) -> uint64_t {
+        uint64_t s = v;
+        return splitmix64(s);
+    };
+    uint64_t nonce_rng = mix64(base_seed ^ 0xA24BAED4963EE407ULL);
+    auto make_nonce = [&]() -> std::array<uint8_t, 12> {
+        if (options.seed == 0) {
+            return random_bytes<12>();
+        }
+        std::array<uint8_t, 12> n{};
+        uint64_t a = splitmix64(nonce_rng);
+        uint64_t b = splitmix64(nonce_rng);
+        std::memcpy(n.data(), &a, 8);
+        std::memcpy(n.data() + 8, &b, 4);
+        return n;
+    };
+
+    for (const FunctionRule& rule : dedup_rules) {
+        const FunctionInfo& fn = *by_addr.at(rule.address);
+        if (rule.lock_to_key) {
+            if (!options.lock_key.has_value()) {
+                throw Error("Lock-to-Key requires --lock-key or --license-secret");
+            }
+            if (rule.mode == ProtectionMode::Mutation) {
+                throw Error("Lock-to-Key requires Virtualization or Ultra mode for function " +
+                            fn.name);
+            }
+            if (!fn.is_entry && !fn.can_hook_native) {
+                throw Error("locked function " + fn.name + " (" + std::to_string(fn.size) +
+                            " B) is too small for native entry hook");
+            }
+            const bool is_ultra = (rule.mode == ProtectionMode::Ultra);
+            std::vector<std::pair<uint64_t, uint64_t>> fn_ultra;
+            if (is_ultra) {
+                fn_ultra.emplace_back(fn.address, fn.address + fn.size);
+            }
+            const std::array<uint64_t, 1> single_addr{fn.address};
+            const uint64_t fn_seed =
+                options.seed != 0
+                    ? (mix64(base_seed ^ fn.address) | 1ULL)
+                    : 0;
+            Translation sub = translate_single_vm(
+                target, info, fn_seed, single_addr,
+                is_ultra ? &fn_ultra : nullptr, false);
+
+            // Serialize isolated sub-bundle (v4 if Ultra so ENTRY_FLAG_ULTRA persists).
+            std::vector<uint8_t> sub_blob = std::move(sub.blob);
+            if (is_ultra) {
+                ParsedBundle sub_pb;
+                sub_pb.program = std::move(sub.program);
+                sub_pb.entries = std::move(sub.functions);
+                sub_pb.instruction_map = std::move(sub.instruction_map);
+                sub_pb.selective = true;
+                sub_blob = serialize_bundle_v4(sub_pb);
+            }
+
+            const std::array<uint8_t, 32> key =
+                derive_locked_function_key(*options.lock_key, fn.image_offset);
+            const std::array<uint8_t, 12> nonce = make_nonce();
+            crypto::encrypt_bytes(sub_blob, key, nonce);
+
+            LockedFunction lf;
+            lf.image_offset = fn.image_offset;
+            lf.original_size = static_cast<uint32_t>(
+                std::min<uint64_t>(fn.size, std::numeric_limits<uint32_t>::max()));
+            lf.nonce = nonce;
+            lf.encrypted_bundle = std::move(sub_blob);
+            locked_funcs.push_back(std::move(lf));
+
+            const size_t file_off =
+                address_to_file_offset(target, info, fn.address, fn.size);
+            scrub_ranges.emplace_back(static_cast<uint64_t>(file_off), fn.size);
+            preserved_ranges.insert(preserved_ranges.end(),
+                                    sub.preserved_ranges.begin(),
+                                    sub.preserved_ranges.end());
+            continue;
+        }
+
+        if (rule.mode == ProtectionMode::Mutation) {
+            if (!fn.can_hook_native) {
+                throw Error("function " + fn.name + " (" + std::to_string(fn.size) +
+                            " B) is too small for native mutation hook");
+            }
+            const uint64_t fn_seed =
+                mix64(base_seed ^ (fn.address * 0x9E3779B97F4A7C15ULL)) | 1ULL;
+            mutator::MutatedFunction mf =
+                mutator::mutate_native_function(target, info, fn.address, fn.size, fn_seed);
+            mutated_funcs.push_back(std::move(mf));
+            const size_t file_off =
+                address_to_file_offset(target, info, fn.address, fn.size);
+            scrub_ranges.emplace_back(static_cast<uint64_t>(file_off), fn.size);
+            continue;
+        }
+
+        // Virtualization or Ultra
+        vm_funcs.push_back(&fn);
+        if (rule.mode == ProtectionMode::Ultra) {
+            ultra_ranges.emplace_back(fn.address, fn.address + fn.size);
+        }
+    }
+
+    Translation result;
+    result.selective = true;
+    result.architecture =
+        info.architecture == binary::Architecture::ARM_64 ? "arm64" : "x86-64";
+    result.mutated_functions = std::move(mutated_funcs);
+    result.locked_functions = std::move(locked_funcs);
+    result.preserved_ranges = std::move(preserved_ranges);
+    result.scrub_ranges = std::move(scrub_ranges);
+
+    if (!vm_funcs.empty()) {
+        const size_t buckets = std::min<size_t>(vm_count, vm_funcs.size());
+        std::vector<std::vector<uint64_t>> bucket_addrs(buckets);
+        for (size_t i = 0; i < vm_funcs.size(); ++i) {
+            bucket_addrs[i % buckets].push_back(vm_funcs[i]->address);
+        }
+        for (size_t v = 0; v < buckets; ++v) {
+            const uint64_t bucket_seed =
+                options.seed != 0
+                    ? (buckets == 1
+                           ? options.seed
+                           : (mix64(base_seed ^ (0x9E3779B97F4A7C15ULL * (v + 1))) | 1ULL))
+                    : 0;
+            Translation part = translate_single_vm(
+                target, info, bucket_seed, bucket_addrs[v],
+                ultra_ranges.empty() ? nullptr : &ultra_ranges, false);
+            for (BundleEntry& e : part.functions) {
+                e.vm_index = static_cast<uint16_t>(v);
+                result.functions.push_back(e);
+            }
+            for (BundleEntry& e : part.instruction_map) {
+                e.vm_index = static_cast<uint16_t>(v);
+                result.instruction_map.push_back(e);
+            }
+            result.preserved_ranges.insert(result.preserved_ranges.end(),
+                                           part.preserved_ranges.begin(),
+                                           part.preserved_ranges.end());
+            result.scrub_ranges.insert(result.scrub_ranges.end(),
+                                       part.scrub_ranges.begin(),
+                                       part.scrub_ranges.end());
+            if (v == 0) {
+                result.program = std::move(part.program);
+                result.entry_address = part.entry_address;
+                result.entry_instruction = part.entry_instruction;
+            } else {
+                result.extra_programs.push_back(std::move(part.program));
+            }
+        }
+    } else {
+        result.entry_address = info.entry_point;
+        result.entry_instruction = 0;
+    }
+
+    const bool needs_v4 = !result.mutated_functions.empty() ||
+                          !result.locked_functions.empty() ||
+                          !result.extra_programs.empty() ||
+                          !ultra_ranges.empty();
+    if (needs_v4) {
+        ParsedBundle pb;
+        pb.program = result.program;
+        pb.extra_programs = result.extra_programs;
+        pb.entries = result.functions;
+        pb.instruction_map = result.instruction_map;
+        pb.mutated_functions = result.mutated_functions;
+        pb.locked_functions = result.locked_functions;
+        pb.selective = result.selective;
+        result.blob = serialize_bundle_v4(pb);
+    } else {
+        result.blob = serialize_bundle(result.program, result.functions,
+                                       result.instruction_map, result.selective);
+    }
+    return result;
 }
 
 }  // namespace tajimari::targetvm

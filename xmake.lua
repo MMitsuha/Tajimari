@@ -7,16 +7,63 @@ if is_os("windows") then
     add_defines("WIN32_LEAN_AND_MEAN", "NOMINMAX")
 end
 
+local runtime_sources = {
+    "src/tajimari/archive.cpp",
+    "src/tajimari/binary.cpp",
+    "src/tajimari/compress.cpp",
+    "src/tajimari/ed25519.cpp",
+    "src/tajimari/license.cpp",
+    "src/tajimari/platform.cpp",
+    "src/tajimari/runtime_config.cpp",
+    "src/tajimari/shell.cpp",
+    "src/tajimari/targetvm_runtime.cpp",
+    "src/tajimari/vm.cpp",
+}
+
 target("tajimari_lib")
     set_kind("static")
-    add_files("src/tajimari/*.cpp")
+    add_files(table.unpack(runtime_sources))
+    add_files(
+        "src/tajimari/archive_pack.cpp",
+        "src/tajimari/cli.cpp",
+        "src/tajimari/injector.cpp",
+        "src/tajimari/mutator.cpp",
+        "src/tajimari/packager.cpp",
+        "src/tajimari/project.cpp",
+        "src/tajimari/symbols.cpp",
+        "src/tajimari/targetvm.cpp"
+    )
     add_includedirs("src", {public = true})
     add_includedirs("sdk", {public = true})
+
+target("tajimari_stub")
+    set_kind("binary")
+    add_files("src/stub_main.cpp")
+    add_files(table.unpack(runtime_sources))
+    add_defines("TAJIMARI_STUB_BUILD")
+    add_includedirs("src", "sdk")
+    if is_os("windows") then
+        add_cxxflags("/GR-", {force = true})
+    else
+        add_cxxflags(
+            "-fno-rtti",
+            "-fvisibility=hidden",
+            "-fvisibility-inlines-hidden",
+            "-ffunction-sections",
+            "-fdata-sections",
+            {force = true}
+        )
+    end
+    if is_os("macosx") then
+        add_ldflags("-Wl,-dead_strip", {force = true})
+    elseif is_os("linux") then
+        add_ldflags("-rdynamic", "-Wl,--gc-sections", {force = true})
+    end
 
 target("tajimari")
     set_kind("binary")
     add_files("src/main.cpp")
-    add_deps("tajimari_lib")
+    add_deps("tajimari_lib", "tajimari_stub")
     add_includedirs("src")
     if is_os("linux") then
         add_ldflags("-rdynamic", {force = true})
@@ -47,11 +94,12 @@ local example_targets = {
     {name = "tajimari_atomic_simd",           src = "examples/atomic_simd.cpp",     linux_links = {"pthread"}, cx16 = true},
     {name = "tajimari_sdk_sample",            src = "examples/sdk_api.cpp",         sdk = true, linux_links = {"dl"}},
     {name = "tajimari_sdk_full",              src = "examples/sdk_full.cpp",        sdk = true, linux_links = {"dl"}},
+    {name = "tajimari_lock_to_key",           src = "examples/lock_to_key.cpp",     sdk = true, linux_links = {"dl"}},
     {name = "tajimari_runtime_io",            src = "examples/runtime_io.cpp"},
     {name = "tajimari_concurrency_callbacks", src = "examples/concurrency_callbacks.cpp", linux_links = {"dl", "pthread"}},
 }
 
-local e2e_deps = {"tajimari_lib", "tajimari"}
+local e2e_deps = {"tajimari_lib", "tajimari", "tajimari_stub"}
 
 for _, spec in ipairs(example_targets) do
     table.insert(e2e_deps, spec.name)
@@ -76,3 +124,31 @@ target("tajimari_e2e")
     add_files("tests/e2e.cpp")
     add_deps(table.unpack(e2e_deps))
     add_includedirs("src")
+
+option("gui")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Build the Qt 6 GUI workbench (tajimari_gui)")
+option_end()
+
+if has_config("gui") then
+    target("tajimari_gui")
+        add_rules("qt.widgetapp")
+        add_files("src/gui/*.cpp")
+        add_files(
+            "src/gui/archive_map_widget.hpp",
+            "src/gui/inspect_page.hpp",
+            "src/gui/license_page.hpp",
+            "src/gui/main_window.hpp",
+            "src/gui/pack_page.hpp",
+            "src/gui/vm_page.hpp",
+            "src/gui/vmasm_highlighter.hpp"
+        )
+        add_headerfiles("src/gui/theme.hpp")
+        add_deps("tajimari_lib", "tajimari", "tajimari_stub")
+        add_includedirs("src")
+        if is_os("linux") then
+            add_syslinks("pthread")
+        end
+    target_end()
+end

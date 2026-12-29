@@ -41,15 +41,14 @@
 | 维度 | 实现细节 |
 | :--- | :--- |
 | **零依赖 C++20** | 纯标准库实现，使用 [xmake](xmake.lua) 一键构建，无任何第三方库或外部工具链依赖 |
-| **逐指令函数虚拟化** | 扫描目标用户代码节（`.text` / `__text`），将 `main` 与所有可发现用户函数翻译为共享 VM 字节码（`TJMB`），并建立**覆盖每条已翻译指令地址**的入口映射；翻译完成后将原负载中的用户机器码覆盖为伪随机字节（`code-scrubbed`，自动保留嵌入 `.text`/`__text` 的内联跳转表数据），解密后的 payload 无法再反汇编回原函数 |
-| **Tajimari Stack VM（TJVM v2）** | 64 位栈式虚拟寄存器机，**125 种语义指令 × 2 个随机变体 = 250 个 Handler**；TJVM v2 字节码采用**不透明 Handler 槽位、加密相对跳转分发链、逐字段随机 Cryptor 链 + 跨指令滚动密钥、随机正向/反向字节流与拆分立即数**；每次保护按 `program salt` 生成 250 个独立变异的**原生 Handler 桩代码**（ARM64 / x86-64 JIT），解释器逐指令经原生桩校验不透明 token 后分发语义；其中栈操作（`PushImm/PushReg/PopReg`）、无标志 ALU/移位/乘法（`Add/Sub/Xor/And/Or/Nor/Nand/Shl/Shr/Sar/Rol/Ror/Mul`）与 `Nop` 共 17 种核心算子直接由**生成的原生机器码**修改 VM 寄存器/栈（C++ 核心仅作不支持桩或异常前置条件的安全回退），标志、访存、浮点与原生桥接由跨平台运行时辅助路径执行；blob 内不保存 Handler 语义表、偏移表或密钥表；完整建模 CF/OF/ZF/SF 与 ARM C 标志、宽乘除与浮点扩展运算 |
+| **多模式函数保护（全量 / 按函数选择）** | 扫描目标用户代码节（`.text` / `__text`），支持全量虚拟化（`TJMB` v2）与 VMProtect 风格的**按函数逐一配置保护模式**（`TJMB` v3/v4）：支持**原生代码变异（Mutation）**（`--mutate-function`，ARM64/x86-64 MBA 算术恒等式展开、常量拆分、保标志不透明谓词与基本块乱序）、**虚拟化（Virtualization）**（`--virtualize-function`）、**极致模式（Ultra）**（`--ultra` / `--ultra-function`，先在 TJVM IR 层注入 MBA 与不透明谓词再随机化编码）、**多异构 VM 实例**（`--vm-count 1..8`，不同函数分派到各自独立盐值、槽位表与 JIT 桩的 VM 实例）以及**原地节注入**（`--in-place`，零运行时壳、零临时文件，直接对 Mach-O/ELF/PE 64 位可执行文件与 `.dylib`/`.so`/`.dll` 动态库注入可执行新节并原地跳转）；翻译/变异后擦除原函数机器码（`code-scrubbed`，自动保留内联跳转表数据） |
+| **Tajimari Stack VM（TJVM v2 线程化 JIT）** | 64 位栈式虚拟寄存器机，**125 种语义指令 × 2 个随机变体 = 250 个 Handler**；TJVM v2 字节码采用**不透明 Handler 槽位、加密相对跳转分发链、逐字段随机 Cryptor 链 + 跨指令滚动密钥、随机正向/反向字节流与拆分立即数**；每次保护按 `program salt` 生成 250 个独立变异的**原生 Handler 桩代码**（ARM64 / x86-64 JIT），并内置原生**线程化执行器（Threaded-Code JIT Runner）**直接连续执行最多 64 条 JIT 语义指令（含栈操作、`Add/Sub/Xor/And/Or/Nor/Nand/Shl/Shr/Sar/Rol/Ror/Mul`、`Load8/16/32/64`、`Store8/16/32/64` 与 `Nop` 共 25 种核心算子），每步校验不透明 token，全程无需返回 C++ `switch` 分发；blob 内不保存 Handler 语义表、偏移表或密钥表；完整建模 CF/OF/ZF/SF 与 ARM C 标志、宽乘除与浮点扩展运算 |
 | **递归宿主调用桥** | `HostNativeBridge` 按映像相对偏移查找地址表：命中任意已翻译指令地址（含间接函数指针调用）则递归进入共享 VM 执行，未命中（linker stub / 导入库）则经宿主 ABI Trampoline 原生调用 |
 | **原生回调桩、虚表与结构体扫描** | 加载映像后自动将目标数据节（ELF `.data.rel.ro`/`.data`、Mach-O `__DATA_CONST,__const`/`__data`、PE `.rdata`/`.data`）中指向已虚拟化函数的重定位指针（如 C++ 虚表与静态回调表）永久重定向为 **JIT 原生回调桩**（VM 侧再次调用该桩地址时直接回流 VM 执行，无原生往返开销）；VM 调用原生库前同样自动改写整数参数寄存器与指向非可执行数据内存（4 KiB，含只读常量结构体）中内嵌的回调字段；ARM64 / x86-64 桩按宿主 ABI 保存**整数、浮点/向量参数寄存器与入栈参数**（捕获窗口 **64 KiB**），重新进入 VM 并回写整数与浮点返回值，使 `qsort`、`std::thread` 虚表异步线程入口、浮点回调、结构体回调与 80 参数宽回调在原代码擦除后均能正确执行 |
 | **运行时保留、线程与静态初始化** | `HostNativeBridge` 使用原子步数预算与 8 个预分配无锁回调栈槽（避免回调/信号重入争用互斥量），懒生成桩与原生调用桩受互斥量保护，递归深度按线程隔离，支持多线程、POSIX 信号处理函数与 `atexit`/全局析构回调；`main` 返回后保留映像、VM 程序、Bridge、`argv` 与主栈直至进程退出；打包时中和加载器初始化元数据（Mach-O `__init_offsets`/`__mod_init_func`，ELF `DT_INIT`/`DT_FINI`/`INIT_ARRAYSZ`/`FINI_ARRAYSZ`，PE `.CRT$XC*`/`.CRT$XI*`/`.ctors`/`.init_array`）并在 VM 启动后按序执行静态初始化；ELF 加载后自动修复 `R_*_COPY` 符号；`--memory-protection` 在内存中封装指令与 Handler 视图，`--anti-vm` 提供平台 hypervisor 检测 |
-| **导入/字符串/资源保护** | `--import-protection` 在 `dlopen`/`LoadLibraryW` 完成符号绑定后擦除加载映像中 PE 导入库/函数名、ELF `.dynstr` 符号名与 Mach-O `__LINKEDIT` 符号名（`BinaryInfo::import_name_ranges`）；`--string-protection` 加密存储负载非执行数据节/`__cstring` 中的可打印 NUL 结尾字符串并在加载/解析前恢复；`--resource-protection` 对 PE `.rsrc` 节执行同样的负载级加密与恢复；SDK 的 `TajimariDecryptStringA` / `TajimariDecryptStringW` C++20 模板在**编译期**把字符串字面量加密为密文数组，按需解密并在 `TajimariFreeString` 释放前清零 |
-| **Tajimari SDK / 许可 / 虚拟文件** | [`sdk/tajimari_sdk.h`](sdk/tajimari_sdk.h) 与 [`sdk/tajimari_sdk.cpp`](sdk/tajimari_sdk.cpp) 位于独立原生代码节（不参与虚拟化/擦除），提供保护标记（`TajimariBegin*`/`TajimariEnd`）、运行时工具（`TajimariIsProtected`/`TajimariIsDebuggerPresent`/`TajimariIsVirtualMachinePresent`/`TajimariIsValidImageCRC`/`TajimariDecryptStringA`/`TajimariDecryptStringW`/`TajimariFreeString`）、完整串号/许可与离线激活 API（`TJE1` Ed25519 公钥签名与 `TJ1` HMAC-SHA256 兼容模式、`TajimariSetSerialNumber`/`TajimariGetSerialNumberState`/`TajimariGetSerialNumberData`/`TajimariGetCurrentHWID`/`TajimariActivateLicense`/`TajimariDeactivateLicense`/`TajimariGetOfflineActivationString`/`TajimariGetOfflineDeactivationString`），以及虚拟文件读取 API（`TajimariGetVirtualFileCount`/`TajimariGetVirtualFileName`/`TajimariGetVirtualFile`）；运行时配置打包于负载尾部 `TJRT` trailer 并随负载一起被 ChaCha20 加密 |
-| **加密压缩与双守卫** | 内置 RFC 8439 **ChaCha20**、**SHA-256** KDF 与自包含 **LZSS** 编解码；Footer 仅保存经 `SHA-256(shell 前缀) + nonce` 掩码的 wrapped master key，运行时解包并按区域派生独立密钥；启动时执行**虚拟化 TJVM 守卫 + 原生 FNV-1a** 双重完整性校验与可选反调试 |
-| **跨平台多格式容器** | 原生元数据解析覆盖 **PE32/PE32+（含 64 位 thunk 与 COFF 符号表）、ELF32/ELF64（含 `.symtab`）、Mach-O 32/64（含 Fat Mach-O 与 `LC_FUNCTION_STARTS`）**；CI 矩阵覆盖 Linux / macOS / Windows 与 ASan/UBSan。完整保护能力与跨平台验证矩阵见 [`docs/capabilities.md`](docs/capabilities.md) |
+| **导入/字符串/资源/实时 CRC 保护** | `--import-protection` 在绑定后既擦除加载映像中的 PE/ELF/Mach-O 导入库与符号名，还将已绑定的可执行 GOT/IAT 导入函数指针包装为随机 XOR 掩码的 ARM64/x86-64 **间接 JIT 跳板桩**以对抗导入表重建；`--memory-protection` 除内存封装指令视图外，还在启动时建立进程内存与磁盘文件的实时 FNV-1a CRC 基线，于 `TajimariIsValidImageCRC()` 与每 1024 次原生桥调用中持续校验防动态 Patch；`--string-protection` 与 `--resource-protection` 加密存储非执行数据节/`__cstring` 字符串与 PE `.rsrc` 并在加载前恢复；SDK 提供编译期字面量加密 `TajimariDecryptStringA/W` |
+| **加密级密钥锁、吊销、外部符号、工程与水印** | **Lock-to-Key**（`--lock-function` + `--lock-key`）使用从 Ed25519 私钥/HMAC 密钥派生的 `code_key` 按函数 ChaCha20 加密 VM 子包（受保护文件内绝不保存解密密钥），仅在运行时通过合法 v2 串号验证后动态解密执行；支持**串号吊销黑名单**（`--revoke-serial`，SHA-256 存入 `TJRT` v4，返回 `TAJIMARI_SERIAL_REVOKED` 并清零 `code_key`）；支持外部调试符号自动发现与加载（`--symbols`，覆盖 macOS `.dSYM`/DWARF、Apple ld64/GNU ld/MSVC `.map` 与纯 C++20 Windows MSF 7.0 `.pdb` 解析器）；支持 `.tjproj` 工程配置（`--project`）与抗篡改**软件水印**（`--watermark` + `watermark scan`） |
+| **Tajimari SDK / 许可 / 虚拟文件 / 内存加载** | [`sdk/tajimari_sdk.h`](sdk/tajimari_sdk.h) 与 [`sdk/tajimari_sdk.cpp`](sdk/tajimari_sdk.cpp) 位于独立原生代码节（不参与虚拟化/擦除），提供保护标记（`TajimariBegin*`/`TajimariEnd`）、运行时工具（`TajimariIsProtected`/`TajimariIsDebuggerPresent`/`TajimariIsVirtualMachinePresent`/`TajimariIsValidImageCRC`/`TajimariDecryptStringA`/`TajimariDecryptStringW`/`TajimariFreeString`）、完整串号/许可与离线激活 API（`TJE1` Ed25519 公钥签名与 `TJ1` HMAC-SHA256 兼容模式）以及虚拟文件读取 API；Linux 优先使用 **`memfd_create` 纯内存无文件加载**，Windows 支持 **PE64 手动内存映像映射**（`VirtualAlloc` + `BASERELOC` + `IMPORT` + `VirtualProtect`），全平台支持跨格式容器解析与 CI 验证矩阵（详见 [`docs/capabilities.md`](docs/capabilities.md)） |
 
 ---
 
@@ -61,10 +60,10 @@
   <img alt="Tajimari 保护容器布局与运行时虚拟化管线" src="docs/assets/architecture-dark.svg" width="100%">
 </picture>
 
-`tajimari` 可执行文件本身同时承担**双重角色**：
+Tajimari 提供**工具与轻量运行时壳分离**的容器设计（同时保留 `--shell` 自定义与单二进制回退）：
 
-1. **未附加 Footer 时** — 作为命令行工具，提供 `pack` / `inspect` / `license` / `vm` 打包、检查、许可签发与虚拟机汇编/反汇编/执行能力。
-2. **附加 Footer v3 时** — 被操作系统直接拉起作为原生自解压壳；由于 PE / ELF / Mach-O 加载器均忽略文件末尾追加数据，同一套容器布局可直接在 Windows、Linux 与 macOS 上工作。
+1. **`tajimari`（命令行工具）** — 提供 `pack` / `inspect` / `license` / `vm` 打包、检查、许可签发与虚拟机汇编/反汇编/执行能力（若直接附加 Footer 仍可回退为自解压壳）。
+2. **`tajimari_stub`（专用轻量隐蔽运行时壳）** — 打包时默认使用同目录 `tajimari_stub` 作为外壳，以 `-DTAJIMARI_STUB_BUILD`、`-fno-rtti`、`-fvisibility=hidden` 与段级死代码裁剪构建：仅保留解包与 TJVM 运行时，剔除 CLI 帮助文案、打包器、翻译器、守卫脚本源码、250 条 VM 指令助记符、工具品牌字符串与 C++ RTTI 类名；Footer 魔数经 Nonce 掩码存储，协议标签与 ChaCha20 常量经编译期混淆解码，macOS 下自动将外壳签名标识替换为目标程序名。附加 Footer v3 后被操作系统直接拉起，PE / ELF / Mach-O 加载器均忽略文件末尾追加数据，同一套容器布局可直接在 Windows、Linux 与 macOS 上工作。
 
 ### 壳启动生命周期
 
@@ -72,7 +71,7 @@
 2. **密钥解包、解密与解压** — 对壳镜像前缀（`[0, payload_offset)`）计算 SHA-256 摘要，与 Footer Nonce 一起派生掩码并解包 wrapped master key；再由 master key、Nonce 与区域索引派生三个独立的 32 字节区域密钥后执行 ChaCha20 解密，并按需执行 LZSS 解压与尾随/尺寸边界校验。
 3. **双重完整性复核** — 将还原后的负载地址、长度及期望哈希装入 VM 寄存器 `r0/r1/r5`，先由虚拟化 FNV-1a 守卫字节码校验（返回 `0` 才放行），再由原生层复核；同时校验各区域不重叠与 Footer 标志一致性。
 4. **映像保护、加载与模式分发** — 若负载尾部带 `TJRT` 运行时配置 trailer，先提取并剔除 trailer，按配置中的 `string_ranges`/`resource_ranges` 与 payload key 恢复字符串/资源字节（`--string-protection`、`--resource-protection`），再解析二进制元数据并初始化 SDK 运行时（license 公钥/密钥、virtual files、HWID 与构建日期）。若存在目标 VM Bundle（`TJMB` v2），解密并解析共享 VM 程序、函数入口映射与逐指令地址映射；`--memory-protection` 启用时在内存中封装解码后的指令字段与 Handler 描述符视图。通过原生动态加载器（macOS/Linux `dlopen`、Windows `LoadLibraryW`）加载负载映像以获取实际 `host_base`；Linux 额外按 ELF COPY 重定位表修复被宿主 C++ 同名 COPY 符号遮蔽的数据；`--import-protection` 在加载后调用 `wipe_import_names` 清零已绑定的导入库/符号名字符串，并在 Unix 上加载后立即删除磁盘上的明文临时 payload。`code-scrubbed` 负载在加载前会于 macOS 上执行临时文件的 ad-hoc 重签名（Apple Silicon 代码签名要求）；Linux 临时负载会清除 `DF_1_PIE` 以允许加载 PIE。
-5. **静态初始化与共享 VM 执行** — 加载器初始化元数据已在打包时中和，运行时按记录的初始化函数列表在 VM 内按序执行静态构造/`frame_dummy`（随后进入 `main`）；按目标 ABI 初始化虚拟寄存器与 1 MiB 虚拟栈（ARM64 SP 16 字节对齐，x86-64 入口 RSP % 16 == 8，并设置宿主 TLS 基址 scratch 寄存器）。每条 VM 指令先经该保护专属生成的原生 Handler 桩校验不透明 token 得到语义；核心栈/ALU/移位/乘法算子由桩内生成的原生机器码直接执行并更新 VM 状态，其余标志、访存、浮点与原生调用语义由解释器核心执行。遇到 `CallNative` / `CallNativeReg` 时经由线程安全的 `HostNativeBridge` 按地址表分发至递归 VM 调用或原生 ABI 桥。调用原生库前，命中已翻译代码地址的整数参数以及指针参数所指向非可执行数据内存（有界扫描 4 KiB，只读页临时开启写权限）中的回调字段会被改写为该入口专属的 **原生回调跳转桩**地址；原生库回调桩保存整数/向量参数与入栈参数，经无锁回调栈槽和原子步数预算重新进入 VM 执行，并将整数与浮点返回值回写宿主寄存器；原生调用返回后恢复未被改写的结构体字段与页保护。目标映像中的 SDK 桩位于独立原生代码节，通过壳导出的 `tajimari_sdk_dispatch` 调用许可/虚拟文件/字符串解密服务。
+5. **静态初始化与共享 VM 执行** — 加载器初始化元数据已在打包时中和，运行时按记录的初始化函数列表在 VM 内按序执行静态构造/`frame_dummy`（随后进入 `main`）；按目标 ABI 初始化虚拟寄存器与 1 MiB 虚拟栈（ARM64 SP 16 字节对齐，x86-64 入口 RSP % 16 == 8，并设置宿主 TLS 基址 scratch 寄存器）。每条 VM 指令先经该保护专属生成的原生 Handler 桩校验不透明 token 得到语义；核心栈/ALU/移位/乘法算子由桩内生成的原生机器码直接执行并更新 VM 状态，其余标志、访存、浮点与原生调用语义由解释器核心执行。遇到 `CallNative` / `CallNativeReg` 时经由线程安全的 `HostNativeBridge` 按地址表分发至递归 VM 调用或原生 ABI 桥。调用原生库前，命中已翻译代码地址的整数参数以及指针参数所指向非可执行数据内存（有界扫描 4 KiB，只读页临时开启写权限）中的回调字段会被改写为该入口专属的 **原生回调跳转桩**地址；原生库回调桩保存整数/向量参数与入栈参数，经无锁回调栈槽和原子步数预算重新进入 VM 执行，并将整数与浮点返回值回写宿主寄存器；原生调用返回后恢复未被改写的结构体字段与页保护。目标映像中的 SDK 桩位于独立原生代码节，通过壳导出的 `rt_svc_dispatch` 调用许可/虚拟文件/字符串解密服务。
 6. **退出、延迟回调与回退** — 将入口函数返回值透传为进程退出码并清理临时文件；保留的 Runtime（映像、VM 程序、Bridge、`argv`、主栈、SDK 状态与回调 JIT 桩）在进程剩余生命周期内使 `atexit`、全局析构、后台线程与 POSIX 信号处理函数回调继续进入 VM。若未使用或不支持目标虚拟化，自动回退至原生进程启动（Unix `fork+execv` / Windows `CreateProcessW`）。
 
 <details>
@@ -82,7 +81,7 @@
 
 | 偏移 | 长度 | 字段 | 说明 |
 | :---: | :---: | :--- | :--- |
-| `0x00` | 4 B | `magic` | `0x524D4A54`（小端 ASCII `"TJMR"`） |
+| `0x00` | 4 B | `magic` | `0x524D4A54 XOR nonce[8..11]`（经 Footer 尾部 Nonce 掩码存储，磁盘上无明文 `"TJMR"` 签名） |
 | `0x04` | 2 B | `version` | 格式版本 `3` |
 | `0x06` | 2 B | `flags` | 位标志：`bit 0` 压缩 · `bit 1` 反调试 · `bit 2` VM 守卫 · `bit 3` 目标 VM · `bit 4` 原代码已擦除（`code-scrubbed`） · `bit 5` 反虚拟机 · `bit 6` 内存保护 · `bit 7` 导入保护 · `bit 8` 许可配置 · `bit 9` 虚拟文件 · `bit 10` 字符串保护 · `bit 11` 资源保护 |
 | `0x08` | 8 B | `payload_offset` | 加密负载在壳镜像中的起始偏移 |
@@ -115,6 +114,27 @@ xmake build -a
 xmake run tajimari_tests
 xmake run tajimari_e2e
 ```
+
+### Qt 6 桌面图形界面（可选）
+
+为保持命令行工具 `tajimari` 与受保护自解压壳的**零第三方依赖**特性，Qt 6 图形工作台作为独立可选目标 `tajimari_gui` 提供（默认关闭，需本地安装 Qt 6 SDK）：
+
+```bash
+# 开启 Qt GUI 选项并构建（xmake 自动检测 ~/Qt 或系统 Qt SDK，也可用 --qt=<路径> 指定）
+xmake f -m release --gui=y -y
+xmake build tajimari_gui
+
+# 启动桌面工作台（支持直接拖入可执行文件、.vmasm 或 .tvm）
+xmake run tajimari_gui
+# macOS 亦可直接打开打包好的 .app
+open ./build/macosx/arm64/release/tajimari_gui.app
+```
+
+`tajimari_gui` 提供四个功能视图（支持深色/浅色主题切换）：
+- **打包保护**：支持 `.tjproj` 工程打开/保存（含拖放）、外部调试符号（`.dSYM`/`.pdb`/`.map`）指定、原地节注入（`--in-place`）、全量模式（虚拟化 / 极致 Ultra）、异构 VM 实例数（1..8）、水印配置、Ed25519/HMAC 许可与 `Lock Key` + 串号吊销黑名单、虚拟文件列表；**函数选择**标签页提供类似 VMProtect 的逐函数 `保护模式`（`原生`/`变异`/`虚拟化`/`极致`）与 `密钥锁` 配置，自动定位无依赖轻量壳 `tajimari_stub`，实时预览等效 CLI 命令，后台异步打包并支持直接试运行产物。
+- **镜像分析**：展示容器分区布局（Shell / Payload / VM Guard / Target VM / Footer v3）、保护标志、外部符号加载与一键**扫描水印**、可筛选的节表/函数表（标注每个函数为`代码变异`/`极致 Ultra`/`虚拟化`/`密钥锁`/`原生`，底部提供选中函数的原始字节与 ARM64 机器码预览）/导入表/导出表、`TJRT` v4 虚拟文件/吊销/水印概览与 `TJMB` v2/v3/v4 目标 VM 列表。
+- **许可管理**：查看本机 HWID、生成 Ed25519 密钥对及其派生 `Lock Key`（一键应用到打包页）与随机 HMAC 密钥、签发与离线验证 `TJE1`/`TJ1` 串号。
+- **TJVM 调试**：带语法高亮与内置模板（含 FNV-1a 守卫）的 `.vmasm` 编辑器、TJVM v2 汇编与 `.tvm` 导出、全指令反汇编筛选表以及支持内存窗口与寄存器检查的沙箱运行器。
 
 ### 端到端打包示例
 
@@ -322,7 +342,7 @@ config blob 采用小端编码（version 3，兼容 version 2）：flags（licen
 
 [`sdk/tajimari_sdk.h`](sdk/tajimari_sdk.h) 提供可直接集成到目标工程的 C/C++ SDK（实现见 [`sdk/tajimari_sdk.cpp`](sdk/tajimari_sdk.cpp)）：
 
-- **隔离的 SDK 代码节**：SDK 函数编译进独立原生可执行节（Mach-O `__TEXT,__tajimari_sdk`、ELF `.tajimari_sdk`），不进入 `.text`/`__text`，不会被 `scrub_user_code` 擦除或目标 VM 翻译；目标虚拟化代码经 `CallNative` 进入 SDK 桩，桩通过 `dlsym(RTLD_DEFAULT, "tajimari_sdk_dispatch")`（Windows 经 `GetProcAddress(GetModuleHandleW(nullptr), ...)`）调用壳导出的调度器（Linux 壳以 `-rdynamic` 导出）。未受保护运行时 `dlsym` 返回空，SDK 自动回退到本地安全实现（`TajimariIsProtected() == 0`，字符串仍可本地解密）。
+- **隔离的 SDK 代码节**：SDK 函数编译进独立原生可执行节（Mach-O `__TEXT,__tajimari_sdk`、ELF `.tajimari_sdk`），不进入 `.text`/`__text`，不会被 `scrub_user_code` 擦除或目标 VM 翻译；目标虚拟化代码经 `CallNative` 进入 SDK 桩，桩通过 `dlsym(RTLD_DEFAULT, "rt_svc_dispatch")`（Windows 经 `GetProcAddress(GetModuleHandleW(nullptr), ...)`）调用壳导出的调度器（Linux 壳以 `-rdynamic` 导出）。未受保护运行时 `dlsym` 返回空，SDK 自动回退到本地安全实现（`TajimariIsProtected() == 0`，字符串仍可本地解密）。
 - **保护标记（Markers）**：`TajimariBegin`、`TajimariBeginVirtualization`、`TajimariBeginMutation`、`TajimariBeginUltra`、`TajimariBeginVirtualizationLockByKey`、`TajimariBeginUltraLockByKey`、`TajimariEnd` 均通过调度器上报给壳运行时；由于用户代码节全量逐指令虚拟化，所有标记区域均处于 VM 保护之下。
 - **工具与加密字符串**：`TajimariIsProtected` 在目标 VM 运行时返回真；`TajimariIsDebuggerPresent`、`TajimariIsVirtualMachinePresent` 转发至平台检测；`TajimariIsValidImageCRC` 在受保护运行时返回真；`TajimariDecryptStringA` / `TajimariDecryptStringW` 与 `TajimariFreeString` 提供编译期字面量加密与按需解密释放。
 - **串号、许可与硬件指纹**：支持 `TJE1.<base64url(payload)>.<base64url(Ed25519 signature)>`（推荐，程序仅嵌入 32 字节 Ed25519 公钥，私钥保留在签发端；通过 `tajimari license keygen` 与 `license generate --private-key` 签发）与兼容的 HMAC 模式 `TJ1.<base64url(payload)>.<base64url(HMAC-SHA256(secret, payload))>`（`--license-secret` / `--secret`）。payload 携带用户名、邮箱、过期日、最大构建日、运行时长限制、HWID 绑定与最多 255 字节用户数据：
@@ -337,14 +357,22 @@ config blob 采用小端编码（version 3，兼容 version 2）：flags（licen
 ## 命令行参考
 
 ```text
-tajimari pack <executable> [-o <output>] [--anti-debug]
-              [--anti-vm] [--memory-protection] [--import-protection]
-              [--string-protection] [--resource-protection]
+tajimari pack <executable> [-o <output>] [--project <file.tjproj>]
+              [--symbols <path.dSYM|.pdb|.map>] [--in-place]
+              [--anti-debug] [--anti-vm] [--memory-protection]
+              [--import-protection] [--string-protection] [--resource-protection]
               [--license-secret <64-hex>] [--license-public-key <64-hex>]
-              [--virtual-file <name>=<path>]
+              [--lock-key <64-hex>] [--revoke-serial <serial|64-hex>]
+              [--watermark <text|hex:...>] [--virtual-file <name>=<path>]
+              [--virtualize-function <name|0xaddr>]
+              [--mutate-function <name|0xaddr>]
+              [--ultra-function <name|0xaddr>]
+              [--lock-function <name|0xaddr>]
+              [--ultra] [--vm-count <1..8>]
               [--no-vm] [--no-target-vm] [--no-compress]
               [--shell <image>] [--seed <number>]
-tajimari inspect <executable-or-protected-file>
+tajimari inspect <executable-or-protected-file> [--symbols <path>]
+tajimari watermark scan <file> [--watermark <text|hex:...>]
 tajimari license generate (--secret <64-hex> | --private-key <64-hex>)
                           [--user <name>]
                           [--email <email>] [--expire YYYYMMDD]
@@ -361,21 +389,26 @@ tajimari vm run <blob> [--data <file>] [--reg rN=<value>] [--limit <steps>]
 
 | 命令 / 选项 | 作用说明 |
 | :--- | :--- |
-| `pack <exe> [-o <out>]` | 打包目标可执行文件；未指定 `-o` 时默认输出 `<stem>_protected<ext>` |
-| `--seed <number>` | 固定随机种子，使 Handler 置换、加密、压缩与机器码翻译结果完全可复现 |
-| `--anti-debug` | 在壳启动早期启用平台调试器检测 |
-| `--anti-vm` | 在壳启动早期启用 hypervisor/虚拟机环境检测 |
-| `--memory-protection` | 运行时在内存中封装解码后的 VM 指令字段与 Handler 描述符视图（每进程随机密钥，逐步透明解码） |
-| `--import-protection` | 在动态加载绑定后擦除已加载映像中的导入库/符号名字符串（PE/ELF/Mach-O） |
-| `--string-protection` | 加密存储负载中数据节/`__cstring` 的可打印字符串，加载前按 `TJRT` 配置恢复 |
-| `--resource-protection` | 加密存储负载中 PE `.rsrc` 资源节，加载前恢复 |
-| `--license-secret <64-hex>` | 写入串号 HMAC 验证密钥并启用 `licensing` 模式（兼容模式）；串号可用 `tajimari license generate --secret` 生成 |
-| `--license-public-key <64-hex>` | 写入 Ed25519 公钥并启用 `licensing` 模式；只嵌入公钥，串号由 `tajimari license generate --private-key` 用私钥签名 |
-| `--virtual-file <name>=<path>` | 嵌入虚拟文件（可重复），供 SDK `TajimariGetVirtualFile*` 读取并启用 `virtual-files` 模式 |
+| `pack <exe> [-o <out>]` | 打包目标可执行文件或动态库；未指定 `-o` 时默认输出 `<stem>_protected<ext>` |
+| `--project <file.tjproj>` | 加载 `.tjproj` 工程文件配置，允许后续 CLI 参数覆盖 |
+| `--symbols <path>` | 加载外部调试符号（`.dSYM`/DWARF、`.pdb`、`.map`），未指定时自动探测同目录符号文件 |
+| `--in-place` | 原地节注入模式（Mach-O/ELF/PE 64 位可执行文件及 `.dylib`/`.so`/`.dll`）：直接将变异函数写入新可执行节并原地跳转，零运行时壳、零临时文件 |
+| `--seed <number>` | 固定随机种子，使 Handler 置换、变异、加密、压缩与机器码翻译结果完全可复现 |
+| `--anti-debug` / `--anti-vm` | 在壳启动早期启用平台调试器检测 / hypervisor 虚拟机检测 |
+| `--memory-protection` | 内存封装解码后的 VM 指令/Handler 视图，并启用实时内存与磁盘文件 CRC 自检 |
+| `--import-protection` | 擦除已绑定导入符号名，并将可执行 GOT/IAT 导入函数指针包装为随机 XOR 掩码的 JIT 间接跳板 |
+| `--string-protection` / `--resource-protection` | 加密存储非执行数据节/`__cstring` 字符串与 PE `.rsrc` 资源节，加载前按 `TJRT` 恢复 |
+| `--license-public-key` / `--license-secret` | 绑定 Ed25519 公钥（`TJE1`，推荐）或 HMAC 密钥（`TJ1`） |
+| `--lock-key <64-hex>` | 指定 `Lock-to-Key` 加密密钥（由 `license keygen` 派生，绝不写入产物） |
+| `--revoke-serial <serial\|64-hex>` | 将指定串号或其 SHA-256 加入 `TJRT` v4 吊销黑名单（可重复） |
+| `--watermark <text\|hex:...>` | 嵌入混淆软件水印（支持归档 `TJRT` v4 与 `--in-place` 产物），可用 `watermark scan` 追踪 |
+| `--virtual-file <name>=<path>` | 嵌入虚拟文件（可重复），供 SDK `TajimariGetVirtualFile*` 读取 |
+| `--virtualize-function` / `--mutate-function` / `--ultra-function` / `--lock-function` | 按符号名、C++ 反修饰名或地址逐函数指定虚拟化、代码变异、极致（Ultra）或密钥锁定保护（生成 `TJMB` v3/v4） |
+| `--ultra` / `--vm-count <1..8>` | 全量启用极致模式（IR 变异 + TJVM）；跨 1..8 个独立异构 VM 实例分配虚拟化函数 |
 | `--no-target-vm` | 禁用目标用户函数虚拟化，仅保留加密/压缩与原生负载启动路径（导入/许可/虚拟文件 SDK 服务需要目标 VM 运行时） |
 | `--no-vm` | 关闭虚拟化守卫，仅保留加密/压缩与原生 FNV-1a 校验 |
 | `--no-compress` | 禁用 LZSS 压缩，直接加密原始负载 |
-| `--shell <image>` | 指定自定义原生壳镜像替代当前 `tajimari` 二进制 |
+| `--shell <image>` | 指定自定义原生壳镜像替代默认的轻量运行时壳 `tajimari_stub` |
 | `inspect <file>` | 解析普通 PE/ELF/Mach-O 元数据，或同时解析受保护文件的 Footer 与内部负载（先恢复字符串/资源保护范围） |
 | `license keygen / generate / hwid` | 生成 Ed25519 密钥对、签发 Ed25519/HMAC 串号（可绑定 HWID/过期日/运行时长/用户数据）或打印当前机器 HWID |
 | `vm assemble / disassemble / run` | 独立汇编 `.vmasm` 为 TJVM 字节码文件、反汇编查看指令流，或注入 `--data` 内存窗口与 `--reg` 执行 |
@@ -407,7 +440,13 @@ tajimari vm run guard.tjvm --data payload.bin --reg r5=0x<fnv-hash> --limit 1000
 | **Tajimari SDK** | [`sdk/tajimari_sdk.h`](sdk/tajimari_sdk.h) · [`sdk/tajimari_sdk.cpp`](sdk/tajimari_sdk.cpp) | Tajimari 原生保护标记、运行时工具、许可/激活 API、C++20 编译期加密字符串模板、虚拟文件访问与独立原生代码节实现 |
 | **平台抽象层** | [`src/tajimari/platform.hpp`](src/tajimari/platform.hpp) · [`.cpp`](src/tajimari/platform.cpp) | 自路径获取、临时目录、动态映像加载（Linux 清除 `DF_1_PIE`）、macOS ad-hoc 重签名、可执行内存分配（JIT）、原生进程拉起、内存区域查询与只读页临时写权限、硬件标识、反调试/反虚拟机检测 |
 | **壳运行时** | [`src/tajimari/shell.hpp`](src/tajimari/shell.hpp) · [`.cpp`](src/tajimari/shell.cpp) | Footer 启动检测、VM 守卫校验、载荷重签名、递归目标 VM 执行、逐指令/函数入口地址桥、回调跳转桩、SDK 调度与原生回退 |
+| **代码变异引擎** | [`src/tajimari/mutator.hpp`](src/tajimari/mutator.hpp) · [`.cpp`](src/tajimari/mutator.cpp) | ARM64 / x86-64 原生代码变异（MBA 展开、常量拆分、不透明谓词、基本块乱序与重定位）及 Ultra 模式 TJVM IR 变异；运行时重定位应用为头文件内联，不增大 `tajimari_stub` |
+| **原地节注入器** | [`src/tajimari/injector.hpp`](src/tajimari/injector.hpp) · [`.cpp`](src/tajimari/injector.cpp) | Mach-O 64 位（两级 `__TEXT` 空隙洞 / `__TJM` 新段）、ELF 64 位（`PT_NOTE`→`PT_LOAD`）与 PE 64 位（`.tjm` 新节）原地代码注入，覆盖可执行文件与 `.dylib`/`.so`/`.dll` 动态库 |
+| **外部符号加载** | [`src/tajimari/symbols.hpp`](src/tajimari/symbols.hpp) · [`.cpp`](src/tajimari/symbols.cpp) | 自动发现与解析 macOS `.dSYM`/DWARF、Apple ld64 / GNU ld / MSVC `.map` 与纯 C++20 Windows MSF 7.0 `.pdb` 符号 |
+| **工程与水印** | [`src/tajimari/project.hpp`](src/tajimari/project.hpp) · [`.cpp`](src/tajimari/project.cpp) | `.tjproj` 工程配置序列化/反序列化，以及覆盖归档 `TJRT` v4 与原地注入产物的软件水印解析与扫描 |
+| **打包管线服务** | [`src/tajimari/packager.hpp`](src/tajimari/packager.hpp) · [`.cpp`](src/tajimari/packager.cpp) | 统一的可执行文件打包、原地注入与镜像分析管线（含进度回调），供 CLI 与 Qt GUI 共享 |
 | **命令行入口** | [`src/tajimari/cli.hpp`](src/tajimari/cli.hpp) · [`.cpp`](src/tajimari/cli.cpp) · [`src/main.cpp`](src/main.cpp) | `pack` / `inspect` / `license` / `vm` 参数解析与命令分发 |
+| **Qt 6 图形界面** | [`src/gui/`](src/gui) | 可选桌面工作台 `tajimari_gui`（打包保护、镜像分析、许可管理、TJVM 工作室），独立构建不影响 CLI 零依赖 |
 
 ### 内置样例程序
 
@@ -426,6 +465,7 @@ tajimari vm run guard.tjvm --data payload.bin --reg r5=0x<fnv-hash> --limit 1000
 | [`examples/global_order.cpp`](examples/global_order.cpp) | `tajimari_global_order` | 验证虚拟化静态构造/析构、初始化函数调用链与延迟 `atexit` 回调顺序（`init` → `main` → `fini`） |
 | [`examples/sdk_api.cpp`](examples/sdk_api.cpp) | `tajimari_sdk_sample` | 演示 Tajimari SDK 标记、编译期加密字符串（ASCII/宽字符）、受保护状态/HWID/许可串号数据、离线激活与虚拟文件读取 |
 | [`examples/sdk_full.cpp`](examples/sdk_full.cpp) | `tajimari_sdk_full` | 完整覆盖 Tajimari SDK 许可校验、字段解码、离线激活/反激活、虚拟文件与边界错误码 |
+| [`examples/lock_to_key.cpp`](examples/lock_to_key.cpp) | `tajimari_lock_to_key` | 演示 Ed25519 `Lock-to-Key` 加密函数锁定、串号吊销黑名单与实时 `TajimariIsValidImageCRC()` 磁盘篡改检测 |
 | [`examples/runtime_io.cpp`](examples/runtime_io.cpp) | `tajimari_runtime_io` | 互递归、递归下降表达式解析、运行时 I/O 与综合控制流回归样例 |
 | [`examples/complex.cpp`](examples/complex.cpp) | `tajimari_complex` | 覆盖 STL `vector`/`map`/`string`/`ostringstream`/虚函数/排序/浮点与 NEON/SSE 向量化循环的复杂 C++ 回归样例 |
 | [`examples/stress.cpp`](examples/stress.cpp) | `tajimari_stress` | 覆盖 `unordered_map`、`std::function`、lambda、多态节点、字符串与浮点格式化/转换的宽覆盖 C++ 压力回归样例 |

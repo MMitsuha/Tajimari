@@ -37,11 +37,17 @@ struct Config {
     std::array<uint8_t, 32> payload_key{};
     std::vector<ByteRange> string_ranges;
     std::vector<ByteRange> resource_ranges;
+    // TJRT v4 extensions: revoked serial SHA-256 hashes, embedded watermark,
+    // and runtime memory/file CRC enable flag.
+    std::vector<std::array<uint8_t, 32>> revoked_serial_hashes;
+    std::vector<uint8_t> watermark;
+    bool memory_crc_enabled = false;
 
     bool empty() const {
         return !has_license_secret && !has_license_public_key &&
                virtual_files.empty() && string_ranges.empty() &&
-               resource_ranges.empty();
+               resource_ranges.empty() && revoked_serial_hashes.empty() &&
+               watermark.empty() && !memory_crc_enabled;
     }
 };
 

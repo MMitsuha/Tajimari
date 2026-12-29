@@ -22,19 +22,26 @@ std::string make_temp_directory();
 struct LoadedImage {
     void* handle = nullptr;
     uint64_t host_base = 0;
+    bool manually_mapped = false;
 };
 
 LoadedImage load_image(const std::string& path, uint64_t target_image_base);
+// Linux fileless loader via memfd_create + /proc/self/fd/<fd> (zero plaintext
+// temp file on disk). Returns empty handle on non-Linux platforms or if
+// memfd_create is unavailable so the caller can fall back to load_image().
+LoadedImage load_image_from_memory(std::span<const uint8_t> image_bytes,
+                                   uint64_t target_image_base);
 void unload_image(LoadedImage& image);
 
 // Runs an executable directly (not through a shell) and returns its exit status.
 int spawn_process(const std::string& executable_path,
                   const std::vector<std::string>& arguments);
 
-// Re-signs a temporary payload with an ad-hoc signature on macOS (no-op on
-// other platforms). Needed after scrubbing code from the payload because
-// Apple Silicon requires valid code signatures for execution.
-void ad_hoc_sign(const std::string& path);
+// Re-signs an executable with an ad-hoc signature on macOS (no-op on other
+// platforms). Needed after scrubbing code from the payload because Apple
+// Silicon requires valid code signatures for execution, and used when packing
+// to replace the stub's default signing identifier with the target's name.
+void ad_hoc_sign(const std::string& path, const std::string& identifier = {});
 
 // Executable memory used for per-protection generated native handler stubs
 // and native callback trampolines. Returns nullptr when executable memory is
