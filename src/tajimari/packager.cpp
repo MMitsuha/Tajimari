@@ -427,6 +427,97 @@ PackResult pack_executable(const PackRequest& request,
     }
 #endif
 
+    // On PE shells (Windows), scrub the PE Export Directory module name
+    // (which MSVC linker fills with "tajimari_stub.exe") and any CodeView RSDS
+    // PDB path string so protected executables carry zero tool brand strings.
+    if (shell_bytes.size() >= 0x100 && shell_bytes[0] == 'M' && shell_bytes[1] == 'Z') {
+        const uint32_t nt = read_u32(shell_bytes, 0x3C, "PE e_lfanew");
+        if (nt + 0x100 <= shell_bytes.size() &&
+            read_u32(shell_bytes, nt, "PE sig") == 0x00004550U) {
+            const uint16_t nsec = read_u16(shell_bytes, nt + 6, "PE nsec");
+            const uint16_t opt_sz = read_u16(shell_bytes, nt + 20, "PE opt sz");
+            const size_t opt = static_cast<size_t>(nt) + 24U;
+            const size_t sec_tbl = opt + opt_sz;
+            if (opt + 2 <= shell_bytes.size() &&
+                sec_tbl + static_cast<size_t>(nsec) * 40U <= shell_bytes.size()) {
+                const uint16_t magic = read_u16(shell_bytes, opt, "PE magic");
+                const size_t dd_off = (magic == 0x20BU) ? (opt + 112U) : (opt + 96U);
+                const size_t dd_cnt_off = (magic == 0x20BU) ? (opt + 108U) : (opt + 92U);
+                auto rva_to_off = [&](uint32_t rva) -> std::optional<size_t> {
+                    for (uint16_t i = 0; i < nsec; ++i) {
+                        const size_t sh = sec_tbl + static_cast<size_t>(i) * 40U;
+                        const uint32_t vsz = read_u32(shell_bytes, sh + 8, "vsz");
+                        const uint32_t va = read_u32(shell_bytes, sh + 12, "va");
+                        const uint32_t rsz = read_u32(shell_bytes, sh + 16, "rsz");
+                        const uint32_t roff = read_u32(shell_bytes, sh + 20, "roff");
+                        const uint32_t span = std::max(vsz, rsz);
+                        if (rva >= va && rva < va + span) {
+                            const size_t off = static_cast<size_t>(roff) + (rva - va);
+                            if (off < shell_bytes.size()) return off;
+                        }
+                    }
+                    return std::nullopt;
+                };
+                if (dd_cnt_off + 4 <= shell_bytes.size()) {
+                    const uint32_t dd_cnt = read_u32(shell_bytes, dd_cnt_off, "dd count");
+                    // DataDirectory[0] = Export Directory: scrub module Name if it leaks brand.
+                    if (dd_cnt > 0 && dd_off + 8 <= shell_bytes.size()) {
+                        const uint32_t exp_rva = read_u32(shell_bytes, dd_off, "exp rva");
+                        const uint32_t exp_sz = read_u32(shell_bytes, dd_off + 4, "exp sz");
+                        if (exp_rva != 0 && exp_sz >= 40) {
+                            if (auto exp_off = rva_to_off(exp_rva);
+                                exp_off.has_value() && *exp_off + 40 <= shell_bytes.size()) {
+                                const uint32_t name_rva =
+                                    read_u32(shell_bytes, *exp_off + 12, "exp name rva");
+                                if (auto name_off = rva_to_off(name_rva); name_off.has_value()) {
+                                    size_t len = 0;
+                                    while (*name_off + len < shell_bytes.size() &&
+                                           shell_bytes[*name_off + len] != 0 && len < 260) {
+                                        ++len;
+                                    }
+                                    std::string lower(len, '\0');
+                                    for (size_t k = 0; k < len; ++k) {
+                                        unsigned char c = shell_bytes[*name_off + k];
+                                        lower[k] = (c >= 'A' && c <= 'Z')
+                                                       ? static_cast<char>(c - 'A' + 'a')
+                                                       : static_cast<char>(c);
+                                    }
+                                    if (lower.find("tajimari") != std::string::npos) {
+                                        const char* repl = "app.exe";
+                                        const size_t rlen = std::min<size_t>(len, 7);
+                                        std::memset(shell_bytes.data() + *name_off, 0, len);
+                                        std::memcpy(shell_bytes.data() + *name_off, repl, rlen);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // DataDirectory[6] = Debug Directory: zero any RSDS PDB path string.
+                    if (dd_cnt > 6 && dd_off + 6 * 8 + 8 <= shell_bytes.size()) {
+                        const uint32_t dbg_rva = read_u32(shell_bytes, dd_off + 48, "dbg rva");
+                        const uint32_t dbg_sz = read_u32(shell_bytes, dd_off + 52, "dbg sz");
+                        if (dbg_rva != 0 && dbg_sz >= 28) {
+                            if (auto dbg_off = rva_to_off(dbg_rva); dbg_off.has_value()) {
+                                for (size_t pos = 0;
+                                     pos + 28 <= dbg_sz && *dbg_off + pos + 28 <= shell_bytes.size();
+                                     pos += 28) {
+                                    const uint32_t type = read_u32(shell_bytes, *dbg_off + pos + 12, "dbg type");
+                                    const uint32_t sz = read_u32(shell_bytes, *dbg_off + pos + 16, "dbg raw sz");
+                                    const uint32_t ptr = read_u32(shell_bytes, *dbg_off + pos + 24, "dbg raw ptr");
+                                    if (type == 2U && sz > 24 &&
+                                        static_cast<size_t>(ptr) + sz <= shell_bytes.size() &&
+                                        std::memcmp(shell_bytes.data() + ptr, "RSDS", 4) == 0) {
+                                        std::memset(shell_bytes.data() + ptr + 24, 0, sz - 24);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     runtime::Config runtime_config;
     runtime_config.build_date = license::current_date();
     if (request.license_secret.has_value()) {
@@ -493,10 +584,6 @@ PackResult pack_executable(const PackRequest& request,
                                   : "Translating user machine code to TJVM bytecode...");
         const uint64_t target_seed =
             options.seed.has_value() ? (*options.seed == 0 ? 1ULL : *options.seed) : 0;
-        binary::BinaryInfo translation_info = info;
-        if (info.main_entry_point != 0) {
-            translation_info.entry_point = info.main_entry_point;
-        }
         targetvm::TranslateOptions t_opts;
         t_opts.seed = target_seed;
         t_opts.vm_count = std::clamp<uint32_t>(request.vm_count, 1, 8);
@@ -511,7 +598,7 @@ PackResult pack_executable(const PackRequest& request,
             // Explicit function selection propagates errors instead of silently
             // shipping unprotected native code.
             targetvm::Translation translation =
-                targetvm::translate_with_options(target, translation_info, t_opts);
+                targetvm::translate_with_options(target, info, t_opts);
             result.target_vm_instructions = count_total_vm_insns(translation);
             result.target_vm_functions = translation.functions.size();
             result.mutated_functions = translation.mutated_functions.size();
@@ -533,7 +620,7 @@ PackResult pack_executable(const PackRequest& request,
         } else {
             try {
                 targetvm::Translation translation =
-                    targetvm::translate_with_options(target, translation_info, t_opts);
+                    targetvm::translate_with_options(target, info, t_opts);
                 result.target_vm_instructions = count_total_vm_insns(translation);
                 result.target_vm_functions = translation.functions.size();
                 result.mutated_functions = translation.mutated_functions.size();

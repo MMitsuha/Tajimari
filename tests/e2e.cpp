@@ -847,14 +847,17 @@ void test_pack_modes_and_inspect(TestContext& context) {
                            return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a')
                                                          : static_cast<char>(c);
                        });
-        check(!contains(neutral_lower, "tajimari") &&
-                  !contains(neutral_raw, "TJMR") &&
-                  !contains(neutral_raw, "TJHWID") &&
-                  !contains(neutral_raw, "PushImm") &&
-                  !contains(neutral_raw, "expand 32-byte k") &&
-                  !contains(neutral_raw, "HostNativeBridge") &&
-                  !contains(neutral_raw, "NativeHandlerTable"),
-              "default tajimari_stub output hides tool brand, magic, RTTI, and VM mnemonics");
+        const char* leaked = nullptr;
+        if (contains(neutral_lower, "tajimari")) leaked = "tajimari";
+        else if (contains(neutral_raw, "TJMR")) leaked = "TJMR";
+        else if (contains(neutral_raw, "TJHWID")) leaked = "TJHWID";
+        else if (contains(neutral_raw, "PushImm")) leaked = "PushImm";
+        else if (contains(neutral_raw, "expand 32-byte k")) leaked = "expand 32-byte k";
+        else if (contains(neutral_raw, "HostNativeBridge")) leaked = "HostNativeBridge";
+        else if (contains(neutral_raw, "NativeHandlerTable")) leaked = "NativeHandlerTable";
+        check(leaked == nullptr,
+              std::string("default tajimari_stub output hides tool brand, magic, RTTI, and VM mnemonics (leaked: ") +
+                  (leaked ? leaked : "") + ")");
     }
 
     // Seed determinism.
@@ -2189,7 +2192,8 @@ void test_lock_to_key_revocation_and_crc(TestContext& context) {
                 has_named = true;
                 break;
             }
-            if (!fn.is_entry && fn.can_hook_native && !fn.is_initializer &&
+            if (!fn.is_entry && fn.address != binfo.entry_point &&
+                fn.can_hook_native && !fn.is_initializer &&
                 fn.name != "_start" && fn.name != "deregister_tm_clones" &&
                 fn.name != "register_tm_clones" && fn.name != "__do_global_dtors_aux" &&
                 fn.name != "frame_dummy" && fn.name != "_init" && fn.name != "_fini" &&

@@ -575,25 +575,30 @@ LoadedImage load_image(const std::string& path, uint64_t target_image_base) {
         host_base = target_image_base;
     }
 #else
-    struct SearchContext {
-        const std::string& wanted;
-        uint64_t bias = 0;
-        bool found = false;
-    };
-    SearchContext context{wanted, 0, false};
-    ::dl_iterate_phdr([](struct dl_phdr_info* info, size_t, void* data) -> int {
-        auto* search = static_cast<SearchContext*>(data);
-        if (info->dlpi_name == nullptr || info->dlpi_name[0] == '\0') {
+    struct link_map* lm = nullptr;
+    if (::dlinfo(handle, RTLD_DI_LINKMAP, &lm) == 0 && lm != nullptr) {
+        host_base = target_image_base + static_cast<uint64_t>(lm->l_addr);
+    } else {
+        struct SearchContext {
+            const std::string& wanted;
+            uint64_t bias = 0;
+            bool found = false;
+        };
+        SearchContext context{wanted, 0, false};
+        ::dl_iterate_phdr([](struct dl_phdr_info* info, size_t, void* data) -> int {
+            auto* search = static_cast<SearchContext*>(data);
+            if (info->dlpi_name == nullptr || info->dlpi_name[0] == '\0') {
+                return 0;
+            }
+            if (canonical_path(info->dlpi_name, true) == search->wanted) {
+                search->bias = static_cast<uint64_t>(info->dlpi_addr);
+                search->found = true;
+                return 1;
+            }
             return 0;
-        }
-        if (canonical_path(info->dlpi_name, true) == search->wanted) {
-            search->bias = static_cast<uint64_t>(info->dlpi_addr);
-            search->found = true;
-            return 1;
-        }
-        return 0;
-    }, &context);
-    host_base = context.found ? target_image_base + context.bias : target_image_base;
+        }, &context);
+        host_base = context.found ? target_image_base + context.bias : target_image_base;
+    }
 #endif
     return LoadedImage{handle, host_base};
 #endif

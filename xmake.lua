@@ -1,4 +1,5 @@
 add_rules("mode.debug", "mode.release")
+add_rules("plugin.compile_commands.autoupdate", {outputdir = ".vscode"})
 
 set_languages("c++20")
 set_warnings("all")
@@ -42,10 +43,12 @@ target("tajimari_stub")
     add_files(table.unpack(runtime_sources))
     add_defines("TAJIMARI_STUB_BUILD")
     add_includedirs("src", "sdk")
-    set_symbols("none")
-    if not is_os("windows") then
-        set_strip("all")
-    end
+    on_config(function (target)
+        target:set("symbols", "none")
+        if not target:is_plat("windows") then
+            target:set("strip", "all")
+        end
+    end)
     if is_os("windows") then
         add_cxxflags("/GR-", {force = true})
         add_ldflags("/DEBUG:NONE", {force = true})

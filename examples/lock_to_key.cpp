@@ -40,6 +40,33 @@ int main(int argc, char** argv) {
                 }
             }
             std::fclose(f);
+        } else {
+            // Linux enforces ETXTBSY for in-place writes to a running binary;
+            // simulate on-disk replacement via read -> unlink -> rewrite.
+            std::FILE* in = std::fopen(argv[3], "rb");
+            if (in != nullptr) {
+                if (std::fseek(in, 0, SEEK_END) == 0) {
+                    long sz = std::ftell(in);
+                    if (sz > 64 && std::fseek(in, 0, SEEK_SET) == 0) {
+                        auto* buf = new unsigned char[static_cast<size_t>(sz)];
+                        size_t got = std::fread(buf, 1, static_cast<size_t>(sz), in);
+                        std::fclose(in);
+                        in = nullptr;
+                        if (got == static_cast<size_t>(sz)) {
+                            buf[got / 2] ^= 0xFFU;
+                            std::remove(argv[3]);
+                            std::FILE* out = std::fopen(argv[3], "wb");
+                            if (out != nullptr) {
+                                std::fwrite(buf, 1, got, out);
+                                std::fflush(out);
+                                std::fclose(out);
+                            }
+                        }
+                        delete[] buf;
+                    }
+                }
+                if (in != nullptr) std::fclose(in);
+            }
         }
         int crc_after = TajimariIsValidImageCRC();
         std::printf("crc_after=%d\n", crc_after);

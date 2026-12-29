@@ -3238,7 +3238,8 @@ template <typename Block>
 std::vector<uint64_t> discover_function_offsets(
     const binary::BinaryInfo& info, const std::vector<Block>& blocks,
     const std::unordered_set<uint64_t>& decoded_addresses,
-    const std::vector<std::pair<uint64_t, uint64_t>>& ranges) {
+    const std::vector<std::pair<uint64_t, uint64_t>>& ranges,
+    const std::unordered_set<uint64_t>* extra_addresses = nullptr) {
     std::unordered_set<uint64_t> offsets;
     auto add_function_address = [&](uint64_t virtual_address) {
         if (address_in_user_code(virtual_address, ranges) &&
@@ -3247,6 +3248,9 @@ std::vector<uint64_t> discover_function_offsets(
         }
     };
 
+    if (info.main_entry_point != 0) {
+        add_function_address(info.main_entry_point);
+    }
     add_function_address(info.entry_point);
     for (const Block& block : blocks) {
         for (const std::string& line : block.lines) {
@@ -3265,6 +3269,19 @@ std::vector<uint64_t> discover_function_offsets(
     }
     for (const binary::Export& exported : info.exports) {
         add_function_address(exported.address);
+    }
+    for (const binary::FunctionSymbol& sym : info.functions) {
+        if (!is_compiler_local_label(sym.name)) {
+            add_function_address(sym.address);
+        }
+    }
+    for (uint64_t addr : info.function_addresses) {
+        add_function_address(addr);
+    }
+    if (extra_addresses != nullptr) {
+        for (uint64_t addr : *extra_addresses) {
+            add_function_address(addr);
+        }
     }
 
     std::vector<uint64_t> result(offsets.begin(), offsets.end());
@@ -3351,11 +3368,13 @@ Translation finalize_translation(
     const std::string& block_prologue, uint64_t seed,
     const std::vector<FunctionInfo>* selected_infos = nullptr,
     const std::vector<std::pair<uint64_t, uint64_t>>* ultra_ranges = nullptr,
-    bool all_ultra = false) {
+    bool all_ultra = false,
+    const std::unordered_set<uint64_t>* extra_entry_addrs = nullptr) {
     const bool selective = selected_infos != nullptr && !selected_infos->empty();
     std::vector<uint64_t> offsets;
     if (!selective) {
-        offsets = discover_function_offsets(info, blocks, decoded_addresses, ranges);
+        offsets = discover_function_offsets(info, blocks, decoded_addresses,
+                                            ranges, extra_entry_addrs);
     }
 
     auto is_ultra_addr = [&](uint64_t addr) -> bool {
@@ -3450,9 +3469,11 @@ Translation finalize_translation(
     std::vector<BundleEntry> instruction_map =
         make_instruction_map(info, blocks, assembled);
 
-    uint64_t entry_address = info.entry_point;
+    const uint64_t primary_entry =
+        info.main_entry_point != 0 ? info.main_entry_point : info.entry_point;
+    uint64_t entry_address = primary_entry;
     uint32_t entry_instruction = 0;
-    auto entry_it = assembled.labels.find(branch_label(info.entry_point));
+    auto entry_it = assembled.labels.find(branch_label(primary_entry));
     if (entry_it != assembled.labels.end()) {
         entry_instruction = entry_it->second;
     } else if (selective && !entries.empty()) {
@@ -3618,6 +3639,59 @@ std::vector<FunctionInfo> discover_functions(std::span<const uint8_t> target,
                         add_candidate(dest, "", 0, dest == primary_entry,
                                       false, false);
                     }
+                }
+            }
+        }
+    } else if (info.architecture == binary::Architecture::X86_64 && info.is_64) {
+        // On stripped x86-64 ELF/PE binaries, discover internal helper
+        // functions targeted by direct CALL rel32 (0xE8) that land on aligned
+        // standard function prologues.
+        for (const binary::Section* sec : text_sections) {
+            if (sec->file_offset > target.size() ||
+                sec->file_size > target.size() - sec->file_offset) {
+                continue;
+            }
+            const size_t base = static_cast<size_t>(sec->file_offset);
+            const size_t len = static_cast<size_t>(sec->file_size);
+            for (size_t off = 0; off + 5 <= len; ++off) {
+                if (target[base + off] != 0xE8U) continue;
+                int32_t rel = 0;
+                std::memcpy(&rel, target.data() + base + off + 1, 4);
+                const int64_t dest_signed =
+                    static_cast<int64_t>(sec->address + off + 5) + rel;
+                if (dest_signed < static_cast<int64_t>(sec->address) ||
+                    dest_signed >= static_cast<int64_t>(sec->address + len)) {
+                    continue;
+                }
+                const uint64_t dest = static_cast<uint64_t>(dest_signed);
+                if ((dest & 15ULL) != 0) continue;
+                const size_t dest_off = static_cast<size_t>(dest - sec->address);
+                if (dest_off + 4 > len) continue;
+                const uint8_t b0 = target[base + dest_off];
+                const uint8_t b1 = target[base + dest_off + 1];
+                const uint8_t b2 = target[base + dest_off + 2];
+                const uint8_t b3 = target[base + dest_off + 3];
+                const bool is_endbr64 =
+                    (b0 == 0xF3 && b1 == 0x0F && b2 == 0x1E && b3 == 0xFA);
+                const bool prev_pad =
+                    dest_off == 0 ||
+                    target[base + dest_off - 1] == 0x90 ||
+                    target[base + dest_off - 1] == 0xCC ||
+                    target[base + dest_off - 1] == 0xC3 ||
+                    target[base + dest_off - 1] == 0x00 ||
+                    target[base + dest_off - 1] == 0x66;
+                const bool looks_prologue =
+                    is_endbr64 ||
+                    (prev_pad && (b0 == 0x55 || b0 == 0x53 ||
+                                  (b0 == 0x41 && b1 >= 0x54 && b1 <= 0x57) ||
+                                  (b0 == 0x48 && b1 == 0x83 && b2 == 0xEC) ||
+                                  (b0 == 0x48 && b1 == 0x81 && b2 == 0xEC) ||
+                                  (b0 == 0x48 && b1 == 0x89) ||
+                                  (b0 == 0x48 && b1 == 0x8D) ||
+                                  (b0 == 0x89 || b0 == 0x31 || b0 == 0xB8)));
+                if (looks_prologue) {
+                    add_candidate(dest, "", 0, dest == primary_entry,
+                                  false, false);
                 }
             }
         }
@@ -8771,7 +8845,7 @@ Translation translate_x86_entry(
                                 std::move(preserved_ranges), "x86-64", "x86",
                                 prologue, seed,
                                 selective ? &selected_infos : nullptr,
-                                ultra_ranges, all_ultra);
+                                ultra_ranges, all_ultra, &rip_data_targets);
 }
 
 Translation translate_single_vm(
