@@ -43,15 +43,13 @@ target("tajimari_stub")
     add_files(table.unpack(runtime_sources))
     add_defines("TAJIMARI_STUB_BUILD")
     add_includedirs("src", "sdk")
-    on_config(function (target)
-        target:set("symbols", "none")
-        if not target:is_plat("windows") then
-            target:set("strip", "all")
-        end
-    end)
+    -- Declarative symbols/strip prevent mode.debug from adding -g/-Zi/-debug
+    -- and ensure the stub binary ships with no symbol table or PDB path.
+    set_symbols("hidden")
+    set_strip("all")
     if is_os("windows") then
         add_cxxflags("/GR-", {force = true})
-        add_ldflags("/DEBUG:NONE", {force = true})
+        add_ldflags("/DEBUG:NONE", "/INCREMENTAL:NO", {force = true})
     else
         add_cxxflags(
             "-fno-rtti",
@@ -62,10 +60,8 @@ target("tajimari_stub")
             {force = true}
         )
     end
-    if is_os("macosx") then
-        add_ldflags("-Wl,-dead_strip", {force = true})
-    elseif is_os("linux") then
-        add_ldflags("-rdynamic", "-Wl,--gc-sections", {force = true})
+    if is_os("linux") then
+        add_ldflags("-Wl,--export-dynamic-symbol=rt_svc_dispatch", "-Wl,--gc-sections", {force = true})
     end
 
 target("tajimari")
@@ -102,7 +98,7 @@ local example_targets = {
     {name = "tajimari_atomic_simd",           src = "examples/atomic_simd.cpp",     linux_links = {"pthread"}, cx16 = true},
     {name = "tajimari_sdk_sample",            src = "examples/sdk_api.cpp",         sdk = true, linux_links = {"dl"}},
     {name = "tajimari_sdk_full",              src = "examples/sdk_full.cpp",        sdk = true, linux_links = {"dl"}},
-    {name = "tajimari_lock_to_key",           src = "examples/lock_to_key.cpp",     sdk = true, linux_links = {"dl"}},
+    {name = "tajimari_lock_to_key",           src = "examples/lock_to_key.cpp",     sdk = true, linux_links = {"dl"}, rdynamic = true},
     {name = "tajimari_runtime_io",            src = "examples/runtime_io.cpp"},
     {name = "tajimari_concurrency_callbacks", src = "examples/concurrency_callbacks.cpp", linux_links = {"dl", "pthread"}},
 }
@@ -120,6 +116,9 @@ for _, spec in ipairs(example_targets) do
         end
         if spec.linux_links and is_os("linux") then
             add_syslinks(table.unpack(spec.linux_links))
+        end
+        if spec.rdynamic and is_os("linux") then
+            add_ldflags("-rdynamic", {force = true})
         end
         if spec.cx16 and not is_os("windows") and is_arch("x86_64") then
             add_cxxflags("-mcx16", {force = true})

@@ -59,9 +59,11 @@ struct ObfuscatedLiteral {
 };
 
 #define TAJIMARI_OBFSTR(lit) \
-    (::tajimari::ObfuscatedLiteral<sizeof(lit)>( \
-         lit, static_cast<uint8_t>((__LINE__ * 37U) ^ (sizeof(lit) * 19U) ^ 0x5AU)) \
-         .decode())
+    ([]() -> std::string { \
+        static constexpr ::tajimari::ObfuscatedLiteral<sizeof(lit)> obf( \
+            lit, static_cast<uint8_t>((__LINE__ * 37U) ^ (sizeof(lit) * 19U) ^ 0x5AU)); \
+        return obf.decode(); \
+    }())
 
 TAJIMARI_FORCE_INLINE void require_range(std::span<const uint8_t> data, size_t offset,
                                          size_t length, std::string_view context) {

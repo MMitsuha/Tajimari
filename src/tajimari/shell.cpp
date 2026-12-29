@@ -329,13 +329,13 @@ void build_callback_stub(std::vector<uint8_t>& code,
     constexpr uint32_t kAllocation = 296;
     constexpr uint32_t kStackArgsDisplacement = kAllocation + 40U;
     constexpr size_t kXmmArgs = 4;
-    constexpr uint8_t kSavedGpRegs[] = {0, 1, 2, 8, 9};
+    constexpr uint8_t kSavedGpRegs[] = {0, 1, 2, 8, 9, 10, 11};
 #else
     constexpr uint32_t kFrameOffset = 0;
     constexpr uint32_t kAllocation = 264;
     constexpr uint32_t kStackArgsDisplacement = kAllocation + 8U;
     constexpr size_t kXmmArgs = 8;
-    constexpr uint8_t kSavedGpRegs[] = {0, 1, 2, 6, 7, 8, 9};
+    constexpr uint8_t kSavedGpRegs[] = {0, 1, 2, 6, 7, 8, 9, 10, 11};
 #endif
     x86_rsp_imm32(code, 0xEC, kAllocation);  // sub rsp, kAllocation
     for (uint8_t reg : kSavedGpRegs) {
@@ -346,7 +346,7 @@ void build_callback_stub(std::vector<uint8_t>& code,
                        kFrameOffset + 128U + static_cast<uint32_t>(i) * 16U);
     }
     x86_rsp_op(code, 0x8D, 0, kStackArgsDisplacement);  // lea rax, [rsp + args]
-    x86_rsp_op(code, 0x89, 0, kFrameOffset + 80U);      // gp[10] = caller stack args
+    x86_rsp_op(code, 0x89, 0, kFrameOffset + 96U);      // gp[12] = caller stack args
 #ifdef _WIN32
     x86_mov_imm64(
         code, 1, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(target)));
@@ -362,8 +362,12 @@ void build_callback_stub(std::vector<uint8_t>& code,
         x86_movdqu_rsp(code, 0x6F, static_cast<uint8_t>(i),
                        kFrameOffset + 128U + static_cast<uint32_t>(i) * 16U);
     }
-    x86_rsp_op(code, 0x8B, 2, kFrameOffset + 16U);  // RDX = gp[2]
-    x86_rsp_op(code, 0x8B, 0, kFrameOffset);        // RAX = gp[0]
+    // Restore all saved caller-saved GP registers from `saved->gp[]` so
+    // interprocedural register allocation (e.g. GCC -O3 -fipa-ra on static
+    // helpers) sees exact post-callee register values instead of C++ clobbers.
+    for (uint8_t reg : kSavedGpRegs) {
+        x86_rsp_op(code, 0x8B, reg, kFrameOffset + static_cast<uint32_t>(reg) * 8U);
+    }
     x86_rsp_imm32(code, 0xC4, kAllocation);         // add rsp, kAllocation
     code.push_back(0xC3);
 }
@@ -810,7 +814,9 @@ public:
         // at SP+8, Windows x64 at SP+40). Read in 4 KiB page-bounded chunks via
         // safe_read_memory so guard pages stop cleanly without SIGSEGV.
         constexpr size_t kCallbackStackArgumentBytes = 64 * 1024;
-        const uint64_t host_stack_args = saved->gp[10];
+        const uint64_t host_stack_args =
+            architecture_ == binary::Architecture::ARM_64 ? saved->gp[10]
+                                                          : saved->gp[12];
         const ActiveVmStack caller_stack = active_vm_stack();
         size_t copied_stack_args = 0;
         if (host_stack_args != 0 && stack.size > 128) {
@@ -894,10 +900,10 @@ public:
             copy_vec_to_regs(registers, 40, saved->fp, 8);
         } else {
 #ifdef _WIN32
-            constexpr size_t kSavedGpRegs[] = {0, 1, 2, 8, 9};
+            constexpr size_t kSavedGpRegs[] = {0, 1, 2, 8, 9, 10, 11};
             constexpr size_t kFpArgCount = 4;
 #else
-            constexpr size_t kSavedGpRegs[] = {0, 1, 2, 6, 7, 8, 9};
+            constexpr size_t kSavedGpRegs[] = {0, 1, 2, 6, 7, 8, 9, 10, 11};
             constexpr size_t kFpArgCount = 8;
 #endif
             for (size_t reg : kSavedGpRegs) {
@@ -925,15 +931,25 @@ public:
 
         saved->gp[0] = !final_registers.empty() ? final_registers[0] : result;
         if (architecture_ == binary::Architecture::ARM_64) {
-            saved->gp[1] = final_registers.size() > 1 ? final_registers[1] : 0;
+            for (size_t reg = 1; reg <= 8; ++reg) {
+                if (reg < final_registers.size()) {
+                    saved->gp[reg] = final_registers[reg];
+                }
+            }
             copy_regs_to_vec(final_registers, 40, saved->fp, 8);
         } else {
-            saved->gp[2] = final_registers.size() > 2 ? final_registers[2] : 0;
 #ifdef _WIN32
+            constexpr size_t kSavedGpRegsOut[] = {1, 2, 8, 9, 10, 11};
             constexpr size_t kFpRetCount = 4;
 #else
+            constexpr size_t kSavedGpRegsOut[] = {1, 2, 6, 7, 8, 9, 10, 11};
             constexpr size_t kFpRetCount = 8;
 #endif
+            for (size_t reg : kSavedGpRegsOut) {
+                if (reg < final_registers.size()) {
+                    saved->gp[reg] = final_registers[reg];
+                }
+            }
             copy_regs_to_vec(final_registers, 32, saved->fp, kFpRetCount);
         }
     }

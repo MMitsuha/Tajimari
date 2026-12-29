@@ -82,6 +82,7 @@ struct KindInfo {
     WireForm wire_form;
 };
 
+#ifndef TAJIMARI_STUB_BUILD
 constexpr std::array<KindInfo, static_cast<size_t>(Kind::Count)> kKindTable = {{
     {Kind::PushImm,       "PushImm",       nullptr,         ParseForm::None,      WireForm::Imm64},
     {Kind::PushReg,       "PushReg",       nullptr,         ParseForm::None,      WireForm::Reg1},
@@ -209,6 +210,7 @@ constexpr std::array<KindInfo, static_cast<size_t>(Kind::Count)> kKindTable = {{
     {Kind::Sdiv64,        "Sdiv64",        "sdiv64",        ParseForm::Binary,    WireForm::None},
     {Kind::ExtOp,         "ExtOp",         "extop",         ParseForm::Imm,       WireForm::Imm64},
 }};
+#endif
 
 constexpr WireForm wire_form_of(Kind kind) {
     switch (kind) {
@@ -255,6 +257,7 @@ constexpr WireForm wire_form_of(Kind kind) {
     }
 }
 
+#ifndef TAJIMARI_STUB_BUILD
 constexpr bool verify_kind_table() {
     for (size_t i = 0; i < kKindTable.size(); ++i) {
         if (static_cast<size_t>(kKindTable[i].kind) != i) {
@@ -287,6 +290,7 @@ const KindInfo* lookup_mnemonic(std::string_view name) {
     auto it = map.find(name);
     return it != map.end() ? it->second : nullptr;
 }
+#endif
 
 // ---------------------------------------------------------------------------
 // Bit-width, multi-precision, and mixing primitives
@@ -860,6 +864,7 @@ struct ScriptParseResult {
     }
 };
 
+#ifndef TAJIMARI_STUB_BUILD
 std::vector<std::string> split_tokens(const std::string& line) {
     std::vector<std::string> tokens;
     auto is_delim = [](char c) {
@@ -1128,6 +1133,7 @@ ScriptParseResult parse_script(const std::string& script) {
 
     return result;
 }
+#endif
 
 uint8_t resolve_slot(const Program& program, const Instruction& instruction,
                      const SlotRegistry& registry) {
@@ -3189,8 +3195,13 @@ static_assert(static_cast<unsigned>(Kind::DivExtS64) - static_cast<unsigned>(Kin
 }  // namespace
 
 std::string kind_name(Kind kind) {
+#ifdef TAJIMARI_STUB_BUILD
+    (void)kind;
+    return {};
+#else
     const KindInfo* info = kind_info(kind);
     return info != nullptr ? info->name : "Unknown";
+#endif
 }
 
 std::vector<uint8_t> serialize_program(const Program& program) {
@@ -3254,7 +3265,8 @@ std::vector<uint8_t> serialize_program(const Program& program) {
 
     std::vector<uint8_t> blob;
     blob.reserve(HEADER_WIRE_SIZE + stream.size() + TAG_WIRE_SIZE);
-    append_u32(blob, VM_MAGIC);
+    volatile uint32_t magic_mask = 0x6A5C4E3FU;
+    append_u32(blob, (VM_MAGIC ^ 0x6A5C4E3FU) ^ magic_mask);
     append_u16(blob, VM_VERSION);
     append_u64(blob, salt ^ kSaltMask);
     append_u16(blob, static_cast<uint16_t>(program.register_count ^ mask.regs));
@@ -3267,6 +3279,7 @@ std::vector<uint8_t> serialize_program(const Program& program) {
     return blob;
 }
 
+#ifndef TAJIMARI_STUB_BUILD
 AssembledVm assemble_script_labeled(const std::string& script, uint64_t seed) {
     ScriptParseResult parsed = parse_script(script);
 
@@ -3329,11 +3342,21 @@ AssembledVm assemble_script_labeled(const std::string& script, uint64_t seed) {
 std::vector<uint8_t> assemble_script(const std::string& script, uint64_t seed) {
     return assemble_script_labeled(script, seed).blob;
 }
+#else
+AssembledVm assemble_script_labeled(const std::string&, uint64_t) {
+    throw Error("");
+}
+std::vector<uint8_t> assemble_script(const std::string&, uint64_t) {
+    throw Error("");
+}
+#endif
 
 Program parse_blob(std::span<const uint8_t> blob) {
     require_range(blob, 0, HEADER_WIRE_SIZE + TAG_WIRE_SIZE,
                   "VM program header");
-    if (read_u32(blob, 0, "VM magic") != VM_MAGIC) {
+    volatile uint32_t magic_mask = 0x6A5C4E3FU;
+    const uint32_t expected_magic = (VM_MAGIC ^ 0x6A5C4E3FU) ^ magic_mask;
+    if (read_u32(blob, 0, "VM magic") != expected_magic) {
         throw Error("invalid VM program magic");
     }
     if (read_u16(blob, 4, "VM version") != VM_VERSION) {
