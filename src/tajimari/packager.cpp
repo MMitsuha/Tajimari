@@ -108,6 +108,18 @@ std::vector<targetvm::FunctionRule> resolve_function_rules(
             }
         }
         if (!matched) {
+            for (const binary::FunctionSymbol& sym : info.functions) {
+                if (name_matches(sym.name, spec)) {
+                    for (const targetvm::FunctionInfo& fn : discovered) {
+                        if (fn.address == sym.address) {
+                            upsert(fn.address, mode, lock_flag);
+                            matched = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!matched) {
             throw Error("function not found in target: " + spec);
         }
     };
@@ -154,6 +166,17 @@ std::vector<targetvm::FunctionRule> resolve_function_rules(
             for (const targetvm::FunctionInfo& fn : discovered) {
                 if (name_matches(fn.name, spec)) {
                     mark_locked(fn.address);
+                }
+            }
+        }
+        if (!matched) {
+            for (const binary::FunctionSymbol& sym : info.functions) {
+                if (name_matches(sym.name, spec)) {
+                    for (const targetvm::FunctionInfo& fn : discovered) {
+                        if (fn.address == sym.address) {
+                            mark_locked(fn.address);
+                        }
+                    }
                 }
             }
         }

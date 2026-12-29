@@ -729,8 +729,35 @@ bool decode_x86_length(std::span<const uint8_t> code, size_t at, X86Insn& out) {
         if (op2 == 0x1F || (op2 >= 0x40 && op2 <= 0x4F) ||
             (op2 >= 0x90 && op2 <= 0x9F) || op2 == 0xAF ||
             op2 == 0xB6 || op2 == 0xB7 || op2 == 0xBE || op2 == 0xBF ||
-            op2 == 0xBC || op2 == 0xBD || op2 == 0xB1 || op2 == 0xC1) {
+            op2 == 0xBC || op2 == 0xBD || op2 == 0xB1 || op2 == 0xC1 ||
+            op2 == 0xA3 || op2 == 0xA5 || op2 == 0xAB || op2 == 0xAD ||
+            op2 == 0xB3 || op2 == 0xBB ||
+            (op2 >= 0x10 && op2 <= 0x17) || (op2 >= 0x28 && op2 <= 0x2F) ||
+            (op2 >= 0x51 && op2 <= 0x5F) || op2 == 0x6E || op2 == 0x6F ||
+            op2 == 0x7E || op2 == 0x7F || op2 == 0xD6 || op2 == 0xE6 ||
+            op2 == 0xEF || op2 == 0xDB || op2 == 0xDF || op2 == 0xEB) {
             if (!consume_modrm(true)) return false;
+            out.length = p - at;
+            return true;
+        }
+        if (op2 == 0xA4 || op2 == 0xAC || op2 == 0xBA || op2 == 0xC2 || op2 == 0xC6) {
+            if (!consume_modrm(true) || p + 1 > n) return false;
+            p += 1;
+            out.length = p - at;
+            return true;
+        }
+        if (op2 == 0x38) {
+            if (p >= n) return false;
+            ++p;
+            if (!consume_modrm(true)) return false;
+            out.length = p - at;
+            return true;
+        }
+        if (op2 == 0x3A) {
+            if (p >= n) return false;
+            ++p;
+            if (!consume_modrm(true) || p + 1 > n) return false;
+            p += 1;
             out.length = p - at;
             return true;
         }
@@ -766,12 +793,6 @@ MutatedFunction mutate_x86_function(std::span<const uint8_t> target,
         X86Insn insn;
         if (!decode_x86_length(raw, cursor, insn) || insn.length == 0) {
             throw Error("x86-64 mutation encountered unsupported instruction at 0x" +
-                        hex_u64(func_address + cursor));
-        }
-        if (insn.has_rip_mem) {
-            // RIP-relative memory operands require ±2 GiB proximity; leave
-            // RIP-relative functions to virtualization if moved to far heap.
-            throw Error("x86-64 mutation skipped: RIP-relative operand at 0x" +
                         hex_u64(func_address + cursor));
         }
         const uint64_t pc = func_address + cursor;
@@ -899,8 +920,22 @@ MutatedFunction mutate_x86_function(std::span<const uint8_t> target,
                 continue;
             }
 
+            const size_t insn_out_start = bytes.size();
             bytes.insert(bytes.end(), raw.data() + insn.offset,
                          raw.data() + insn.offset + insn.length);
+            if (insn.has_rip_mem) {
+                int32_t orig_disp = 0;
+                std::memcpy(&orig_disp, raw.data() + insn.offset + insn.rip_disp_pos, 4);
+                const uint64_t orig_rip_next = pc + insn.length;
+                const uint64_t target_va = static_cast<uint64_t>(
+                    static_cast<int64_t>(orig_rip_next) + orig_disp);
+                const uint64_t imm_tail = insn.length - (insn.rip_disp_pos + 4);
+                relocs.push_back({
+                    static_cast<uint32_t>(insn_out_start + insn.rip_disp_pos),
+                    RelocKind::Rel32,
+                    (target_va - info.image_base) - imm_tail,
+                });
+            }
         }
 
         if (blk.falls_through) {

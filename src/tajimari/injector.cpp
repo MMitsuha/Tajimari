@@ -102,6 +102,20 @@ void rewrite_relocs_pc_relative(
             std::memcpy(code.data() + stub_off + 8, &nop, 4);
             std::memcpy(code.data() + stub_off + 12, &nop, 4);
         } else if (arch == binary::Architecture::X86_64) {
+            if (r.kind == mutator::RelocKind::Rel32) {
+                if (r.code_offset + 4 > code.size()) {
+                    throw Error("in-place x86-64 Rel32 relocation out of bounds");
+                }
+                const int64_t delta =
+                    static_cast<int64_t>(target_va) -
+                    static_cast<int64_t>(slot_va + r.code_offset + 4);
+                if (delta < INT32_MIN || delta > INT32_MAX) {
+                    throw Error("in-place x86-64 Rel32 target out of ±2 GiB range");
+                }
+                const int32_t disp = static_cast<int32_t>(delta);
+                std::memcpy(code.data() + r.code_offset, &disp, 4);
+                continue;
+            }
             // mutator::mutate_x86_function emitted at [code_offset - 2]:
             //   +0: 49 BB <imm64>  (10B: movabs r11, imm64; code_offset = +2)
             //   +10: 41 FF D3/E3   (3B: call r11 / jmp r11)
@@ -461,15 +475,100 @@ InPlaceResult inject_macho64(
     if (linkedit_fileoff + kept_linkedit_size > original_image.size()) {
         kept_linkedit_size = original_image.size() - linkedit_fileoff;
     }
-    const uint64_t new_linkedit_vmsize =
-        align_up(std::max<uint64_t>(kept_linkedit_size, 1), page_size);
 
-    // Shift all __LINKEDIT file offsets inside every load command by file_delta.
+    // Build the updated __LINKEDIT payload. If LC_DYLD_CHAINED_FIXUPS is
+    // present, insert a zero seg_info_offset slot for the newly injected __TJM
+    // segment so dyld's `seg_count == segment_count` check passes cleanly.
+    std::vector<uint8_t> new_linkedit(
+        original_image.begin() + static_cast<std::ptrdiff_t>(linkedit_fileoff),
+        original_image.begin() + static_cast<std::ptrdiff_t>(linkedit_fileoff + kept_linkedit_size));
+
+    uint64_t fixups_orig_end = 0;
+    uint64_t fixups_extra_delta = 0;
+    {
+        uint32_t linkedit_seg_ordinal = 0;
+        for (int i = 0; i < linkedit_idx; ++i) {
+            if (cmds[static_cast<size_t>(i)].cmd == 0x19U) {
+                ++linkedit_seg_ordinal;
+            }
+        }
+        for (CmdSlice& c : cmds) {
+            if (c.cmd != 0x80000034U || c.bytes.size() < 16) continue;
+            const uint32_t fx_off = read_u32(c.bytes, 8, "chained fixups off");
+            const uint32_t fx_sz = read_u32(c.bytes, 12, "chained fixups size");
+            if (fx_off < linkedit_fileoff || fx_sz < 28 ||
+                fx_off - linkedit_fileoff + fx_sz > new_linkedit.size()) {
+                break;
+            }
+            const size_t rel_off = static_cast<size_t>(fx_off - linkedit_fileoff);
+            const uint32_t starts_off = read_u32(new_linkedit, rel_off + 4, "fx starts_off");
+            const uint32_t imports_off = read_u32(new_linkedit, rel_off + 8, "fx imports_off");
+            const uint32_t symbols_off = read_u32(new_linkedit, rel_off + 12, "fx symbols_off");
+            if (starts_off + 4 > fx_sz) break;
+            const uint32_t orig_seg_count =
+                read_u32(new_linkedit, rel_off + starts_off, "fx seg_count");
+            if (starts_off + 4U + orig_seg_count * 4U > fx_sz ||
+                linkedit_seg_ordinal > orig_seg_count) {
+                break;
+            }
+
+            const size_t insert_in_fx = starts_off + 4U + linkedit_seg_ordinal * 4U;
+            std::vector<uint8_t> updated_fx;
+            updated_fx.reserve(fx_sz + 8);
+            updated_fx.insert(updated_fx.end(),
+                              new_linkedit.begin() + static_cast<std::ptrdiff_t>(rel_off),
+                              new_linkedit.begin() + static_cast<std::ptrdiff_t>(rel_off + insert_in_fx));
+            append_u32(updated_fx, 0U);  // __TJM has no chained fixups
+            updated_fx.insert(updated_fx.end(),
+                              new_linkedit.begin() + static_cast<std::ptrdiff_t>(rel_off + insert_in_fx),
+                              new_linkedit.begin() + static_cast<std::ptrdiff_t>(rel_off + fx_sz));
+            while ((updated_fx.size() & 7U) != 0) updated_fx.push_back(0);
+
+            write_le_u32(updated_fx, starts_off, orig_seg_count + 1U);
+            for (uint32_t k = 0; k < orig_seg_count + 1U; ++k) {
+                const size_t e_at = starts_off + 4U + k * 4U;
+                const uint32_t so = read_u32(updated_fx, e_at, "fx seg_info_off");
+                if (so != 0 && starts_off + so >= insert_in_fx) {
+                    write_le_u32(updated_fx, e_at, so + 4U);
+                }
+            }
+            if (imports_off >= insert_in_fx) {
+                write_le_u32(updated_fx, 8, imports_off + 4U);
+            }
+            if (symbols_off >= insert_in_fx) {
+                write_le_u32(updated_fx, 12, symbols_off + 4U);
+            }
+
+            fixups_orig_end = static_cast<uint64_t>(fx_off) + fx_sz;
+            fixups_extra_delta = updated_fx.size() - fx_sz;
+            write_le_u32(c.bytes, 12, static_cast<uint32_t>(updated_fx.size()));
+
+            std::vector<uint8_t> rebuilt;
+            rebuilt.reserve(new_linkedit.size() + fixups_extra_delta);
+            rebuilt.insert(rebuilt.end(), new_linkedit.begin(),
+                           new_linkedit.begin() + static_cast<std::ptrdiff_t>(rel_off));
+            rebuilt.insert(rebuilt.end(), updated_fx.begin(), updated_fx.end());
+            rebuilt.insert(rebuilt.end(),
+                           new_linkedit.begin() + static_cast<std::ptrdiff_t>(rel_off + fx_sz),
+                           new_linkedit.end());
+            new_linkedit = std::move(rebuilt);
+            break;
+        }
+    }
+
+    const uint64_t final_linkedit_size = new_linkedit.size();
+    const uint64_t new_linkedit_vmsize =
+        align_up(std::max<uint64_t>(final_linkedit_size, 1), page_size);
+
+    // Shift all __LINKEDIT file offsets inside every load command by file_delta
+    // (plus fixups_extra_delta for data that followed expanded chained fixups).
     auto shift_u32_if_linkedit = [&](std::vector<uint8_t>& buf, size_t off) {
         if (off + 4 > buf.size()) return;
         const uint32_t v = read_u32(buf, off, "linkedit off");
         if (v >= linkedit_fileoff) {
-            write_le_u32(buf, off, static_cast<uint32_t>(v + file_delta));
+            const uint64_t extra =
+                (fixups_extra_delta != 0 && v >= fixups_orig_end) ? fixups_extra_delta : 0ULL;
+            write_le_u32(buf, off, static_cast<uint32_t>(v + file_delta + extra));
         }
     };
 
@@ -498,7 +597,7 @@ InPlaceResult inject_macho64(
         write_le_u64(le, 24, new_linkedit_vmaddr);
         write_le_u64(le, 32, new_linkedit_vmsize);
         write_le_u64(le, 40, new_linkedit_fileoff);
-        write_le_u64(le, 48, kept_linkedit_size);
+        write_le_u64(le, 48, final_linkedit_size);
     }
 
     // Construct new LC_SEGMENT_64 (__TJM) (+ optional section_64 __tjm).
@@ -530,7 +629,7 @@ InPlaceResult inject_macho64(
     cmds.insert(cmds.begin() + linkedit_idx, std::move(seg_cmd));
 
     // Assemble output Mach-O image.
-    const size_t final_size = static_cast<size_t>(new_linkedit_fileoff + kept_linkedit_size);
+    const size_t final_size = static_cast<size_t>(new_linkedit_fileoff + final_linkedit_size);
     std::vector<uint8_t> out(final_size, 0);
     // Copy pre-LINKEDIT image bytes intact.
     const size_t prefix_copy = std::min<size_t>(
@@ -550,10 +649,9 @@ InPlaceResult inject_macho64(
     // Write injected __TJM section bytes.
     std::memcpy(out.data() + inj_fileoff, inj_blob.data(), inj_blob.size());
 
-    // Copy shifted __LINKEDIT payload.
+    // Copy updated __LINKEDIT payload.
     std::memcpy(out.data() + new_linkedit_fileoff,
-                original_image.data() + linkedit_fileoff,
-                static_cast<size_t>(kept_linkedit_size));
+                new_linkedit.data(), new_linkedit.size());
 
     // Patch original __text function entries and scrub original bodies.
     patch_and_scrub_originals(out, info, mutated_functions, slot_vas, scrub_seed);
@@ -597,7 +695,7 @@ InPlaceResult inject_elf64(
             const uint64_t vaddr = read_u64(original_image, at + 16, "p_vaddr");
             const uint64_t memsz = read_u64(original_image, at + 40, "p_memsz");
             if (vaddr + memsz > max_vaddr) max_vaddr = vaddr + memsz;
-        } else if (p_type == 4U && note_ph_idx < 0) {  // PT_NOTE
+        } else if (p_type == 4U) {  // PT_NOTE (prefer last one, after all PT_LOAD)
             note_ph_idx = static_cast<int>(i);
         }
     }

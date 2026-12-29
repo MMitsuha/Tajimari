@@ -437,6 +437,11 @@ size_t merge_external_symbols(
             if (dst.name.empty() || dst.name.rfind("sub_", 0) == 0) {
                 dst.name = sym.name;
                 ++merged;
+            } else if (dst.name != sym.name) {
+                // Keep external symbol as an alias so explicit --symbols names
+                // remain selectable even on unstripped debug binaries.
+                info.functions.push_back(sym);
+                ++merged;
             }
             if (dst.size == 0 && sym.size > 0) {
                 dst.size = sym.size;

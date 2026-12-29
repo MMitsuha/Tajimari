@@ -1702,6 +1702,10 @@ struct X86Emitter {
         byte(load ? 0x8B : 0x89);
         uint8_t mod = disp_mod(disp, (base & 7U) != 5U);
         byte(static_cast<uint8_t>((mod << 6) | ((reg & 7U) << 3) | (base & 7U)));
+        if ((base & 7U) == 4U) {
+            // RSP (4) and R12 (12) require a SIB byte (scale=0, index=none, base=4).
+            byte(0x24);
+        }
         emit_disp(mod, disp);
     }
 

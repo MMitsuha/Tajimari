@@ -42,8 +42,13 @@ target("tajimari_stub")
     add_files(table.unpack(runtime_sources))
     add_defines("TAJIMARI_STUB_BUILD")
     add_includedirs("src", "sdk")
+    set_symbols("none")
+    if not is_os("windows") then
+        set_strip("all")
+    end
     if is_os("windows") then
         add_cxxflags("/GR-", {force = true})
+        add_ldflags("/DEBUG:NONE", {force = true})
     else
         add_cxxflags(
             "-fno-rtti",

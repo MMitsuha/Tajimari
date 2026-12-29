@@ -609,6 +609,9 @@ public:
         if (memory_protected_ &&
             ((crc_check_counter_.fetch_add(1, std::memory_order_relaxed) & 1023U) == 1023U)) {
             if (!verify_runtime_image_crc(/*check_file=*/false)) {
+#ifndef TAJIMARI_STUB_BUILD
+                std::cerr << "Tajimari runtime error: live memory CRC mismatch\n";
+#endif
                 std::_Exit(1);
             }
         }
@@ -634,9 +637,12 @@ public:
                 caller_rsp = registers[4];
                 registers[4] = caller_rsp - 8;
             }
+            const size_t init_count = std::min<size_t>(
+                registers.size(), target_program->register_count);
             const uint64_t result = vm::execute_from(
-                *target_program, entry_pc, registers, nullptr, budget, this,
-                &callee_registers, &used_steps);
+                *target_program, entry_pc,
+                std::span<const uint64_t>(registers.data(), init_count),
+                nullptr, budget, this, &callee_registers, &used_steps);
             consume_step_budget(used_steps);
             propagate_guest_registers(registers, callee_registers);
             if (caller_rsp != 0) {
@@ -1430,7 +1436,10 @@ void dispatch_callback(CallbackTarget* target, CallbackSavedState* saved) {
 // remain valid throughout process shutdown.
 
 struct RuntimeCrcRegion {
-    uint64_t address = 0;
+    // Stored XOR-masked with `SdkRuntimeState::crc_addr_mask` so neither
+    // heap scanners nor callback-pointer scanners see plaintext target code
+    // addresses inside the CRC watch table.
+    uint64_t address_obf = 0;
     uint64_t size = 0;
     uint64_t fnv64 = 0;
 };
@@ -1457,6 +1466,7 @@ struct SdkRuntimeState {
     std::string self_file_path;
     uint64_t self_file_fnv64 = 0;
     bool has_self_file_crc = false;
+    uint64_t crc_addr_mask = 0;
     std::vector<RuntimeCrcRegion> memory_crc_regions;
 };
 
@@ -1495,6 +1505,7 @@ bool verify_runtime_image_crc(bool check_file) {
     std::vector<RuntimeCrcRegion> regions;
     std::string file_path;
     uint64_t expected_file_fnv = 0;
+    uint64_t addr_mask = 0;
     bool has_file_crc = false;
     {
         SdkRuntimeState& state = sdk_runtime_state();
@@ -1502,12 +1513,14 @@ bool verify_runtime_image_crc(bool check_file) {
         regions = state.memory_crc_regions;
         file_path = state.self_file_path;
         expected_file_fnv = state.self_file_fnv64;
+        addr_mask = state.crc_addr_mask;
         has_file_crc = state.has_self_file_crc;
     }
     for (const RuntimeCrcRegion& r : regions) {
         if (r.size == 0) continue;
         bool ok = false;
-        const uint64_t live = hash_live_memory_fnv64(r.address, r.size, &ok);
+        const uint64_t addr = r.address_obf ^ addr_mask;
+        const uint64_t live = hash_live_memory_fnv64(addr, r.size, &ok);
         if (!ok || live != r.fnv64) {
             return false;
         }
@@ -1529,6 +1542,7 @@ void snapshot_runtime_crc(
     const binary::BinaryInfo& info, uint64_t host_base,
     void* mutated_buf, size_t mutated_size,
     const std::vector<std::pair<void*, size_t>>& import_pages) {
+    const uint64_t mask = random_u64() | 0xA500000000000001ULL;
     std::vector<RuntimeCrcRegion> regions;
     for (const binary::Section& sec : info.sections) {
         if (!sec.executable || sec.size == 0 || sec.address < info.image_base) {
@@ -1540,7 +1554,7 @@ void snapshot_runtime_crc(
         bool ok = false;
         const uint64_t digest = hash_live_memory_fnv64(addr, sec.size, &ok);
         if (ok) {
-            regions.push_back(RuntimeCrcRegion{addr, sec.size, digest});
+            regions.push_back(RuntimeCrcRegion{addr ^ mask, sec.size, digest});
         }
     }
     if (mutated_buf != nullptr && mutated_size > 0) {
@@ -1548,7 +1562,7 @@ void snapshot_runtime_crc(
         bool ok = false;
         const uint64_t digest = hash_live_memory_fnv64(addr, mutated_size, &ok);
         if (ok) {
-            regions.push_back(RuntimeCrcRegion{addr, mutated_size, digest});
+            regions.push_back(RuntimeCrcRegion{addr ^ mask, mutated_size, digest});
         }
     }
     for (const auto& [ptr, sz] : import_pages) {
@@ -1557,11 +1571,12 @@ void snapshot_runtime_crc(
         bool ok = false;
         const uint64_t digest = hash_live_memory_fnv64(addr, sz, &ok);
         if (ok) {
-            regions.push_back(RuntimeCrcRegion{addr, sz, digest});
+            regions.push_back(RuntimeCrcRegion{addr ^ mask, sz, digest});
         }
     }
     SdkRuntimeState& state = sdk_runtime_state();
     std::lock_guard<std::mutex> lock(state.mutex);
+    state.crc_addr_mask = mask;
     state.memory_crc_regions = std::move(regions);
 }
 
