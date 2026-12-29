@@ -58,6 +58,10 @@ bool base64url_decode(std::string_view text, std::vector<uint8_t>& out) {
             out.push_back(static_cast<uint8_t>((buffer >> bits) & 0xFF));
         }
     }
+    // Reject non-canonical trailing non-zero padding bits (RFC 4648 §3.5).
+    if (bits >= 6 || (bits > 0 && (buffer & ((1 << bits) - 1)) != 0)) {
+        return false;
+    }
     return true;
 }
 

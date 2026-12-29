@@ -61,6 +61,7 @@ target("tajimari_stub")
         )
     end
     if is_os("linux") then
+        add_cxxflags("-fno-gnu-unique", {force = true})
         add_ldflags("-Wl,--export-dynamic-symbol=rt_svc_dispatch", "-Wl,--gc-sections", {force = true})
     end
 

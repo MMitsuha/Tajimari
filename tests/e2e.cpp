@@ -848,16 +848,34 @@ void test_pack_modes_and_inspect(TestContext& context) {
                                                          : static_cast<char>(c);
                        });
         const char* leaked = nullptr;
-        if (contains(neutral_lower, "tajimari")) leaked = "tajimari";
-        else if (contains(neutral_raw, "TJMR")) leaked = "TJMR";
-        else if (contains(neutral_raw, "TJHWID")) leaked = "TJHWID";
-        else if (contains(neutral_raw, "PushImm")) leaked = "PushImm";
-        else if (contains(neutral_raw, "expand 32-byte k")) leaked = "expand 32-byte k";
-        else if (contains(neutral_raw, "HostNativeBridge")) leaked = "HostNativeBridge";
-        else if (contains(neutral_raw, "NativeHandlerTable")) leaked = "NativeHandlerTable";
+        size_t leak_pos = std::string::npos;
+        auto probe_leak = [&](const std::string& hay, const char* needle) {
+            if (leaked != nullptr) return;
+            size_t pos = hay.find(needle);
+            if (pos != std::string::npos) {
+                leaked = needle;
+                leak_pos = pos;
+            }
+        };
+        probe_leak(neutral_lower, "tajimari");
+        probe_leak(neutral_raw, "TJMR");
+        probe_leak(neutral_raw, "TJHWID");
+        probe_leak(neutral_raw, "PushImm");
+        probe_leak(neutral_raw, "expand 32-byte k");
+        probe_leak(neutral_raw, "HostNativeBridge");
+        probe_leak(neutral_raw, "NativeHandlerTable");
+        std::string leak_ctx;
+        if (leaked != nullptr && leak_pos != std::string::npos) {
+            size_t lo = leak_pos > 16 ? leak_pos - 16 : 0;
+            size_t hi = std::min(neutral_raw.size(), leak_pos + 32);
+            for (size_t k = lo; k < hi; ++k) {
+                unsigned char ch = static_cast<unsigned char>(neutral_raw[k]);
+                leak_ctx.push_back((ch >= 32 && ch < 127) ? static_cast<char>(ch) : '.');
+            }
+        }
         check(leaked == nullptr,
               std::string("default tajimari_stub output hides tool brand, magic, RTTI, and VM mnemonics (leaked: ") +
-                  (leaked ? leaked : "") + ")");
+                  (leaked ? leaked : "") + " @" + std::to_string(leak_pos) + " [" + leak_ctx + "])");
     }
 
     // Seed determinism.
@@ -1550,7 +1568,10 @@ void test_sdk_comprehensive_licensing_and_vfiles(TestContext& context) {
         return trim_newlines(r.out);
     };
     auto tamper_tail = [](std::string s) {
-        s.back() = (s.back() == 'A') ? 'B' : 'A';
+        // Mutate the penultimate base64url char (always carries real payload/sig bits,
+        // never trailing padding bits).
+        const size_t idx = s.size() >= 2 ? s.size() - 2 : s.size() - 1;
+        s[idx] = (s[idx] == 'A') ? 'B' : 'A';
         return s;
     };
 

@@ -104,6 +104,7 @@ std::vector<uint8_t> create_pack(std::span<const uint8_t> shell,
     }
 
     Footer footer;
+    footer.magic = PACK_MAGIC;
     const std::pair<bool, uint16_t> flag_entries[] = {
         {compressed_flag, FLAG_COMPRESSED},
         {options.anti_debug, FLAG_ANTI_DEBUG},

@@ -7,7 +7,7 @@
 #if defined(_MSC_VER)
 #define NOINLINE __declspec(noinline)
 #else
-#define NOINLINE __attribute__((noinline))
+#define NOINLINE __attribute__((noinline, visibility("default")))
 #endif
 
 extern "C" NOINLINE uint64_t locked_secret_compute(uint64_t seed, int rounds) {

@@ -3593,11 +3593,16 @@ std::vector<FunctionInfo> discover_functions(std::span<const uint8_t> target,
 
     const uint64_t primary_entry =
         info.main_entry_point != 0 ? info.main_entry_point : info.entry_point;
+    const bool has_separate_elf_start =
+        info.format == binary::Format::ELF &&
+        info.entry_point != 0 && info.entry_point != primary_entry;
     if (primary_entry != 0) {
         add_candidate(primary_entry, "", 0, true, false, false);
     }
     if (info.entry_point != 0 && info.entry_point != primary_entry) {
-        add_candidate(info.entry_point, "", 0, false, false, false);
+        add_candidate(info.entry_point,
+                      has_separate_elf_start ? "_start" : "",
+                      0, false, false, false);
     }
 
     for (const binary::FunctionSymbol& sym : info.functions) {
@@ -3615,8 +3620,40 @@ std::vector<FunctionInfo> discover_functions(std::span<const uint8_t> target,
     for (uint64_t addr : info.function_addresses) {
         add_candidate(addr, "", 0, addr == primary_entry, false, false);
     }
+
+    std::vector<uint64_t> crt_entry_addrs;
+    if (has_separate_elf_start) {
+        crt_entry_addrs.push_back(info.entry_point);
+    }
     for (uint64_t init_off : init_function_offsets(target, info)) {
-        add_candidate(info.image_base + init_off, "", 0, false, true, false);
+        const uint64_t va = info.image_base + init_off;
+        add_candidate(va, "", 0, false, true, false);
+        crt_entry_addrs.push_back(va);
+    }
+    if (info.format == binary::Format::ELF) {
+        const uint64_t stride = info.is_64 ? 8U : 4U;
+        for (const binary::Section& sec : info.sections) {
+            if (sec.name != ".fini_array" && sec.name != ".dtors") continue;
+            if (sec.file_size < stride || sec.file_offset > target.size() ||
+                sec.file_size > target.size() - sec.file_offset) {
+                continue;
+            }
+            for (uint64_t pos = 0; pos + stride <= sec.file_size; pos += stride) {
+                const size_t at = static_cast<size_t>(sec.file_offset + pos);
+                const uint64_t val =
+                    info.is_64 ? read_u64(target, at, "ELF fini_array")
+                               : static_cast<uint64_t>(
+                                     read_u32(target, at, "ELF fini_array"));
+                if (val == 0 || val == ~uint64_t{0} ||
+                    (!info.is_64 && val == 0xFFFFFFFFULL)) {
+                    continue;
+                }
+                const uint64_t va =
+                    val >= info.image_base ? val : (info.image_base + val);
+                add_candidate(va, "", 0, false, true, false);
+                crt_entry_addrs.push_back(va);
+            }
+        }
     }
 
     // On ARM64, fixed 4-byte instruction alignment lets us also discover
@@ -3643,6 +3680,54 @@ std::vector<FunctionInfo> discover_functions(std::span<const uint8_t> target,
             }
         }
     } else if (info.architecture == binary::Architecture::X86_64 && info.is_64) {
+        // Compute approximate [start, end) ranges for CRT stubs (_start,
+        // .init_array, .fini_array) so direct CALLs inside CRT glue (such as
+        // __do_global_dtors_aux -> deregister_tm_clones) are not surfaced as
+        // user helper functions in stripped ELFs.
+        std::vector<uint64_t> known_addrs;
+        known_addrs.reserve(map.size());
+        for (const auto& [addr, _] : map) {
+            known_addrs.push_back(addr);
+        }
+        std::sort(known_addrs.begin(), known_addrs.end());
+
+        std::vector<std::pair<uint64_t, uint64_t>> crt_ranges;
+        for (uint64_t crt_va : crt_entry_addrs) {
+            const binary::Section* csec = find_section(crt_va);
+            if (csec == nullptr || csec->file_offset > target.size() ||
+                csec->file_size > target.size() - csec->file_offset) {
+                continue;
+            }
+            const size_t cbase = static_cast<size_t>(csec->file_offset);
+            const size_t clen = static_cast<size_t>(csec->file_size);
+            const size_t start_off = static_cast<size_t>(crt_va - csec->address);
+            uint64_t end_va = std::min<uint64_t>(
+                csec->address + clen, crt_va + 128ULL);
+            auto next_it = std::upper_bound(known_addrs.begin(),
+                                            known_addrs.end(), crt_va);
+            if (next_it != known_addrs.end() && *next_it < end_va) {
+                end_va = *next_it;
+            }
+            const size_t limit_off = static_cast<size_t>(end_va - csec->address);
+            for (size_t k = (start_off + 16U) & ~size_t{15};
+                 k + 4 <= limit_off; k += 16) {
+                if (target[cbase + k] == 0xF3U &&
+                    target[cbase + k + 1] == 0x0FU &&
+                    target[cbase + k + 2] == 0x1EU &&
+                    target[cbase + k + 3] == 0xFAU) {
+                    end_va = csec->address + k;
+                    break;
+                }
+            }
+            crt_ranges.emplace_back(crt_va, end_va);
+        }
+        auto in_crt_range = [&](uint64_t addr) -> bool {
+            for (const auto& [lo, hi] : crt_ranges) {
+                if (addr >= lo && addr < hi) return true;
+            }
+            return false;
+        };
+
         // On stripped x86-64 ELF/PE binaries, discover internal helper
         // functions targeted by direct CALL rel32 (0xE8) that land on aligned
         // standard function prologues.
@@ -3655,6 +3740,7 @@ std::vector<FunctionInfo> discover_functions(std::span<const uint8_t> target,
             const size_t len = static_cast<size_t>(sec->file_size);
             for (size_t off = 0; off + 5 <= len; ++off) {
                 if (target[base + off] != 0xE8U) continue;
+                if (in_crt_range(sec->address + off)) continue;
                 int32_t rel = 0;
                 std::memcpy(&rel, target.data() + base + off + 1, 4);
                 const int64_t dest_signed =
@@ -3688,7 +3774,8 @@ std::vector<FunctionInfo> discover_functions(std::span<const uint8_t> target,
                                   (b0 == 0x48 && b1 == 0x81 && b2 == 0xEC) ||
                                   (b0 == 0x48 && b1 == 0x89) ||
                                   (b0 == 0x48 && b1 == 0x8D) ||
-                                  (b0 == 0x89 || b0 == 0x31 || b0 == 0xB8)));
+                                  (b0 == 0x89 || b0 == 0x31 || b0 == 0xB8 ||
+                                   b0 == 0x83 || b0 == 0x85 || b0 == 0x39)));
                 if (looks_prologue) {
                     add_candidate(dest, "", 0, dest == primary_entry,
                                   false, false);
@@ -3726,6 +3813,8 @@ std::vector<FunctionInfo> discover_functions(std::span<const uint8_t> target,
         }
         if (size == 0) continue;
 
+        const bool is_elf_start =
+            has_separate_elf_start && c.address == info.entry_point;
         FunctionInfo fn;
         fn.name = !c.name.empty()
                       ? c.name
@@ -3739,7 +3828,7 @@ std::vector<FunctionInfo> discover_functions(std::span<const uint8_t> target,
         fn.is_entry = c.is_entry;
         fn.is_initializer = c.is_initializer;
         fn.is_exported = c.is_exported;
-        fn.can_hook_native = (min_hook > 0 && size >= min_hook);
+        fn.can_hook_native = (!is_elf_start && min_hook > 0 && size >= min_hook);
         result.push_back(std::move(fn));
     }
     return result;

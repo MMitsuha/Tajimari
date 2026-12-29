@@ -25,7 +25,7 @@ constexpr uint16_t FLAG_STRING_PROTECTED = 1U << 10;
 constexpr uint16_t FLAG_RESOURCE_PROTECTED = 1U << 11;
 
 struct Footer {
-    uint32_t magic = PACK_MAGIC;
+    uint32_t magic = 0;
     uint16_t version = PACK_VERSION;
     uint16_t flags = 0;
     uint64_t payload_offset = 0;
