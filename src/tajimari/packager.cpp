@@ -319,8 +319,15 @@ PackResult pack_executable(const PackRequest& request,
             resolve_function_rules(target, info, request);
         if (rules.empty()) {
             const auto all_fns = targetvm::discover_functions(target, info);
+            auto is_crt_helper = [](const std::string& name) {
+                return name == "_start" || name == "deregister_tm_clones" ||
+                       name == "register_tm_clones" ||
+                       name == "__do_global_dtors_aux" ||
+                       name == "frame_dummy" || name == "_init" ||
+                       name == "_fini";
+            };
             for (const targetvm::FunctionInfo& fn : all_fns) {
-                if (fn.size >= 8 && !fn.is_initializer) {
+                if (fn.size >= 8 && !fn.is_initializer && !is_crt_helper(fn.name)) {
                     rules.push_back(targetvm::FunctionRule{
                         fn.address, targetvm::ProtectionMode::Mutation, false});
                 }

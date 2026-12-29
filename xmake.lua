@@ -41,10 +41,12 @@ target("tajimari_stub")
     set_kind("binary")
     add_files("src/stub_main.cpp")
     add_files(table.unpack(runtime_sources))
-    add_defines("TAJIMARI_STUB_BUILD")
+    add_defines("TAJIMARI_STUB_BUILD", "NDEBUG")
     add_includedirs("src", "sdk")
-    -- Declarative symbols/strip prevent mode.debug from adding -g/-Zi/-debug
+    -- Declarative optimize/symbols/strip prevent mode.debug from adding
+    -- -O0/-g/-Zi/-debug or libstdc++ assertion __PRETTY_FUNCTION__ strings
     -- and ensure the stub binary ships with no symbol table or PDB path.
+    set_optimize("fastest")
     set_symbols("hidden")
     set_strip("all")
     if is_os("windows") then
@@ -61,7 +63,7 @@ target("tajimari_stub")
         )
     end
     if is_os("linux") then
-        add_cxxflags("-fno-gnu-unique", {force = true})
+        add_cxxflags("-fno-gnu-unique", "-U_GLIBCXX_ASSERTIONS", {force = true})
         add_ldflags("-Wl,--export-dynamic-symbol=rt_svc_dispatch", "-Wl,--gc-sections", {force = true})
     end
 
