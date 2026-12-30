@@ -9366,9 +9366,12 @@ Translation translate_x86_entry(
                 if (info.format == binary::Format::PE) {
                     // On MSVC PE64, INT3 (0xCC) pads between functions (including
                     // small leaf functions absent from .pdata). Skip contiguous
-                    // 0xCC padding rather than jumping past unindexed leaf funcs.
-                    uint64_t p = pc;
-                    while (p < next_boundary &&
+                    // 0xCC padding rather than jumping past unindexed leaf funcs,
+                    // always advancing past `decoded.next_pc` for strict progress
+                    // even on prefixed INT3 sequences (e.g. `66 CC` / `48 CC`).
+                    uint64_t p = std::min(range.second,
+                                          std::max(pc + 1, decoded.next_pc));
+                    while (p < next_boundary && p < range.second &&
                            target[address_to_file_offset(target, info, p, 1)] == 0xCC) {
                         ++p;
                     }

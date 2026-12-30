@@ -993,6 +993,13 @@ InPlaceResult inject_pe64(
                 if (orig_rf.end_rva <= fn_orig_begin || orig_rf.begin_rva >= fn_orig_end) {
                     continue;
                 }
+                if (exact_offsets &&
+                    (orig_rf.begin_rva < fn_orig_begin || orig_rf.end_rva > fn_orig_end)) {
+                    continue;
+                }
+                if (!exact_offsets && orig_rf.begin_rva != fn_orig_begin) {
+                    continue;
+                }
                 const auto u_rva_opt = resolve_unwind(orig_rf.unwind_rva);
                 if (!u_rva_opt.has_value()) continue;
                 const uint32_t orig_u_rva = *u_rva_opt;
