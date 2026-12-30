@@ -7,6 +7,7 @@
 #include <iostream>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -26,6 +27,16 @@
 namespace tajimari::cli {
 
 namespace {
+
+std::filesystem::path utf8_to_path(std::string_view utf8) {
+    return std::filesystem::path(std::u8string_view(
+        reinterpret_cast<const char8_t*>(utf8.data()), utf8.size()));
+}
+
+std::string path_to_utf8(const std::filesystem::path& path) {
+    const std::u8string u8 = path.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
 
 void print_usage() {
     std::cout <<
@@ -533,13 +544,13 @@ int command_vm_assemble(const std::vector<std::string>& args) {
     }
 
     if (output.empty()) {
-        const std::filesystem::path path(script_path);
+        const std::filesystem::path path = utf8_to_path(script_path);
         std::filesystem::path target = path;
         target.replace_extension(".tvm");
         if (target.filename() == path.filename()) {
-            target = std::filesystem::path(script_path + ".tvm");
+            target = utf8_to_path(script_path + ".tvm");
         }
-        output = target.string();
+        output = path_to_utf8(target);
     }
 
     const std::vector<uint8_t> script_bytes = platform::read_file(script_path);

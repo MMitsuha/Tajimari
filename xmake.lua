@@ -5,7 +5,8 @@ set_languages("c++20")
 set_warnings("all")
 
 if is_os("windows") then
-    add_defines("WIN32_LEAN_AND_MEAN", "NOMINMAX")
+    add_defines("WIN32_LEAN_AND_MEAN", "NOMINMAX", "_CRT_SECURE_NO_WARNINGS")
+    add_cxxflags("/utf-8", {tools = {"cl", "clang_cl"}})
 end
 
 local runtime_sources = {

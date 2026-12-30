@@ -8,6 +8,9 @@
 
 namespace tajimari::platform {
 
+// Returns process command-line arguments encoded as UTF-8.
+std::vector<std::string> command_line_arguments(int argc, char** argv);
+
 // Returns the canonical path of the currently running executable.
 std::string executable_path(const std::string& fallback);
 
@@ -26,9 +29,10 @@ struct LoadedImage {
 };
 
 LoadedImage load_image(const std::string& path, uint64_t target_image_base);
-// Linux fileless loader via memfd_create + /proc/self/fd/<fd> (zero plaintext
-// temp file on disk). Returns empty handle on non-Linux platforms or if
-// memfd_create is unavailable so the caller can fall back to load_image().
+// Loads an executable image directly from memory (zero plaintext temp file on
+// disk): on Windows uses the manual PE64 mapper; on Linux uses memfd_create +
+// /proc/self/fd/<fd>. Returns an empty handle when unsupported or unavailable
+// so the caller can fall back to load_image().
 LoadedImage load_image_from_memory(std::span<const uint8_t> image_bytes,
                                    uint64_t target_image_base);
 void unload_image(LoadedImage& image);
@@ -73,8 +77,9 @@ bool query_memory_region(const void* address, MemoryRegionInfo* region);
 // instrumented out-of-bounds read; used by the structure scanner.
 size_t safe_read_memory(const void* source, void* destination, size_t size);
 
-// Returns the host thread-local storage base address used to emulate x86-64
-// segment-override accesses (for example `fs:[0x28]` stack canaries).
+// Returns the host thread-local storage / TEB base address used to emulate
+// x86-64 segment-override accesses (for example Linux `fs:[0x28]` stack
+// canaries and Windows x64 `gs:[offset]` TEB accesses).
 uint64_t thread_local_base();
 
 // Temporarily grants write access to the pages covering [address, address+size)

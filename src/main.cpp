@@ -10,15 +10,12 @@
 
 int main(int argc, char** argv) {
     try {
-        const std::string fallback = (argc > 0 && argv[0]) ? argv[0] : "";
+        const std::vector<std::string> arguments =
+            tajimari::platform::command_line_arguments(argc, argv);
+        const std::string fallback =
+            arguments.empty() ? std::string{} : arguments[0];
         const std::string self_path = tajimari::platform::executable_path(fallback);
         const std::vector<uint8_t> self_image = tajimari::platform::read_file(self_path);
-
-        std::vector<std::string> arguments;
-        arguments.reserve(argc > 0 ? static_cast<size_t>(argc) : 0);
-        for (int i = 0; i < argc; ++i) {
-            arguments.emplace_back(argv[i] ? argv[i] : "");
-        }
 
         // A protected file is the Tajimari executable image itself followed by
         // an archive footer. When launched, it acts as the shell.

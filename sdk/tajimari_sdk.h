@@ -14,7 +14,13 @@
 #define TAJIMARI_SDK_SECTION \
     __attribute__((section("__TEXT,__tajimari_sdk,regular,pure_instructions"), used, noinline))
 #elif defined(_WIN32)
-#define TAJIMARI_SDK_SECTION
+#if defined(_MSC_VER)
+#pragma section(".tjsdk", read, execute)
+#define TAJIMARI_SDK_SECTION __declspec(code_seg(".tjsdk")) __declspec(noinline)
+#else
+#define TAJIMARI_SDK_SECTION \
+    __attribute__((section(".tjsdk"), used, noinline))
+#endif
 #else
 #define TAJIMARI_SDK_SECTION \
     __attribute__((section(".tajimari_sdk"), used, noinline))
