@@ -12,7 +12,7 @@
 #include "tajimari_sdk.h"
 
 #if defined(_MSC_VER)
-#define NOINLINE __declspec(noinline)
+#define NOINLINE __declspec(noinline) __declspec(dllexport)
 #else
 #define NOINLINE __attribute__((noinline, visibility("default")))
 #endif

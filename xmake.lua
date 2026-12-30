@@ -51,6 +51,7 @@ target("tajimari_stub")
     set_symbols("hidden")
     set_strip("all")
     if is_os("windows") then
+        set_runtimes("MD")
         add_cxxflags("/GR-", {force = true})
         add_ldflags("/DEBUG:NONE", "/INCREMENTAL:NO", {force = true})
     else

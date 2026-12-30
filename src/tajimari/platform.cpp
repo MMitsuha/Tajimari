@@ -189,6 +189,7 @@ struct ThreadTlsState {
     void* original_tls = nullptr;
     void** custom_tls = nullptr;
     size_t active_slots = 0;
+    std::vector<void*> owned_blocks;
 };
 
 struct MappedPeRecord {
@@ -197,6 +198,8 @@ struct MappedPeRecord {
     PRUNTIME_FUNCTION function_table = nullptr;
     std::vector<HMODULE> imported_modules;
     void* tls_block = nullptr;
+    std::vector<uint8_t> tls_template;
+    size_t tls_total_size = 0;
     uint32_t tls_slot = 0;
     DWORD tls_owner_tid = 0;
     bool has_tls_slot = false;
@@ -226,6 +229,11 @@ void NTAPI fls_tls_cleanup_callback(PVOID fls_data) {
             write_gs_qword(0x58, reinterpret_cast<uint64_t>(tls_state->original_tls));
         }
         VirtualFree(tls_state->custom_tls, 0, MEM_RELEASE);
+    }
+    for (void* blk : tls_state->owned_blocks) {
+        if (blk != nullptr) {
+            VirtualFree(blk, 0, MEM_RELEASE);
+        }
     }
     delete tls_state;
 }
@@ -352,6 +360,97 @@ bool allocate_manual_tls_slot(void* tls_block, uint32_t* slot_out) {
     ++tls_state->active_slots;
     *slot_out = chosen;
     return true;
+}
+
+void ensure_mapped_pe_tls_for_current_thread() {
+    MappedPeState& state = mapped_pe_state();
+    if (state.range_count.load(std::memory_order_acquire) == 0) {
+        return;
+    }
+    struct TlsSlotDesc {
+        uint32_t slot = 0;
+        std::vector<uint8_t> template_bytes;
+        size_t total_size = 0;
+    };
+    std::vector<TlsSlotDesc> active;
+    DWORD fls_idx = FLS_OUT_OF_INDEXES;
+    AcquireSRWLockShared(&state.lock);
+    fls_idx = state.fls_index;
+    for (const auto& [handle, rec] : state.records) {
+        (void)handle;
+        if (rec.has_tls_slot && rec.tls_total_size > 0 &&
+            rec.tls_slot >= kReservedHostTlsSlots &&
+            rec.tls_slot < kCustomTlsTotalSlots) {
+            active.push_back(TlsSlotDesc{rec.tls_slot, rec.tls_template,
+                                         rec.tls_total_size});
+        }
+    }
+    ReleaseSRWLockShared(&state.lock);
+    if (active.empty() || fls_idx == FLS_OUT_OF_INDEXES) {
+        return;
+    }
+    auto* tls_state = static_cast<ThreadTlsState*>(FlsGetValue(fls_idx));
+    if (tls_state != nullptr && tls_state->custom_tls != nullptr) {
+        bool all_ready = true;
+        for (const TlsSlotDesc& d : active) {
+            if (tls_state->custom_tls[d.slot] == nullptr) {
+                all_ready = false;
+                break;
+            }
+        }
+        if (all_ready) {
+            return;
+        }
+    } else {
+        void** custom_tls = static_cast<void**>(VirtualAlloc(
+            nullptr, kCustomTlsTotalSlots * sizeof(void*),
+            MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        if (custom_tls == nullptr) {
+            return;
+        }
+        void* orig_tls = reinterpret_cast<void*>(read_gs_qword(0x58));
+        if (orig_tls != nullptr) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(orig_tls, &mbi, sizeof(mbi)) != 0 &&
+                mbi.State == MEM_COMMIT) {
+                const uint64_t orig_addr = reinterpret_cast<uint64_t>(orig_tls);
+                const uint64_t region_end =
+                    reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize;
+                if (region_end > orig_addr) {
+                    const size_t copy_bytes = std::min<size_t>(
+                        kReservedHostTlsSlots * sizeof(void*),
+                        static_cast<size_t>(region_end - orig_addr));
+                    std::memcpy(custom_tls, orig_tls, copy_bytes);
+                }
+            }
+        }
+        tls_state = new ThreadTlsState();
+        tls_state->original_tls = orig_tls;
+        tls_state->custom_tls = custom_tls;
+        if (!FlsSetValue(fls_idx, tls_state)) {
+            VirtualFree(custom_tls, 0, MEM_RELEASE);
+            delete tls_state;
+            return;
+        }
+        write_gs_qword(0x58, reinterpret_cast<uint64_t>(custom_tls));
+    }
+    for (const TlsSlotDesc& d : active) {
+        if (tls_state->custom_tls[d.slot] != nullptr) {
+            continue;
+        }
+        void* blk = VirtualAlloc(nullptr, d.total_size,
+                                 MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (blk == nullptr) {
+            continue;
+        }
+        if (!d.template_bytes.empty()) {
+            const size_t copy_n = std::min(d.template_bytes.size(), d.total_size);
+            std::memcpy(blk, d.template_bytes.data(), copy_n);
+        }
+        tls_state->custom_tls[d.slot] = blk;
+        tls_state->owned_blocks.push_back(blk);
+        ++tls_state->active_slots;
+    }
 }
 
 void release_manual_tls_slot(uint32_t slot, DWORD owner_tid) {
@@ -487,6 +586,8 @@ LoadedImage map_pe64_from_memory(std::span<const uint8_t> raw) {
         const std::span<const uint8_t> mapped_view(dst, img_size);
         std::vector<HMODULE> imported_modules;
         void* tls_block = nullptr;
+        std::vector<uint8_t> tls_template;
+        size_t tls_total_size = 0;
         uint32_t tls_slot = 0;
         DWORD tls_owner_tid = 0;
         bool has_tls_slot = false;
@@ -719,6 +820,12 @@ LoadedImage map_pe64_from_memory(std::span<const uint8_t> raw) {
                         if (allocate_manual_tls_slot(tls_block, &tls_slot)) {
                             has_tls_slot = true;
                             tls_owner_tid = GetCurrentThreadId();
+                            if (raw_tls_sz > 0) {
+                                const auto* src = reinterpret_cast<const uint8_t*>(
+                                    static_cast<uintptr_t>(start_va));
+                                tls_template.assign(src, src + raw_tls_sz);
+                            }
+                            tls_total_size = total_tls_sz;
                             std::memcpy(reinterpret_cast<void*>(
                                             static_cast<uintptr_t>(index_va)),
                                         &tls_slot, sizeof(tls_slot));
@@ -783,6 +890,8 @@ LoadedImage map_pe64_from_memory(std::span<const uint8_t> raw) {
             rec.function_table = registered_ft;
             rec.imported_modules = std::move(imported_modules);
             rec.tls_block = tls_block;
+            rec.tls_template = std::move(tls_template);
+            rec.tls_total_size = tls_total_size;
             rec.tls_slot = tls_slot;
             rec.tls_owner_tid = tls_owner_tid;
             rec.has_tls_slot = has_tls_slot;
@@ -1773,6 +1882,7 @@ bool query_memory_region(const void* address, MemoryRegionInfo* region) {
 
 uint64_t thread_local_base() {
 #if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+    ensure_mapped_pe_tls_for_current_thread();
     return read_gs_qword(0x30);
 #elif defined(__linux__) && defined(__x86_64__)
     uint64_t base = 0;

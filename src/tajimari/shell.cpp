@@ -835,6 +835,11 @@ public:
             patch_struct_callbacks(gp_args.data(), kCallbackArgCount,
                                    patch_guard.patches,
                                    patch_guard.write_scopes);
+#ifdef _WIN32
+            patch_stack_arg_callbacks(stack_pointer + 0x20, 64,
+                                      patch_guard.patches,
+                                      patch_guard.write_scopes);
+#endif
             if (void* native_stub = ensure_native_call_stub();
                 native_stub != nullptr) {
                 reinterpret_cast<void (*)(NativeCallFrame*)>(native_stub)(
@@ -1350,6 +1355,71 @@ private:
         }
     }
 
+#ifdef _WIN32
+    // On Windows x64 ABI, arguments 5+ live on the caller stack starting at
+    // [RSP + 0x20] (e.g. `bsearch(key, base, num, size, compare_fn)`).
+    // Temporarily redirect any virtualized function pointers in those stack
+    // slots to callback trampolines for the duration of the native call.
+    void patch_stack_arg_callbacks(
+        uint64_t stack_args_addr, size_t max_bytes,
+        std::vector<StructPatch>& patches,
+        std::vector<platform::MemoryWriteScope>& write_scopes) const {
+        if (bundle_ == nullptr || function_entries_ == nullptr ||
+            function_entries_->empty() || stack_args_addr == 0) {
+            return;
+        }
+        uint64_t available = 0;
+        const ActiveVmStack vm_stack = active_vm_stack();
+        if (vm_stack.end > vm_stack.base &&
+            stack_args_addr >= vm_stack.base &&
+            stack_args_addr < vm_stack.end) {
+            available = vm_stack.end - stack_args_addr;
+        } else if (!query_readable_span(stack_args_addr, true, true,
+                                        &available)) {
+            return;
+        }
+        const size_t scan_len =
+            static_cast<size_t>(std::min<uint64_t>(available, max_bytes)) &
+            ~size_t{7};
+        if (scan_len < sizeof(uint64_t)) return;
+        std::array<uint8_t, 64> buf{};
+        const size_t copied =
+            platform::safe_read_memory(
+                reinterpret_cast<const void*>(
+                    static_cast<uintptr_t>(stack_args_addr)),
+                buf.data(), std::min(scan_len, buf.size())) &
+            ~size_t{7};
+        auto* base = reinterpret_cast<uint8_t*>(
+            static_cast<uintptr_t>(stack_args_addr));
+        for (size_t off = 0; off + sizeof(uint64_t) <= copied;
+             off += sizeof(uint64_t)) {
+            uint64_t value = 0;
+            std::memcpy(&value, buf.data() + off, sizeof(value));
+            uint64_t stub_address = 0;
+            if (!lookup_stub_for_pointer(value, false, &stub_address,
+                                         /*entries_only=*/false)) {
+                continue;
+            }
+            uint8_t* slot = base + off;
+            if (std::any_of(patches.begin(), patches.end(),
+                            [&](const StructPatch& p) {
+                                return p.slot == slot;
+                            })) {
+                continue;
+            }
+            platform::MemoryWriteScope scope;
+            if (!platform::begin_memory_write(slot, sizeof(uint64_t), &scope)) {
+                continue;
+            }
+            if (scope.address != nullptr) {
+                write_scopes.push_back(scope);
+            }
+            std::memcpy(slot, &stub_address, sizeof(stub_address));
+            patches.push_back(StructPatch{slot, value, stub_address});
+        }
+    }
+#endif
+
     void restore_struct_callbacks(
         std::vector<StructPatch>& patches,
         std::vector<platform::MemoryWriteScope>& write_scopes) const {
@@ -1559,6 +1629,11 @@ struct RuntimeCrcRegion {
     uint64_t fnv64 = 0;
 };
 
+struct RuntimeCrcSnapshot {
+    uint64_t addr_mask = 0;
+    std::vector<RuntimeCrcRegion> regions;
+};
+
 struct SdkRuntimeState {
     std::mutex mutex;
     bool active = false;
@@ -1581,8 +1656,8 @@ struct SdkRuntimeState {
     std::string self_file_path;
     uint64_t self_file_fnv64 = 0;
     bool has_self_file_crc = false;
-    uint64_t crc_addr_mask = 0;
-    std::vector<RuntimeCrcRegion> memory_crc_regions;
+    std::atomic<const RuntimeCrcSnapshot*> live_crc_snapshot{nullptr};
+    std::vector<std::unique_ptr<RuntimeCrcSnapshot>> retired_crc_snapshots;
 };
 
 uint64_t hash_live_memory_fnv64(uint64_t address, uint64_t size, bool* ok_out) {
@@ -1617,37 +1692,43 @@ SdkRuntimeState& sdk_runtime_state() {
 }
 
 bool verify_runtime_image_crc(bool check_file) {
-    std::vector<RuntimeCrcRegion> regions;
-    std::string file_path;
-    uint64_t expected_file_fnv = 0;
-    uint64_t addr_mask = 0;
-    bool has_file_crc = false;
-    {
-        SdkRuntimeState& state = sdk_runtime_state();
-        std::lock_guard<std::mutex> lock(state.mutex);
-        regions = state.memory_crc_regions;
-        file_path = state.self_file_path;
-        expected_file_fnv = state.self_file_fnv64;
-        addr_mask = state.crc_addr_mask;
-        has_file_crc = state.has_self_file_crc;
-    }
-    for (const RuntimeCrcRegion& r : regions) {
-        if (r.size == 0) continue;
-        bool ok = false;
-        const uint64_t addr = r.address_obf ^ addr_mask;
-        const uint64_t live = hash_live_memory_fnv64(addr, r.size, &ok);
-        if (!ok || live != r.fnv64) {
-            return false;
-        }
-    }
-    if (check_file && has_file_crc && !file_path.empty()) {
-        try {
-            const std::vector<uint8_t> disk_bytes = platform::read_file(file_path);
-            if (fnv1a64(disk_bytes) != expected_file_fnv) {
+    SdkRuntimeState& state = sdk_runtime_state();
+    // Read the immutable memory CRC snapshot lock-free so periodic checks
+    // from HostNativeBridge::invoke() never acquire a mutex or copy STL
+    // containers while target code holds runtime/CRT locks.
+    const RuntimeCrcSnapshot* snap =
+        state.live_crc_snapshot.load(std::memory_order_acquire);
+    if (snap != nullptr) {
+        for (const RuntimeCrcRegion& r : snap->regions) {
+            if (r.size == 0) continue;
+            bool ok = false;
+            const uint64_t addr = r.address_obf ^ snap->addr_mask;
+            const uint64_t live = hash_live_memory_fnv64(addr, r.size, &ok);
+            if (!ok || live != r.fnv64) {
                 return false;
             }
-        } catch (...) {
-            // If file was unlinked or moved after exec, rely on live memory CRC.
+        }
+    }
+    if (check_file) {
+        std::string file_path;
+        uint64_t expected_file_fnv = 0;
+        bool has_file_crc = false;
+        {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            file_path = state.self_file_path;
+            expected_file_fnv = state.self_file_fnv64;
+            has_file_crc = state.has_self_file_crc;
+        }
+        if (has_file_crc && !file_path.empty()) {
+            try {
+                const std::vector<uint8_t> disk_bytes =
+                    platform::read_file(file_path);
+                if (fnv1a64(disk_bytes) != expected_file_fnv) {
+                    return false;
+                }
+            } catch (...) {
+                // If file was unlinked or moved after exec, rely on live memory CRC.
+            }
         }
     }
     return true;
@@ -1689,10 +1770,14 @@ void snapshot_runtime_crc(
             regions.push_back(RuntimeCrcRegion{addr ^ mask, sz, digest});
         }
     }
+    auto snapshot = std::make_unique<RuntimeCrcSnapshot>();
+    snapshot->addr_mask = mask;
+    snapshot->regions = std::move(regions);
+    const RuntimeCrcSnapshot* raw_snap = snapshot.get();
     SdkRuntimeState& state = sdk_runtime_state();
     std::lock_guard<std::mutex> lock(state.mutex);
-    state.crc_addr_mask = mask;
-    state.memory_crc_regions = std::move(regions);
+    state.retired_crc_snapshots.push_back(std::move(snapshot));
+    state.live_crc_snapshot.store(raw_snap, std::memory_order_release);
 }
 
 bool sdk_runtime_get_code_key(std::array<uint8_t, 32>* out) {
@@ -1740,7 +1825,7 @@ void configure_sdk_runtime(const runtime::Config& config,
     state.self_file_path = self_path;
     state.has_self_file_crc = !self_image.empty();
     state.self_file_fnv64 = self_image.empty() ? 0 : fnv1a64(self_image);
-    state.memory_crc_regions.clear();
+    state.live_crc_snapshot.store(nullptr, std::memory_order_release);
     for (const auto& [ptr, size] : state.decrypted_allocations) {
         zero_and_free(ptr, size);
     }
