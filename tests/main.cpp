@@ -2715,6 +2715,318 @@ void test_lock_revocation_symbols_project_and_injector() {
     }
 }
 
+void test_windows_pe64_pdb_x86_and_demangle() {
+    // 1. PE64 .pdata RUNTIME_FUNCTION + UNW_FLAG_CHAININFO parsing & merging.
+    {
+        std::vector<uint8_t> pe(0x1200, 0);
+        pe[0] = 'M';
+        pe[1] = 'Z';
+        set_u32(pe, 0x3C, 0x80);
+        set_u32(pe, 0x80, 0x00004550U);
+        const size_t nt = 0x80;
+        set_u16(pe, nt + 4, 0x8664);  // AMD64
+        set_u16(pe, nt + 6, 3);       // .text, .rdata, .pdata
+        set_u16(pe, nt + 20, 240);    // PE32+ optional header size
+        const size_t opt = nt + 24;
+        set_u16(pe, opt, 0x20B);
+        set_u32(pe, opt + 16, 0x1000);             // AddressOfEntryPoint
+        set_u64(pe, opt + 24, 0x140000000ULL);     // ImageBase
+        set_u32(pe, opt + 32, 0x1000);             // SectionAlignment
+        set_u32(pe, opt + 36, 0x200);              // FileAlignment
+        set_u32(pe, opt + 56, 0x4000);             // SizeOfImage
+        set_u32(pe, opt + 60, 0x400);              // SizeOfHeaders
+        set_u32(pe, opt + 108, 16);                // NumberOfRvaAndSizes
+        // DataDirectory[3] = Exception Directory (.pdata @ RVA 0x3000, 3 entries = 36 B)
+        set_u32(pe, opt + 112 + 3 * 8, 0x3000);
+        set_u32(pe, opt + 112 + 3 * 8 + 4, 36);
+
+        const size_t sec0 = opt + 240;
+        write_bytes(pe, sec0, ".text");
+        set_u32(pe, sec0 + 8, 0x400);
+        set_u32(pe, sec0 + 12, 0x1000);
+        set_u32(pe, sec0 + 16, 0x400);
+        set_u32(pe, sec0 + 20, 0x400);
+        set_u32(pe, sec0 + 36, 0x60000020U);
+
+        const size_t sec1 = sec0 + 40;
+        write_bytes(pe, sec1, ".rdata");
+        set_u32(pe, sec1 + 8, 0x400);
+        set_u32(pe, sec1 + 12, 0x2000);
+        set_u32(pe, sec1 + 16, 0x400);
+        set_u32(pe, sec1 + 20, 0x800);
+        set_u32(pe, sec1 + 36, 0x40000040U);
+
+        const size_t sec2 = sec1 + 40;
+        write_bytes(pe, sec2, ".pdata");
+        set_u32(pe, sec2 + 8, 0x200);
+        set_u32(pe, sec2 + 12, 0x3000);
+        set_u32(pe, sec2 + 16, 0x200);
+        set_u32(pe, sec2 + 20, 0xC00);
+        set_u32(pe, sec2 + 36, 0x40000040U);
+
+        // .rdata @ raw 0x800 (RVA 0x2000):
+        // UNWIND_INFO #0 @ RVA 0x2000 (v1, flags=0, prolog=4, codes=0)
+        pe[0x800] = 0x01;
+        pe[0x801] = 0x04;
+        // UNWIND_INFO #1 @ RVA 0x2010 (v1, UNW_FLAG_CHAININFO=0x04 -> byte0=0x21,
+        // prolog=0, codes=0, chained parent RF = {0x1000, 0x1040, 0x2000})
+        pe[0x810] = static_cast<uint8_t>(1U | (0x04U << 3));
+        set_u32(pe, 0x814, 0x1000);
+        set_u32(pe, 0x818, 0x1040);
+        set_u32(pe, 0x81C, 0x2000);
+        // UNWIND_INFO #2 @ RVA 0x2030 (v2 with 1 UWOP_EPILOG slot for injector test too)
+        pe[0x830] = 0x02;  // version 2, flags 0
+        pe[0x831] = 0x04;  // prolog_size = 4
+        pe[0x832] = 0x02;  // count_of_codes = 2 (1 UWOP_EPILOG + 1 UWOP_ALLOC_SMALL)
+        pe[0x833] = 0x00;
+        pe[0x834] = 0x04;  // epilog offset
+        pe[0x835] = 0x06;  // UWOP_EPILOG (op=6)
+        pe[0x836] = 0x04;  // prolog offset
+        pe[0x837] = 0x32;  // UWOP_ALLOC_SMALL (op=2, info=3)
+
+        // .pdata @ raw 0xC00 (RVA 0x3000):
+        // RF0: primary [0x1000, 0x1040) -> UW 0x2000
+        set_u32(pe, 0xC00, 0x1000);
+        set_u32(pe, 0xC04, 0x1040);
+        set_u32(pe, 0xC08, 0x2000);
+        // RF1: contiguous chained chunk [0x1040, 0x1070) -> UW 0x2010 (chains to 0x1000)
+        set_u32(pe, 0xC0C, 0x1040);
+        set_u32(pe, 0xC10, 0x1070);
+        set_u32(pe, 0xC14, 0x2010);
+        // RF2: independent primary [0x1100, 0x1120) -> UW 0x2030
+        set_u32(pe, 0xC18, 0x1100);
+        set_u32(pe, 0xC1C, 0x1120);
+        set_u32(pe, 0xC20, 0x2030);
+
+        auto info = tajimari::binary::parse_binary(pe);
+        check(info.functions.size() == 2,
+              "PE64 .pdata merges contiguous UNW_FLAG_CHAININFO chunk into root primary");
+        bool saw_merged = false;
+        bool saw_second = false;
+        for (const auto& f : info.functions) {
+            if (f.address == 0x140001000ULL && f.size == 0x70) saw_merged = true;
+            if (f.address == 0x140001100ULL && f.size == 0x20) saw_second = true;
+        }
+        check(saw_merged && saw_second,
+              "PE64 .pdata records exact merged 0x70 and independent 0x20 function sizes");
+
+        // 2. PE64 inject_pe64 .pdata preservation, v2 UWOP_EPILOG stripping, and GUARD_CF clear.
+        set_u16(pe, opt + 70, 0x4160U);  // DllCharacteristics with GUARD_CF (0x4000)
+        const uint8_t fn2_code[32] = {
+            0x48, 0x83, 0xEC, 0x28,        // sub rsp, 0x28 (4B prolog matching prolog_size=4)
+            0xB8, 0x2A, 0x00, 0x00, 0x00,  // mov eax, 42
+            0x01, 0xC8,                    // add eax, ecx
+            0x48, 0x83, 0xC4, 0x28,        // add rsp, 0x28
+            0xC3,                          // ret
+            0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+            0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        };
+        std::memcpy(pe.data() + 0x500, fn2_code, sizeof(fn2_code));  // RVA 0x1100 -> raw 0x500
+        auto pe_info2 = tajimari::binary::parse_binary(pe);
+        auto mf2 = tajimari::mutator::mutate_native_function(
+            pe, pe_info2, 0x140001100ULL, 32, 919);
+        auto inj2 = tajimari::injector::inject_mutated_functions(pe, pe_info2, {mf2}, 919, {});
+        const uint16_t dll_chars_after =
+            tajimari::read_u16(inj2.image, opt + 70, "dll chars after");
+        check((dll_chars_after & 0x4000U) == 0,
+              "inject_pe64 clears IMAGE_DLLCHARACTERISTICS_GUARD_CF");
+        const uint32_t new_pdata_rva =
+            tajimari::read_u32(inj2.image, opt + 136, "new pdata rva");
+        const uint32_t new_pdata_sz =
+            tajimari::read_u32(inj2.image, opt + 140, "new pdata sz");
+        const uint32_t tjm_rva = static_cast<uint32_t>(inj2.injected_va - 0x140000000ULL);
+        check(new_pdata_rva >= tjm_rva && new_pdata_sz == 48U,
+              "inject_pe64 rebuilds sorted combined .pdata (3 orig + 1 .tjm = 48 B)");
+        const size_t new_pdata_foff =
+            static_cast<size_t>(inj2.injected_file_offset + (new_pdata_rva - tjm_rva));
+        uint32_t prev_begin = 0;
+        bool saw_tjm_rf = false;
+        for (size_t k = 0; k < 4; ++k) {
+            const uint32_t b = tajimari::read_u32(inj2.image, new_pdata_foff + k * 12, "rf b");
+            const uint32_t e = tajimari::read_u32(inj2.image, new_pdata_foff + k * 12 + 4, "rf e");
+            const uint32_t u = tajimari::read_u32(inj2.image, new_pdata_foff + k * 12 + 8, "rf u");
+            check(b >= prev_begin && b < e, "rebuilt .pdata entries are sorted and valid");
+            prev_begin = b;
+            if (b >= tjm_rva) {
+                saw_tjm_rf = true;
+                check(u >= tjm_rva, "remapped .tjm UNWIND_INFO resides in .tjm");
+                const size_t uw_foff =
+                    static_cast<size_t>(inj2.injected_file_offset + (u - tjm_rva));
+                check((inj2.image[uw_foff] & 0x07U) == 1U && inj2.image[uw_foff + 2] == 1U,
+                      "remapped UNWIND_INFO converted to v1 with UWOP_EPILOG stripped");
+            }
+        }
+        check(saw_tjm_rf, "rebuilt .pdata includes relocated .tjm RUNTIME_FUNCTION");
+    }
+
+    // 3. PDB per-module DBI stream S_LPROC32 + S_GPROC32_ID parsing.
+    {
+        const std::string temp_dir = tajimari::platform::make_temp_directory();
+        struct TempGuard {
+            std::string dir;
+            ~TempGuard() {
+                std::error_code ec;
+                std::filesystem::remove_all(dir, ec);
+            }
+        } guard{temp_dir};
+
+        auto pe_info = tajimari::binary::parse_binary(make_pe_fixture());
+        constexpr uint32_t kBlk = 512;
+        std::vector<uint8_t> pdb(kBlk * 7, 0);
+        static constexpr char kMagic[32] = "Microsoft C/C++ MSF 7.00\r\n\x1a\x44\x53\0\0";
+        std::memcpy(pdb.data(), kMagic, 32);
+        set_u32(pdb, 32, kBlk);
+        set_u32(pdb, 40, 7);
+
+        // Stream 4: global S_PUB32 with mangled name at 0x401080 (size 0).
+        std::vector<uint8_t> s4;
+        const std::string pub_name = "?static_helper@@YAHXZ";
+        append_le<uint16_t>(s4, static_cast<uint16_t>(2 + 10 + pub_name.size() + 1));
+        append_le<uint16_t>(s4, 0x110EU);
+        append_le<uint32_t>(s4, 0);
+        append_le<uint32_t>(s4, 0x80);
+        append_le<uint16_t>(s4, 1);
+        for (char c : pub_name) s4.push_back(static_cast<uint8_t>(c));
+        s4.push_back(0);
+
+        // Stream 5: per-module CodeView stream (4B signature=4 + S_LPROC32 + S_GPROC32_ID).
+        std::vector<uint8_t> s5;
+        append_le<uint32_t>(s5, 4);  // CV_SIGNATURE_C13
+        auto append_proc32 = [&](uint16_t kind, uint32_t off, uint32_t len,
+                                 const std::string& name) {
+            append_le<uint16_t>(s5, static_cast<uint16_t>(2 + 35 + name.size() + 1));
+            append_le<uint16_t>(s5, kind);
+            const size_t body = s5.size();
+            s5.resize(body + 35, 0);
+            set_u32(s5, body + 12, len);
+            set_u32(s5, body + 28, off);
+            set_u16(s5, body + 32, 1);
+            for (char c : name) s5.push_back(static_cast<uint8_t>(c));
+            s5.push_back(0);
+        };
+        append_proc32(0x110FU, 0x80, 48, "static_helper");       // S_LPROC32
+        append_proc32(0x1147U, 0xC0, 64, "mod_gproc_id_func");   // S_GPROC32_ID
+
+        // Stream 3: DBI header (64 B) + 1 ModInfo entry pointing to stream 5.
+        std::vector<uint8_t> mod_info(64, 0);
+        set_u16(mod_info, 34, 5);  // module_sym_stream = 5
+        set_u32(mod_info, 36, static_cast<uint32_t>(s5.size()));
+        const std::string mod_name = "unit.obj";
+        for (char c : mod_name) mod_info.push_back(static_cast<uint8_t>(c));
+        mod_info.push_back(0);
+        for (char c : mod_name) mod_info.push_back(static_cast<uint8_t>(c));
+        mod_info.push_back(0);
+        while ((mod_info.size() & 3U) != 0) mod_info.push_back(0);
+
+        std::vector<uint8_t> s3(64, 0);
+        set_u16(s3, 20, 4);  // sym_record_stream = 4
+        set_u32(s3, 24, static_cast<uint32_t>(mod_info.size()));
+        s3.insert(s3.end(), mod_info.begin(), mod_info.end());
+
+        std::vector<uint8_t> dir;
+        append_le<uint32_t>(dir, 6);
+        append_le<uint32_t>(dir, 0);
+        append_le<uint32_t>(dir, 0);
+        append_le<uint32_t>(dir, 0);
+        append_le<uint32_t>(dir, static_cast<uint32_t>(s3.size()));
+        append_le<uint32_t>(dir, static_cast<uint32_t>(s4.size()));
+        append_le<uint32_t>(dir, static_cast<uint32_t>(s5.size()));
+        append_le<uint32_t>(dir, 4);  // stream 3 block
+        append_le<uint32_t>(dir, 5);  // stream 4 block
+        append_le<uint32_t>(dir, 6);  // stream 5 block
+
+        set_u32(pdb, 44, static_cast<uint32_t>(dir.size()));
+        set_u32(pdb, 52, 2);
+        set_u32(pdb, 2 * kBlk, 3);
+        std::memcpy(pdb.data() + 3 * kBlk, dir.data(), dir.size());
+        std::memcpy(pdb.data() + 4 * kBlk, s3.data(), s3.size());
+        std::memcpy(pdb.data() + 5 * kBlk, s4.data(), s4.size());
+        std::memcpy(pdb.data() + 6 * kBlk, s5.data(), s5.size());
+
+        const std::string pdb_path = (std::filesystem::path(temp_dir) / "mod_test.pdb").string();
+        tajimari::platform::write_file(pdb_path, pdb);
+        auto syms = tajimari::symbols::load_external_symbols(pdb_path, pe_info);
+        bool saw_static = false;
+        bool saw_gproc_id = false;
+        for (const auto& sym : syms) {
+            if (sym.address == 0x401080ULL && sym.name == "static_helper" && sym.size == 48) {
+                saw_static = true;
+            }
+            if (sym.address == 0x4010C0ULL && sym.name == "mod_gproc_id_func" && sym.size == 64) {
+                saw_gproc_id = true;
+            }
+        }
+        check(saw_static && saw_gproc_id,
+              "PDB module stream recovers S_LPROC32 (preferring clean name+size) and S_GPROC32_ID");
+    }
+
+    // 4. x86-64 CPUID, XGETBV, RDTSC/RDTSCP, INT 0x29, and GS: translation & execution.
+    {
+        // CPUID leaf 0: xor eax, eax; xor ecx, ecx; cpuid; ret
+        const std::vector<uint8_t> cpuid_code = {0x31, 0xC0, 0x31, 0xC9, 0x0F, 0xA2, 0xC3};
+        const uint64_t max_leaf = run_x86(cpuid_code);
+#if defined(__x86_64__) || defined(_M_X64)
+        check(max_leaf >= 1, "x86-64 CPUID leaf 0 returns valid max basic leaf");
+#else
+        check(max_leaf == 0, "x86-64 CPUID returns safe 0 fallback on non-x86 host");
+#endif
+
+        // XGETBV XCR0: xor ecx, ecx; xgetbv; ret
+        const std::vector<uint8_t> xgetbv_code = {0x31, 0xC9, 0x0F, 0x01, 0xD0, 0xC3};
+        const uint64_t xcr0 = run_x86(xgetbv_code);
+#if defined(__x86_64__) || defined(_M_X64)
+        check(xcr0 == 0 || (xcr0 & 1ULL) != 0,
+              "x86-64 XGETBV returns valid XCR0 mask (or 0 if OSXSAVE disabled)");
+#else
+        check(xcr0 == 0, "x86-64 XGETBV returns safe 0 fallback on non-x86 host");
+#endif
+
+        // RDTSC: rdtsc; shl rdx, 32; or rax, rdx; ret
+        const std::vector<uint8_t> rdtsc_code = {
+            0x0F, 0x31, 0x48, 0xC1, 0xE2, 0x20, 0x48, 0x09, 0xD0, 0xC3,
+        };
+        const uint64_t t1 = run_x86(rdtsc_code);
+        const uint64_t t2 = run_x86(rdtsc_code);
+#if defined(__x86_64__) || defined(_M_X64)
+        check(t1 != 0 && t2 >= t1, "x86-64 RDTSC returns monotonic non-zero ticks");
+#else
+        check(t1 == 0 && t2 == 0, "x86-64 RDTSC returns 0 fallback on non-x86 host");
+#endif
+
+        // INT 0x29 (__fastfail): translates cleanly and traps when executed.
+        const std::vector<uint8_t> int29_code = {0xB9, 0x05, 0x00, 0x00, 0x00, 0xCD, 0x29, 0xC3};
+        expect_throws([&] { (void)run_x86(int29_code); },
+                      "x86-64 INT 0x29 translates to VM trap");
+
+        // GS: segment override (`mov rax, gs:[0x30]` + `add rax, gs:[rcx]`):
+        alignas(16) std::array<uint64_t, 16> fake_teb{};
+        fake_teb[2] = 0x1111222233334444ULL;  // offset 0x10
+        fake_teb[6] = 0x0000111122223333ULL;  // offset 0x30
+        const std::vector<uint8_t> gs_code = {
+            0x65, 0x48, 0x8B, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00,  // mov rax, gs:[0x30]
+            0x65, 0x48, 0x03, 0x01,                                // add rax, gs:[rcx]
+            0xC3,                                                  // ret
+        };
+        const uint64_t gs_sum = run_x86(
+            gs_code,
+            regs_with({{1, 0x10ULL},
+                       {26, reinterpret_cast<uint64_t>(fake_teb.data())}}));
+        check(gs_sum == fake_teb[6] + fake_teb[2],
+              "x86-64 GS: segment loads read via TEB/TLS base register r26");
+    }
+
+    // 5. demangle_symbol (MSVC dbghelp on _WIN32 + plain C pass-through everywhere).
+    check(tajimari::targetvm::demangle_symbol("locked_secret_compute") == "locked_secret_compute",
+          "demangle_symbol leaves plain C symbol unchanged");
+#ifdef _WIN32
+    {
+        const std::string dem = tajimari::targetvm::demangle_symbol("?add_values@math@@YAHHH@Z");
+        check(dem.find("math::add_values") != std::string::npos,
+              "Windows demangle_symbol undecorates MSVC C++ symbol: " + dem);
+    }
+#endif
+}
+
 struct TestCase {
     const char* name;
     void (*function)();
@@ -2744,6 +3056,8 @@ int main() {
          test_mutator_ultra_multivm_v4},
         {"lock-to-key, revocation, symbols, project, in-place injector",
          test_lock_revocation_symbols_project_and_injector},
+        {"windows PE64 .pdata, PDB module stream, x86-64 ExtOps/GS, demangle",
+         test_windows_pe64_pdb_x86_and_demangle},
     };
 
     int failures = 0;

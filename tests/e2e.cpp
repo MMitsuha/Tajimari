@@ -20,6 +20,7 @@
 #include "tajimari/platform.hpp"
 #include "tajimari/project.hpp"
 #include "tajimari/runtime_config.hpp"
+#include "tajimari/symbols.hpp"
 #include "tajimari/targetvm.hpp"
 #include "tajimari/vm.hpp"
 
@@ -161,6 +162,16 @@ std::wstring quote_windows_argument(const std::wstring& argument) {
 }
 #endif
 
+std::filesystem::path utf8_fs_path(const std::string& text) {
+    return std::filesystem::path(std::u8string_view(
+        reinterpret_cast<const char8_t*>(text.data()), text.size()));
+}
+
+std::string fs_path_to_utf8(const std::filesystem::path& path) {
+    const auto u8 = path.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
 class TestContext {
 public:
     TestContext(std::string temp_dir, std::string self_dir, std::string exe_suffix)
@@ -170,13 +181,14 @@ public:
 
     ~TestContext() {
         std::error_code error;
-        std::filesystem::remove_all(temp_dir_, error);
+        std::filesystem::remove_all(utf8_fs_path(temp_dir_), error);
     }
 
+    const std::string& temp_dir() const { return temp_dir_; }
     const std::string& exe_suffix() const { return exe_suffix_; }
 
     std::string scratch(const std::string& name) const {
-        return (std::filesystem::path(temp_dir_) / name).string();
+        return fs_path_to_utf8(utf8_fs_path(temp_dir_) / utf8_fs_path(name));
     }
 
     std::string scratch_exe(const std::string& stem) const {
@@ -386,9 +398,9 @@ public:
         result.out = read_text_file(output_path);
         result.err = read_text_file(error_path);
         std::error_code error;
-        std::filesystem::remove(input_path, error);
-        std::filesystem::remove(output_path, error);
-        std::filesystem::remove(error_path, error);
+        std::filesystem::remove(utf8_fs_path(input_path), error);
+        std::filesystem::remove(utf8_fs_path(output_path), error);
+        std::filesystem::remove(utf8_fs_path(error_path), error);
         return result;
     }
 
@@ -430,7 +442,6 @@ void expect_cli_fail(TestContext& context, const std::vector<std::string>& args,
 RunResult pack_executable(TestContext& context, const std::string& input,
                           const std::string& output,
                           const std::vector<std::string>& extra_args = {},
-                          bool win_no_target_vm = true,
                           const std::string& output_flag = "-o") {
     std::vector<std::string> args = {"pack", input};
     if (!output.empty()) {
@@ -438,18 +449,11 @@ RunResult pack_executable(TestContext& context, const std::string& input,
         args.push_back(output);
     }
     args.insert(args.end(), extra_args.begin(), extra_args.end());
-#if defined(_WIN32)
-    if (win_no_target_vm) {
-        args.push_back("--no-target-vm");
-    }
-#else
-    (void)win_no_target_vm;
-#endif
     return context.run(context.binary("tajimari"), args);
 }
 
 void check_target_vm_translated(const RunResult& pack, const std::string& label) {
-#if defined(__APPLE__) || defined(__linux__)
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
     check(contains(pack.out, "target-virtualization"),
           "pack virtualizes target user code for " + label +
               " (output: " + pack.out + " stderr: " + pack.err + ")");
@@ -725,7 +729,7 @@ void test_pack_modes_and_inspect(TestContext& context) {
         std::vector<std::string> forbidden_out;
     };
 
-#if defined(__APPLE__) || defined(__linux__)
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
     const std::vector<ModeCase> mode_cases = {
         {"no-target-vm", {"--no-target-vm"},
          {"virtualized-guard"}, {"target-virtualization", "code-scrubbed"}},
@@ -941,8 +945,7 @@ void test_sdk_licensing_and_virtual_files(TestContext& context) {
     RunResult pack = pack_executable(
         context, sample, protected_path,
         {"--seed", "7", "--license-secret", secret, "--virtual-file",
-         "greeting.txt=" + greeting_path},
-        /*win_no_target_vm=*/false);
+         "greeting.txt=" + greeting_path});
     if (pack.exit_code != 0) throw Error("pack SDK sample failed: " + pack.err);
     check_target_vm_translated(pack, "sdk_sample");
     check(contains(pack.out, "licensing") && contains(pack.out, "virtual-files"),
@@ -965,7 +968,7 @@ void test_sdk_licensing_and_virtual_files(TestContext& context) {
         throw Error("protected SDK sample failed: exit=" + std::to_string(run.exit_code) +
                     " stderr=" + run.err);
     }
-#if defined(__APPLE__) || defined(__linux__)
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
     expect_result(run, 0,
                   "protected 1\nsecret tajimari-sdk-secret\nwide wide-secret\n"
                   "hwid 1 1\nserial 0 1\nuser alice a@example.com\ndata 0102\n"
@@ -1007,8 +1010,7 @@ void test_sdk_licensing_and_virtual_files(TestContext& context) {
     RunResult ed_pack = pack_executable(
         context, sample, ed_path,
         {"--seed", "8", "--license-public-key", public_key, "--virtual-file",
-         "greeting.txt=" + greeting_path},
-        /*win_no_target_vm=*/false);
+         "greeting.txt=" + greeting_path});
     if (ed_pack.exit_code != 0) throw Error("pack Ed25519 SDK sample failed: " + ed_pack.err);
     check_target_vm_translated(ed_pack, "sdk_sample Ed25519");
 
@@ -1017,7 +1019,7 @@ void test_sdk_licensing_and_virtual_files(TestContext& context) {
         throw Error("protected Ed25519 SDK sample failed: exit=" +
                     std::to_string(ed_run.exit_code) + " stderr=" + ed_run.err);
     }
-#if defined(__APPLE__) || defined(__linux__)
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
     expect_result(ed_run, 0,
                   "protected 1\nsecret tajimari-sdk-secret\nwide wide-secret\n"
                   "hwid 1 1\nserial 0 1\nuser bob b@example.com\ndata beef\n"
@@ -1037,7 +1039,7 @@ void test_payload_string_protection(TestContext& context) {
     std::string protected_path = context.scratch_exe("string_protected");
     RunResult pack = pack_executable(
         context, context.binary("tajimari_fibonacci"), protected_path,
-        {"--seed", "5", "--string-protection"}, /*win_no_target_vm=*/false);
+        {"--seed", "5", "--string-protection"});
     check(pack.exit_code == 0 && contains(pack.out, "string-protected"),
           "pack enables string protection");
 
@@ -1056,7 +1058,7 @@ void test_payload_string_protection(TestContext& context) {
 }
 
 void test_crafted_bundle_rejection(TestContext& context) {
-#if !defined(__APPLE__) && !defined(__linux__)
+#if !defined(__APPLE__) && !defined(__linux__) && !defined(_WIN32)
     (void)context;
     return;
 #else
@@ -1065,7 +1067,10 @@ void test_crafted_bundle_rejection(TestContext& context) {
     auto target = tajimari::platform::read_file(context.binary("tajimari_fibonacci"));
     auto info = tajimari::binary::parse_binary(target);
     uint64_t target_entry =
-        info.main_entry_point != 0 ? info.main_entry_point : info.entry_point;
+        (info.format == tajimari::binary::Format::PE && info.entry_point != 0)
+            ? info.entry_point
+            : (info.main_entry_point != 0 ? info.main_entry_point
+                                          : info.entry_point);
 
     auto make_minimal_program = [](uint16_t register_count) {
         tajimari::vm::Program program;
@@ -1106,6 +1111,10 @@ void test_crafted_bundle_rejection(TestContext& context) {
     // 2. Valid register count, but bundle does not map target entry point.
     {
         uint64_t bogus_offset = (target_entry - info.image_base) ^ 0x400ULL;
+        if (info.main_entry_point >= info.image_base &&
+            bogus_offset == info.main_entry_point - info.image_base) {
+            bogus_offset ^= 0x800ULL;
+        }
         std::string out = pack_crafted(
             "crafted_bundle_entry", 124,
             tajimari::targetvm::serialize_bundle(
@@ -1407,7 +1416,7 @@ void test_tampering_and_integrity(TestContext& context) {
               "tampered payload rejected in " + flag + " mode");
     }
 
-#if defined(__APPLE__) || defined(__linux__)
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
     // 9. Verify code scrubbing overwrites user code in default mode while
     //    --no-target-vm preserves it verbatim.
     {
@@ -1472,7 +1481,7 @@ void test_combined_protection_modes(TestContext& context) {
             {"--seed", std::to_string(700 + i), "--anti-debug",
              "--memory-protection", "--import-protection",
              "--string-protection", "--resource-protection"},
-            /*win_no_target_vm=*/true, "--output");
+            "--output");
         if (pack.exit_code != 0) {
             throw Error("hardened pack failed for " + item.binary_name + ": " + pack.err);
         }
@@ -1485,7 +1494,7 @@ void test_combined_protection_modes(TestContext& context) {
                   contains(inspect.out, "virtualized-guard"),
               "inspect hardened " + item.binary_name +
                   " lists all enabled hardening flags (got: " + inspect.out + ")");
-#if defined(__APPLE__) || defined(__linux__)
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
         check(contains(inspect.out, "target-virtualization") &&
                   contains(inspect.out, "code-scrubbed"),
               "inspect hardened " + item.binary_name +
@@ -1645,7 +1654,7 @@ void test_sdk_comprehensive_licensing_and_vfiles(TestContext& context) {
               "dual protected binary hides all literals and virtual file data");
     }
 
-#if defined(__APPLE__) || defined(__linux__)
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
     const int expected_vm = tajimari::platform::virtual_machine_present() ? 1 : 0;
 
     // 5. HMAC-only binary: validates TJ1 constraints and rejects TJE1.
@@ -1748,11 +1757,12 @@ void test_sdk_comprehensive_licensing_and_vfiles(TestContext& context) {
 }
 
 void test_stripped_binary_packing(TestContext& context) {
-#if !defined(__APPLE__) && !defined(__linux__)
+#if !defined(__APPLE__) && !defined(__linux__) && !defined(_WIN32)
     (void)context;
     return;
 #else
     const std::string tajimari = context.binary("tajimari");
+#if defined(__APPLE__) || defined(__linux__)
     std::string strip_bin;
     for (const char* candidate : {"/usr/bin/strip", "/bin/strip", "/usr/local/bin/strip"}) {
         if (std::filesystem::exists(candidate)) {
@@ -1761,6 +1771,7 @@ void test_stripped_binary_packing(TestContext& context) {
         }
     }
     check(!strip_bin.empty(), "strip utility is available on POSIX host");
+#endif
 
     struct StrippedTarget {
         std::string name;
@@ -1776,13 +1787,17 @@ void test_stripped_binary_packing(TestContext& context) {
 
     for (size_t i = 0; i < targets.size(); ++i) {
         const StrippedTarget& item = targets[i];
+        // On Windows, copying the PE executable alone into a fresh temp dir
+        // without any sibling .pdb/.map exercises symbol-less PE64 packing.
         std::string stripped_path =
             context.write_exe("stripped_" + item.name,
                               tajimari::platform::read_file(context.binary(item.name)));
+#if defined(__APPLE__) || defined(__linux__)
         RunResult strip_res = context.run(strip_bin, {stripped_path});
         if (strip_res.exit_code != 0) {
             throw Error("strip failed on " + item.name + ": " + strip_res.err);
         }
+#endif
         expect_result(context.run(stripped_path, item.args), 0, item.expected_out, "",
                       "stripped native " + item.name);
 
@@ -1946,32 +1961,76 @@ void test_selective_function_virtualization(TestContext& context) {
                     {"pack", sample, "--virtualize-function", "nonexistent_function_xyz_404"},
                     "--virtualize-function unknown symbol");
 
-#if !defined(__APPLE__) && !defined(__linux__)
+#if !defined(__APPLE__) && !defined(__linux__) && !defined(_WIN32)
     return;
 #else
     auto original = tajimari::platform::read_file(sample);
     auto info = tajimari::binary::parse_binary(original);
+    if (const std::string sym = tajimari::symbols::auto_discover_symbols(sample);
+        !sym.empty()) {
+        tajimari::symbols::merge_external_symbols(
+            info, tajimari::symbols::load_external_symbols(sym, info));
+    }
     auto functions = tajimari::targetvm::discover_functions(original, info);
     check(functions.size() >= 2,
           "fibonacci sample exposes at least 2 functions for selective virtualization");
 
     const tajimari::targetvm::FunctionInfo* entry_fn = nullptr;
     std::vector<const tajimari::targetvm::FunctionInfo*> hookable_non_entry;
-    auto is_crt_helper = [](const std::string& name) {
-        return name == "_start" || name == "deregister_tm_clones" ||
-               name == "register_tm_clones" || name == "__do_global_dtors_aux" ||
-               name == "frame_dummy" || name == "_init" || name == "_fini";
+    auto is_crt_helper = [&](const tajimari::targetvm::FunctionInfo& fn) {
+        const std::string& name = fn.name;
+        if (name == "_start" || name == "deregister_tm_clones" ||
+            name == "register_tm_clones" || name == "__do_global_dtors_aux" ||
+            name == "frame_dummy" || name == "_init" || name == "_fini") {
+            return true;
+        }
+        if (info.format == tajimari::binary::Format::PE) {
+            if (info.entry_point != 0 && fn.address == info.entry_point) {
+                return true;
+            }
+            if (name == "mainCRTStartup" || name == "__chkstk" ||
+                name.rfind("__scrt_", 0) == 0 ||
+                name.rfind("__security_", 0) == 0 ||
+                name.rfind("__report_", 0) == 0 ||
+                name.rfind("_RTC_", 0) == 0 ||
+                name.rfind("_guard_", 0) == 0 ||
+                name.rfind("__acrt_", 0) == 0 ||
+                name.rfind("__vcrt_", 0) == 0 ||
+                name.rfind("__GSHandlerCheck", 0) == 0 ||
+                name.rfind("__CxxFrameHandler", 0) == 0) {
+                return true;
+            }
+        }
+        return false;
     };
     for (const auto& fn : functions) {
-        if (fn.is_entry) {
+        if (fn.is_entry && fn.can_hook_native) {
             entry_fn = &fn;
-        } else if (fn.can_hook_native && !fn.is_initializer && !is_crt_helper(fn.name)) {
+        } else if (fn.is_entry && entry_fn == nullptr) {
+            entry_fn = &fn;
+        } else if (fn.can_hook_native && !fn.is_initializer && !is_crt_helper(fn)) {
             hookable_non_entry.push_back(&fn);
         }
     }
     check(entry_fn != nullptr, "fibonacci sample has an entry function");
     check(!hookable_non_entry.empty(),
           "fibonacci sample has hookable non-entry functions");
+
+    // On PE64 Release (no PDB), prefer a clean hookable function for test 1 if
+    // mainCRTStartup is too small, and keep test 2 focused on user/helper funcs.
+    const tajimari::targetvm::FunctionInfo* primary_sel = entry_fn;
+    if (info.format == tajimari::binary::Format::PE && !primary_sel->can_hook_native) {
+        primary_sel = hookable_non_entry[0];
+    }
+    std::vector<const tajimari::targetvm::FunctionInfo*> non_entry_sel;
+    for (const auto* fn : hookable_non_entry) {
+        if (fn->address == primary_sel->address) continue;
+        non_entry_sel.push_back(fn);
+#ifdef _WIN32
+        if (non_entry_sel.size() >= 4) break;
+#endif
+    }
+    check(!non_entry_sel.empty(), "fibonacci sample has distinct non-entry callees");
 
     auto file_range_for = [&](const tajimari::targetvm::FunctionInfo& fn) -> std::pair<size_t, size_t> {
         for (const auto& sec : info.sections) {
@@ -1984,15 +2043,19 @@ void test_selective_function_virtualization(TestContext& context) {
         throw Error("could not map function to file range");
     };
 
-    const auto [entry_off, entry_len] = file_range_for(*entry_fn);
-    const auto [callee_off, callee_len] = file_range_for(*hookable_non_entry[0]);
+    const auto [entry_off, entry_len] = file_range_for(*primary_sel);
+    const auto [callee_off, callee_len] = file_range_for(*non_entry_sel[0]);
+    const std::string primary_spec =
+        (primary_sel->name == "main" || primary_sel->name == "_main")
+            ? "main"
+            : ("0x" + tajimari::hex_u64(primary_sel->address));
 
-    // 1. Virtualize ONLY main (virtualized main calling unselected native helpers).
+    // 1. Virtualize ONLY main/primary (virtualized entry calling unselected native helpers).
     {
         std::string out_path = context.scratch_exe("selective_main_only");
         RunResult pack = pack_executable(
             context, sample, out_path,
-            {"--seed", "1201", "--virtualize-function", "main"});
+            {"--seed", "1201", "--virtualize-function", primary_spec});
         if (pack.exit_code != 0) {
             throw Error("selective main-only pack failed: " + pack.err);
         }
@@ -2004,11 +2067,11 @@ void test_selective_function_virtualization(TestContext& context) {
         auto unpacked = tajimari::pack::unpack(tajimari::platform::read_file(out_path));
         auto bundle = tajimari::targetvm::parse_bundle(unpacked.target_vm_blob);
         check(bundle.selective && bundle.entries.size() == 1 &&
-                  bundle.entries[0].image_offset == entry_fn->image_offset &&
-                  bundle.entries[0].byte_size == entry_fn->size,
+                  bundle.entries[0].image_offset == primary_sel->image_offset &&
+                  bundle.entries[0].byte_size == primary_sel->size,
               "main-only bundle is TJMB v3 with 1 entry");
 
-        // Entry function bytes scrubbed; unselected helper bytes preserved verbatim.
+        // Selected function bytes scrubbed; unselected helper bytes preserved verbatim.
         check(!std::equal(original.begin() + static_cast<std::ptrdiff_t>(entry_off),
                           original.begin() + static_cast<std::ptrdiff_t>(entry_off + entry_len),
                           unpacked.payload.begin() + static_cast<std::ptrdiff_t>(entry_off)),
@@ -2034,7 +2097,7 @@ void test_selective_function_virtualization(TestContext& context) {
     {
         std::string out_path = context.scratch_exe("selective_native_main");
         std::vector<std::string> flags = {"--seed", "1202"};
-        for (const auto* fn : hookable_non_entry) {
+        for (const auto* fn : non_entry_sel) {
             flags.push_back("--virtualize-function");
             flags.push_back("0x" + tajimari::hex_u64(fn->address));
         }
@@ -2042,16 +2105,16 @@ void test_selective_function_virtualization(TestContext& context) {
         if (pack.exit_code != 0) {
             throw Error("selective native-main pack failed: " + pack.err);
         }
-        check(contains(pack.out, std::to_string(hookable_non_entry.size()) +
+        check(contains(pack.out, std::to_string(non_entry_sel.size()) +
                                      " selected virtualized functions"),
               "selective native-main pack count matches: " + pack.out);
 
         auto unpacked = tajimari::pack::unpack(tajimari::platform::read_file(out_path));
         auto bundle = tajimari::targetvm::parse_bundle(unpacked.target_vm_blob);
-        check(bundle.selective && bundle.entries.size() == hookable_non_entry.size(),
+        check(bundle.selective && bundle.entries.size() == non_entry_sel.size(),
               "native-main bundle has exact selected non-entry count");
 
-        // Unselected main remains intact native code; selected callee is scrubbed.
+        // Unselected primary remains intact native code; selected callee is scrubbed.
         check(std::equal(original.begin() + static_cast<std::ptrdiff_t>(entry_off),
                          original.begin() + static_cast<std::ptrdiff_t>(entry_off + entry_len),
                          unpacked.payload.begin() + static_cast<std::ptrdiff_t>(entry_off)),
@@ -2077,8 +2140,8 @@ void test_selective_function_virtualization(TestContext& context) {
         RunResult pack = pack_executable(
             context, sample, out_path,
             {"--seed", "1203",
-             "--virtualize-function", "0x" + tajimari::hex_u64(entry_fn->address),
-             "--virtualize-function", "0x" + tajimari::hex_u64(hookable_non_entry[0]->address),
+             "--virtualize-function", "0x" + tajimari::hex_u64(primary_sel->address),
+             "--virtualize-function", "0x" + tajimari::hex_u64(non_entry_sel[0]->address),
              "--memory-protection", "--string-protection"});
         if (pack.exit_code != 0) {
             throw Error("selective hardened pack failed: " + pack.err);
@@ -2094,7 +2157,7 @@ void test_selective_function_virtualization(TestContext& context) {
 }
 
 void test_mutation_ultra_and_multivm(TestContext& context) {
-#if !defined(__APPLE__) && !defined(__linux__)
+#if !defined(__APPLE__) && !defined(__linux__) && !defined(_WIN32)
     (void)context;
     return;
 #else
@@ -2104,21 +2167,39 @@ void test_mutation_ultra_and_multivm(TestContext& context) {
 
     auto original = tajimari::platform::read_file(sample);
     auto info = tajimari::binary::parse_binary(original);
+    if (const std::string sym = tajimari::symbols::auto_discover_symbols(sample);
+        !sym.empty()) {
+        tajimari::symbols::merge_external_symbols(
+            info, tajimari::symbols::load_external_symbols(sym, info));
+    }
     auto funcs = tajimari::targetvm::discover_functions(original, info);
+    bool has_main_sym = false;
+    const tajimari::targetvm::FunctionInfo* mutate_fn = nullptr;
     const tajimari::targetvm::FunctionInfo* helper_fn = nullptr;
     for (const auto& fn : funcs) {
+        if ((fn.name == "main" || fn.name == "_main") && fn.can_hook_native) {
+            has_main_sym = true;
+            mutate_fn = &fn;
+            continue;
+        }
         if (!fn.is_entry && fn.can_hook_native && !fn.is_initializer && fn.size >= 32) {
-            helper_fn = &fn;
-            break;
+            if (helper_fn == nullptr) {
+                helper_fn = &fn;
+            } else if (mutate_fn == nullptr) {
+                mutate_fn = &fn;
+            }
         }
     }
-    check(helper_fn != nullptr, "fibonacci exposes a hookable helper function");
+    check(helper_fn != nullptr && mutate_fn != nullptr,
+          "fibonacci exposes hookable functions for mutation and ultra modes");
+    const std::string mutate_spec =
+        has_main_sym ? "main" : ("0x" + tajimari::hex_u64(mutate_fn->address));
 
-    // 1. Mutation-only on main.
+    // 1. Mutation-only on main (or primary hookable function on symbol-less Release PE).
     {
         std::string out_path = context.scratch_exe("m1_mutate_main");
         RunResult pack = pack_executable(
-            context, sample, out_path, {"--seed", "1301", "--mutate-function", "main"});
+            context, sample, out_path, {"--seed", "1301", "--mutate-function", mutate_spec});
         if (pack.exit_code != 0) throw Error("mutate-only pack failed: " + pack.err);
         check(contains(pack.out, "1 mutated"), "mutate-only summary reports 1 mutated: " + pack.out);
         expect_result(context.run(out_path, {"20"}), 0, kFib20Out, "", "mutate-only fib(20)");
@@ -2137,13 +2218,13 @@ void test_mutation_ultra_and_multivm(TestContext& context) {
         expect_result(context.run(out_path, {"20"}), 0, kFib20Out, "", "ultra multi-vm fib(20)");
     }
 
-    // 3. Mixed-Mode (Mutated main + Ultra helper + Multi-VM + Memory Protection).
+    // 3. Mixed-Mode (Mutated primary + Ultra helper + Multi-VM + Memory Protection).
     {
         std::string out_path = context.scratch_exe("m1_mixed_mode");
         RunResult pack = pack_executable(
             context, sample, out_path,
             {"--seed", "1303",
-             "--mutate-function", "main",
+             "--mutate-function", mutate_spec,
              "--ultra-function", "0x" + tajimari::hex_u64(helper_fn->address),
              "--vm-count", "2",
              "--memory-protection"});
@@ -2155,7 +2236,7 @@ void test_mutation_ultra_and_multivm(TestContext& context) {
 }
 
 void test_lock_to_key_revocation_and_crc(TestContext& context) {
-#if !defined(__APPLE__) && !defined(__linux__)
+#if !defined(__APPLE__) && !defined(__linux__) && !defined(_WIN32)
     (void)context;
     return;
 #else
@@ -2269,17 +2350,29 @@ void test_lock_to_key_revocation_and_crc(TestContext& context) {
 
     // 5. Real-time TajimariIsValidImageCRC() detects live disk tampering (1 -> 0).
     const std::string crc_copy = context.scratch_exe("lock_to_key_crc_tamper");
-    std::filesystem::copy_file(out_path, crc_copy, std::filesystem::copy_options::overwrite_existing);
+    std::filesystem::copy_file(utf8_fs_path(out_path), utf8_fs_path(crc_copy),
+                               std::filesystem::copy_options::overwrite_existing);
     RunResult crc_run = context.run(crc_copy, {"ignored", "--tamper-file", crc_copy});
     check(crc_run.exit_code == 0 &&
               contains(crc_run.out, "crc_before=1") &&
               contains(crc_run.out, "crc_after=0"),
           "TajimariIsValidImageCRC detects live disk tamper (1 -> 0): " + crc_run.out);
+#ifdef _WIN32
+    // Verify the Windows rename-aside .orig backup stays strictly inside
+    // TestContext's temp directory and clean it up explicitly.
+    const std::string orig_backup = crc_copy + ".orig";
+    check(orig_backup.rfind(context.temp_dir(), 0) == 0,
+          "lock_to_key tamper .orig backup stays inside temp directory");
+    std::error_code rm_ec;
+    std::filesystem::remove(utf8_fs_path(orig_backup), rm_ec);
+    check(!std::filesystem::exists(utf8_fs_path(sample + ".orig")),
+          "no stray .orig file created next to source lock_to_key binary");
+#endif
 #endif
 }
 
 void test_symbols_project_watermark_and_inplace(TestContext& context) {
-#if !defined(__APPLE__) && !defined(__linux__)
+#if !defined(__APPLE__) && !defined(__linux__) && !defined(_WIN32)
     (void)context;
     return;
 #else
@@ -2360,7 +2453,7 @@ void test_symbols_project_watermark_and_inplace(TestContext& context) {
         check(swm.exit_code == 0 && contains(swm.out, "match: YES"),
               "in-place Tier-2 watermark scanned: " + swm.out);
 
-        // 2c. Shared library (.dylib / .so) in-place injection loaded via dlopen!
+        // 2c. Shared library (.dylib / .so / .dll) in-place injection loaded dynamically!
         const std::string orig_lib = context.callback_library();
         const std::string ext = std::filesystem::path(orig_lib).extension().string();
         const std::string ip_lib = context.scratch("libcallback_inplace" + ext);
@@ -2373,6 +2466,105 @@ void test_symbols_project_watermark_and_inplace(TestContext& context) {
         expect_result(context.run(context.binary("tajimari_concurrency_callbacks"), {ip_lib}),
                       0, expected_out, "",
                       "in-place mutated shared library loaded by concurrency_callbacks");
+
+        // 2d. Explicit --in-place --mutate-function on exported symbol.
+        const std::string lock_bin = context.binary("tajimari_lock_to_key");
+        const std::string ip_explicit = context.scratch_exe("inplace_explicit_fn");
+        RunResult epack = context.run(
+            tajimari, {"pack", lock_bin, "-o", ip_explicit, "--in-place",
+                       "--mutate-function", "locked_secret_compute", "--seed", "1505"});
+        if (epack.exit_code != 0) {
+            throw Error("in-place explicit mutate-function failed: " + epack.err);
+        }
+        check(contains(epack.out, "1 mutated"),
+              "in-place explicit mutate-function reports 1 mutated: " + epack.out);
+        RunResult native_lock = context.run(lock_bin, {"--no-serial"});
+        RunResult ip_lock = context.run(ip_explicit, {"--no-serial"});
+        check(native_lock.exit_code == 0 && ip_lock.exit_code == 0 &&
+                  ip_lock.out == native_lock.out,
+              "in-place explicit mutated function produces exact output");
+    }
+#endif
+}
+
+void test_windows_utf8_tjsdk_and_temp_hygiene(TestContext& context) {
+#if !defined(_WIN32)
+    (void)context;
+    return;
+#else
+    const std::string tajimari = context.binary("tajimari");
+
+    // 1. Dedicated executable .tjsdk section presence on all Windows SDK binaries.
+    for (const char* sdk_bin_name :
+         {"tajimari_sdk_sample", "tajimari_sdk_full", "tajimari_lock_to_key"}) {
+        const auto bytes = tajimari::platform::read_file(context.binary(sdk_bin_name));
+        const auto info = tajimari::binary::parse_binary(bytes);
+        bool has_tjsdk = false;
+        for (const auto& sec : info.sections) {
+            if (sec.name == ".tjsdk" && sec.executable && sec.size > 0) {
+                has_tjsdk = true;
+                break;
+            }
+        }
+        check(has_tjsdk, std::string(sdk_bin_name) + " contains executable .tjsdk section");
+    }
+
+    // 2. UTF-8 / non-ASCII (Chinese) directory & filenames: pack, inspect, and run.
+    {
+        const std::string cn_dir = context.scratch("测试目录_Tajimari中文");
+        std::filesystem::create_directories(utf8_fs_path(cn_dir));
+        const std::string cn_in = cn_dir + "\\斐波那契_输入.exe";
+        const std::string cn_out = cn_dir + "\\保护输出_文件.exe";
+        tajimari::platform::write_file(
+            cn_in, tajimari::platform::read_file(context.binary("tajimari_fibonacci")));
+
+        RunResult pack = pack_executable(context, cn_in, cn_out, {"--seed", "1601"});
+        if (pack.exit_code != 0) {
+            throw Error("UTF-8 Chinese pack failed: " + pack.err);
+        }
+        check_target_vm_translated(pack, "UTF-8 Chinese path");
+
+        RunResult inspect = context.run(tajimari, {"inspect", cn_out});
+        check(inspect.exit_code == 0 &&
+                  contains(inspect.out, "target-virtualization") &&
+                  contains(inspect.out, "code-scrubbed"),
+              "UTF-8 Chinese inspect reports target-virtualization + code-scrubbed");
+
+        expect_result(context.run(cn_out, {"10"}), 0, kFib10Out, "",
+                      "UTF-8 Chinese protected executable run");
+    }
+
+    // 3. Zero leaked %TEMP%/rt-* temp directories when running Target VM binaries.
+    {
+        auto count_rt_temp_dirs = []() -> size_t {
+            std::error_code ec;
+            const auto temp_root = std::filesystem::temp_directory_path(ec);
+            if (ec) return 0;
+            size_t count = 0;
+            for (const auto& entry : std::filesystem::directory_iterator(temp_root, ec)) {
+                if (ec) break;
+                if (!entry.is_directory(ec)) continue;
+                const auto name = fs_path_to_utf8(entry.path().filename());
+                if (name.rfind("rt-", 0) == 0) {
+                    ++count;
+                }
+            }
+            return count;
+        };
+
+        const std::string vm_out = context.scratch_exe("temp_hygiene_complex");
+        RunResult pack = pack_executable(
+            context, context.binary("tajimari_complex"), vm_out, {"--seed", "1602"});
+        check(pack.exit_code == 0, "pack complex for temp hygiene check");
+        check_target_vm_translated(pack, "temp_hygiene_complex");
+
+        const size_t before = count_rt_temp_dirs();
+        expect_result(context.run(vm_out, {}), 0, kComplexOut, "",
+                      "Target VM complex run for temp hygiene");
+        const size_t after = count_rt_temp_dirs();
+        check(after <= before,
+              "Target VM execution leaked rt-* temp directory on Windows (before=" +
+                  std::to_string(before) + " after=" + std::to_string(after) + ")");
     }
 #endif
 }
@@ -2422,6 +2614,8 @@ int main(int argc, char** argv) {
             {"lock-to-key, revocation, and real-time CRC", test_lock_to_key_revocation_and_crc},
             {"external symbols, project, watermark, and in-place injection",
              test_symbols_project_watermark_and_inplace},
+            {"windows UTF-8 paths, .tjsdk section, and zero temp leaks",
+             test_windows_utf8_tjsdk_and_temp_hygiene},
             {"crafted bundle rejection", test_crafted_bundle_rejection},
         };
         for (const TestCase& test_case : cases) {
