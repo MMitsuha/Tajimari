@@ -5,8 +5,10 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <optional>
 #include <span>
 #include <string>
 #include <system_error>
@@ -215,6 +217,14 @@ public:
             std::filesystem::path(self_dir_) / (name + exe_suffix_);
         if (!std::filesystem::exists(path)) {
             throw Error("required built binary is missing: " + path.string());
+        }
+        return path.string();
+    }
+
+    std::string built_file(const std::string& filename) const {
+        std::filesystem::path path = std::filesystem::path(self_dir_) / filename;
+        if (!std::filesystem::exists(path)) {
+            throw Error("required built artifact is missing: " + path.string());
         }
         return path.string();
     }
@@ -2569,6 +2579,874 @@ void test_windows_utf8_tjsdk_and_temp_hygiene(TestContext& context) {
 #endif
 }
 
+#ifdef _WIN32
+size_t count_windows_rt_temp_dirs() {
+    std::error_code ec;
+    const auto temp_root = std::filesystem::temp_directory_path(ec);
+    if (ec) return 0;
+    size_t count = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(temp_root, ec)) {
+        if (ec) break;
+        if (!entry.is_directory(ec)) continue;
+        const auto name = fs_path_to_utf8(entry.path().filename());
+        if (name.rfind("rt-", 0) == 0) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+void verify_pe64_inplace_structure(const std::vector<uint8_t>& image,
+                                   const std::string& label,
+                                   bool require_pdata = true) {
+    check(image.size() >= 0x100 && image[0] == 'M' && image[1] == 'Z',
+          label + ": valid MZ header");
+    const uint32_t nt_off = tajimari::read_u32(image, 0x3C, "PE e_lfanew");
+    check(nt_off + 0x108 <= image.size() &&
+              tajimari::read_u32(image, nt_off, "PE sig") == 0x00004550U &&
+              tajimari::read_u16(image, nt_off + 24, "PE opt magic") == 0x20BU,
+          label + ": valid PE32+ signature");
+
+    const uint16_t num_secs = tajimari::read_u16(image, nt_off + 6, "PE nsec");
+    const uint16_t opt_sz = tajimari::read_u16(image, nt_off + 20, "PE opt sz");
+    const size_t opt_off = static_cast<size_t>(nt_off) + 24U;
+    const size_t sec_table = opt_off + opt_sz;
+    check(sec_table + static_cast<size_t>(num_secs) * 40U <= image.size(),
+          label + ": section headers within image bounds");
+
+    // 1. IMAGE_DLLCHARACTERISTICS_GUARD_CF (0x4000) must be cleared.
+    const uint16_t dll_chars = tajimari::read_u16(image, opt_off + 70, "PE dll chars");
+    check((dll_chars & 0x4000U) == 0U,
+          label + ": IMAGE_DLLCHARACTERISTICS_GUARD_CF cleared");
+
+    // 2. Must contain executable RX `.tjm` section.
+    bool has_tjm = false;
+    uint32_t tjm_rva = 0;
+    uint32_t tjm_vsz = 0;
+    uint32_t tjm_rsz = 0;
+    uint32_t tjm_roff = 0;
+    for (uint16_t i = 0; i < num_secs; ++i) {
+        const size_t sh = sec_table + static_cast<size_t>(i) * 40U;
+        if (std::memcmp(image.data() + sh, ".tjm\0\0\0\0", 8) == 0) {
+            has_tjm = true;
+            tjm_vsz = tajimari::read_u32(image, sh + 8, "tjm vsz");
+            tjm_rva = tajimari::read_u32(image, sh + 12, "tjm rva");
+            tjm_rsz = tajimari::read_u32(image, sh + 16, "tjm rsz");
+            tjm_roff = tajimari::read_u32(image, sh + 20, "tjm roff");
+            const uint32_t chars = tajimari::read_u32(image, sh + 36, "tjm chars");
+            check((chars & 0x60000020U) == 0x60000020U,
+                  label + ": .tjm section has CNT_CODE|MEM_EXECUTE|MEM_READ");
+            check(tjm_vsz > 0 && tjm_rsz > 0 &&
+                      static_cast<size_t>(tjm_roff) + tjm_rsz <= image.size(),
+                  label + ": .tjm section raw data within file bounds");
+            break;
+        }
+    }
+    check(has_tjm, label + ": contains injected .tjm section");
+
+    // 3. Rebuilt DataDirectory[3] (.pdata) points into .tjm, is strictly sorted,
+    //    and covers relocated .tjm functions.
+    const uint32_t num_dirs = tajimari::read_u32(image, opt_off + 108, "PE dd cnt");
+    if (require_pdata) {
+        check(num_dirs > 3, label + ": PE has Exception Directory slot");
+        const uint32_t pdata_rva = tajimari::read_u32(image, opt_off + 136, "pdata rva");
+        const uint32_t pdata_sz = tajimari::read_u32(image, opt_off + 140, "pdata sz");
+        check(pdata_rva >= tjm_rva &&
+                  pdata_rva + pdata_sz <= tjm_rva + std::max(tjm_vsz, tjm_rsz) &&
+                  pdata_sz >= 12U && (pdata_sz % 12U) == 0U,
+              label + ": rebuilt .pdata lives inside .tjm and is 12-byte aligned");
+        const size_t pdata_off = static_cast<size_t>(tjm_roff) + (pdata_rva - tjm_rva);
+        check(pdata_off + pdata_sz <= image.size(), label + ": .pdata within file bounds");
+        uint32_t prev_begin = 0;
+        bool saw_tjm_entry = false;
+        const size_t count = pdata_sz / 12U;
+        for (size_t i = 0; i < count; ++i) {
+            const uint32_t b = tajimari::read_u32(image, pdata_off + i * 12U + 0U, "rf b");
+            const uint32_t e = tajimari::read_u32(image, pdata_off + i * 12U + 4U, "rf e");
+            check(b < e && b >= prev_begin,
+                  label + ": rebuilt .pdata entry " + std::to_string(i) + " sorted and valid");
+            prev_begin = b;
+            if (b >= tjm_rva && e <= tjm_rva + std::max(tjm_vsz, tjm_rsz)) {
+                saw_tjm_entry = true;
+            }
+        }
+        check(saw_tjm_entry, label + ": rebuilt .pdata contains relocated .tjm RUNTIME_FUNCTION");
+    }
+}
+#endif
+
+void test_windows_native_features(TestContext& context) {
+#if !defined(_WIN32)
+    (void)context;
+    return;
+#else
+    const std::string tajimari = context.binary("tajimari");
+    const std::string sample = context.binary("tajimari_win_features");
+
+    // Baseline native execution: static TLS (7 threads + main intact), SRWLOCK,
+    // __chkstk >20 KiB + /GS cookie, InitOnce + FLS callback + TlsAlloc +
+    // VirtualAlloc/Protect, delay-load version.dll, CPUID/RDTSC, PDB/MAP fns.
+    RunResult native = context.run(sample, {});
+    check(native.exit_code == 0 &&
+              contains(native.out, "win_features tls=7:1:") &&
+              contains(native.out, " srw=1300 ") &&
+              contains(native.out, " cb=119 delay=1 cpu=1 "),
+          "native win_features baseline matches expected invariants: " + native.out +
+              " stderr=" + native.err);
+
+    // 1. Full Target VM (default).
+    {
+        const std::string out = context.scratch_exe("win_feat_vm");
+        RunResult pack = pack_executable(context, sample, out, {"--seed", "2001"});
+        if (pack.exit_code != 0) throw Error("pack win_features default failed: " + pack.err);
+        check_target_vm_translated(pack, "win_features default");
+        expect_result(context.run(out, {}), 0, native.out, "", "win_features Full Target VM");
+    }
+
+    // 2. Full Target VM Hardened (full flag stack including --resource-protection).
+    {
+        const std::string out = context.scratch_exe("win_feat_hardened");
+        RunResult pack = pack_executable(
+            context, sample, out,
+            {"--seed", "2002", "--anti-debug", "--memory-protection",
+             "--import-protection", "--string-protection", "--resource-protection"});
+        if (pack.exit_code != 0) throw Error("pack win_features hardened failed: " + pack.err);
+        check_target_vm_translated(pack, "win_features hardened");
+        RunResult inspect = context.run(tajimari, {"inspect", out});
+        check(inspect.exit_code == 0 &&
+                  contains(inspect.out, "anti-debug") &&
+                  contains(inspect.out, "memory-protected") &&
+                  contains(inspect.out, "import-protected") &&
+                  contains(inspect.out, "string-protected") &&
+                  contains(inspect.out, "resource-protected") &&
+                  contains(inspect.out, "target-virtualization") &&
+                  contains(inspect.out, "code-scrubbed"),
+              "inspect win_features hardened lists all flags: " + inspect.out);
+        expect_result(context.run(out, {}), 0, native.out, "", "win_features Full Hardened");
+    }
+
+    // 3. Full Ultra + Multi-VM (--ultra --vm-count 3 --memory-protection).
+    {
+        const std::string out = context.scratch_exe("win_feat_ultra_multivm");
+        RunResult pack = pack_executable(
+            context, sample, out,
+            {"--seed", "2003", "--ultra", "--vm-count", "3", "--memory-protection"});
+        if (pack.exit_code != 0) throw Error("pack win_features ultra multi-VM failed: " + pack.err);
+        check(contains(pack.out, "VMs"), "win_features ultra reports multi-VM: " + pack.out);
+        expect_result(context.run(out, {}), 0, native.out, "", "win_features Ultra Multi-VM");
+    }
+
+    // 4. Selective VM: virtualize TLS worker helper + __chkstk probe while main
+    //    and std::thread / CreateThread workers remain native (exercises .CRT$XLB
+    //    native worker TLS callback in manually mapped PE64!).
+    {
+        const std::string out = context.scratch_exe("win_feat_selective_tls");
+        RunResult pack = pack_executable(
+            context, sample, out,
+            {"--seed", "2004",
+             "--virtualize-function", "win_tls_worker_helper",
+             "--virtualize-function", "win_chkstk_probe",
+             "--memory-protection"});
+        if (pack.exit_code != 0) {
+            throw Error("pack win_features selective TLS failed: " + pack.err);
+        }
+        check(contains(pack.out, "2 selected virtualized functions"),
+              "win_features selective selected 2 functions: " + pack.out);
+        expect_result(context.run(out, {}), 0, native.out, "",
+                      "win_features Selective VM (.CRT$XLB worker TLS + __chkstk)");
+    }
+
+    // 5. Mixed Selective: Mutate __chkstk probe + Ultra internal PDB fn +
+    //    Virtualize map-visible fn across 2 heterogeneous VMs.
+    {
+        const std::string out = context.scratch_exe("win_feat_mixed");
+        RunResult pack = pack_executable(
+            context, sample, out,
+            {"--seed", "2005",
+             "--mutate-function", "win_chkstk_probe",
+             "--ultra-function", "win_internal_secret_fn",
+             "--virtualize-function", "win_map_visible_fn",
+             "--vm-count", "2", "--memory-protection"});
+        if (pack.exit_code != 0) throw Error("pack win_features mixed failed: " + pack.err);
+        check(contains(pack.out, "1 mutated"),
+              "win_features mixed reports 1 mutated: " + pack.out);
+        expect_result(context.run(out, {}), 0, native.out, "", "win_features Mixed Mode");
+    }
+
+    // 6. In-Place PE64 .tjm injection (zero shell, preserves .rsrc & delay-load).
+    {
+        const std::string out = context.scratch_exe("win_feat_inplace");
+        RunResult pack = pack_executable(
+            context, sample, out,
+            {"--seed", "2006", "--in-place", "--watermark", "WinFeatures-InPlace-2026"});
+        if (pack.exit_code != 0) throw Error("in-place win_features failed: " + pack.err);
+        check(contains(pack.out, "In-place protected:"), "in-place win_features summary");
+        verify_pe64_inplace_structure(tajimari::platform::read_file(out),
+                                      "win_features --in-place");
+        expect_result(context.run(out, {}), 0, native.out, "", "win_features --in-place run");
+        expect_result(context.run(out, {"--check-rsrc"}), 0,
+                      "rsrc=TAJIMARI-WIN32-RSRC-PAYLOAD-2026\n", "",
+                      "win_features --in-place live Win32 FindResourceW");
+        RunResult wm = context.run(
+            tajimari, {"watermark", "scan", out, "--watermark", "WinFeatures-InPlace-2026"});
+        check(wm.exit_code == 0 && contains(wm.out, "match: YES"),
+              "win_features --in-place watermark matches: " + wm.out);
+    }
+#endif
+}
+
+void test_windows_resource_protection(TestContext& context) {
+#if !defined(_WIN32)
+    (void)context;
+    return;
+#else
+    const std::string tajimari = context.binary("tajimari");
+    const std::string sample = context.binary("tajimari_win_features");
+    const std::string kRsrcMarker = "TAJIMARI-WIN32-RSRC-PAYLOAD-2026";
+
+    // Verify native binary actually contains a PE .rsrc section and loads it live.
+    {
+        const auto native_bytes = tajimari::platform::read_file(sample);
+        const auto info = tajimari::binary::parse_binary(native_bytes);
+        bool has_rsrc = false;
+        for (const auto& sec : info.sections) {
+            if (sec.name == ".rsrc" && sec.file_size > 0) {
+                has_rsrc = true;
+                break;
+            }
+        }
+        check(has_rsrc, "tajimari_win_features has non-empty PE .rsrc section");
+        expect_result(context.run(sample, {"--check-rsrc"}), 0,
+                      "rsrc=" + kRsrcMarker + "\n", "", "native --check-rsrc");
+    }
+
+    // 1. Target VM + --resource-protection: verifies encryption in packed file
+    //    AND unpacked payload, runtime_config resource_ranges, and restoration.
+    {
+        const std::string out = context.scratch_exe("win_rsrc_vm");
+        RunResult pack = pack_executable(
+            context, sample, out, {"--seed", "2101", "--resource-protection"});
+        if (pack.exit_code != 0) throw Error("pack --resource-protection failed: " + pack.err);
+        check(contains(pack.out, "resource-protected"),
+              "pack output reports resource-protected: " + pack.out);
+        check_target_vm_translated(pack, "win_rsrc_vm");
+
+        RunResult inspect = context.run(tajimari, {"inspect", out});
+        check(inspect.exit_code == 0 && contains(inspect.out, "resource-protected"),
+              "inspect reports resource-protected: " + inspect.out);
+
+        const auto packed_bytes = tajimari::platform::read_file(out);
+        check(!contains(std::string(packed_bytes.begin(), packed_bytes.end()), kRsrcMarker),
+              "packed executable on disk does not expose plaintext .rsrc payload");
+
+        auto unpacked = tajimari::pack::unpack(packed_bytes);
+        check(!contains(std::string(unpacked.payload.begin(), unpacked.payload.end()),
+                        kRsrcMarker),
+              "unpacked payload hides encrypted .rsrc bytes before restoration");
+
+        auto extracted = tajimari::runtime::extract_config(unpacked.payload);
+        check(!extracted.config.resource_ranges.empty(),
+              "TJRT config records non-empty PE .rsrc resource_ranges");
+        tajimari::runtime::apply_payload_protection(extracted.payload, extracted.config);
+        check(contains(std::string(extracted.payload.begin(), extracted.payload.end()),
+                       kRsrcMarker),
+              "apply_payload_protection restores original .rsrc payload bytes");
+
+        RunResult run = context.run(out, {});
+        check(run.exit_code == 0 && contains(run.out, "win_features tls=7:1:"),
+              "Target VM --resource-protection binary executes cleanly: " + run.out);
+    }
+
+    // 2. --no-target-vm + --resource-protection + --string-protection: verifies
+    //    live Windows FindResourceW/LoadResource/LockResource after runtime decrypt!
+    {
+        const std::string out = context.scratch_exe("win_rsrc_spawn");
+        RunResult pack = pack_executable(
+            context, sample, out,
+            {"--seed", "2102", "--no-target-vm",
+             "--resource-protection", "--string-protection"});
+        if (pack.exit_code != 0) {
+            throw Error("pack --no-target-vm --resource-protection failed: " + pack.err);
+        }
+        RunResult inspect = context.run(tajimari, {"inspect", out});
+        check(inspect.exit_code == 0 &&
+                  contains(inspect.out, "resource-protected") &&
+                  contains(inspect.out, "string-protected") &&
+                  !contains(inspect.out, "target-virtualization"),
+              "inspect --no-target-vm --resource-protection flags: " + inspect.out);
+
+        const auto packed_bytes = tajimari::platform::read_file(out);
+        check(!contains(std::string(packed_bytes.begin(), packed_bytes.end()), kRsrcMarker),
+              "--no-target-vm packed binary hides plaintext .rsrc payload on disk");
+
+        expect_result(context.run(out, {"--check-rsrc"}), 0,
+                      "rsrc=" + kRsrcMarker + "\n", "",
+                      "--no-target-vm --resource-protection live FindResourceW");
+    }
+#endif
+}
+
+void test_windows_exceptions_seh_and_dll(TestContext& context) {
+#if !defined(_WIN32)
+    (void)context;
+    return;
+#else
+    const std::string tajimari = context.binary("tajimari");
+    const std::string exe_bin = context.binary("tajimari_win_exceptions");
+    const std::string dll_bin = context.built_file("tajimari_win_eh_dll.dll");
+
+    // 1. Capture native baseline for standalone EXE and EXE + DLL (multi-threaded).
+    RunResult native_exe = context.run(exe_bin, {});
+    check(native_exe.exit_code == 0 &&
+              contains(native_exe.out, "win_eh cxx=") &&
+              contains(native_exe.out, " seh="),
+          "native win_exceptions standalone passes: " + native_exe.out +
+              " stderr=" + native_exe.err);
+
+    RunResult native_dll = context.run(exe_bin, {"--dll", dll_bin});
+    check(native_dll.exit_code == 0 &&
+              contains(native_dll.out, " dll=286157:45829:105:107:"),
+          "native win_exceptions --dll passes: " + native_dll.out +
+              " stderr=" + native_dll.err);
+
+    // 2. --in-place auto-all on EXE: relocates C++ EH (FH4/FH3) + Windows SEH
+    //    (__try/__except/__finally) into .tjm with rebuilt .pdata & catch funclets.
+    const std::string ip_exe = context.scratch_exe("win_eh_inplace_all");
+    {
+        RunResult pack = pack_executable(
+            context, exe_bin, ip_exe,
+            {"--seed", "2201", "--in-place", "--watermark", "WinEH-Exe-InPlace"});
+        if (pack.exit_code != 0) throw Error("in-place win_exceptions failed: " + pack.err);
+        verify_pe64_inplace_structure(tajimari::platform::read_file(ip_exe),
+                                      "win_exceptions --in-place");
+        expect_result(context.run(ip_exe, {}), 0, native_exe.out, "",
+                      "win_exceptions --in-place C++ EH + SEH");
+        RunResult wm = context.run(
+            tajimari, {"watermark", "scan", ip_exe, "--watermark", "WinEH-Exe-InPlace"});
+        check(wm.exit_code == 0 && contains(wm.out, "match: YES"),
+              "win_exceptions --in-place watermark matches");
+    }
+
+    // 3. --in-place explicit --mutate-function on C++ EH, SEH, and helper functions.
+    {
+        const std::string ip_explicit = context.scratch_exe("win_eh_inplace_explicit");
+        RunResult pack = pack_executable(
+            context, exe_bin, ip_explicit,
+            {"--seed", "2202", "--in-place",
+             "--mutate-function", "win_run_cxx_eh_suite",
+             "--mutate-function", "win_run_seh_suite",
+             "--mutate-function", "win_eh_compute_helper"});
+        if (pack.exit_code != 0) {
+            throw Error("in-place explicit win_exceptions failed: " + pack.err);
+        }
+        check(contains(pack.out, "3 mutated"),
+              "in-place explicit win_exceptions reports 3 mutated: " + pack.out);
+        const auto orig_bytes = tajimari::platform::read_file(exe_bin);
+        const auto ip_bytes = tajimari::platform::read_file(ip_explicit);
+        verify_pe64_inplace_structure(ip_bytes, "win_exceptions --in-place explicit");
+
+        // Verify original win_eh_compute_helper entry is patched with 0xE9 + 0xCC.
+        auto info = tajimari::binary::parse_binary(orig_bytes);
+        uint64_t helper_va = 0;
+        uint64_t helper_sz = 0;
+        for (const auto& fn : tajimari::targetvm::discover_functions(orig_bytes, info)) {
+            if (fn.name == "win_eh_compute_helper" && fn.size > 5) {
+                helper_va = fn.address;
+                helper_sz = fn.size;
+                break;
+            }
+        }
+        check(helper_va != 0, "found win_eh_compute_helper VA");
+        for (const auto& sec : info.sections) {
+            if (sec.executable && helper_va >= sec.address &&
+                helper_va + helper_sz <= sec.address + sec.file_size) {
+                const size_t foff =
+                    static_cast<size_t>(sec.file_offset + (helper_va - sec.address));
+                check(ip_bytes[foff] == 0xE9U && ip_bytes[foff + 5] == 0xCCU,
+                      "mutated PE64 function entry patched with JMP rel32 (0xE9) + INT3 (0xCC)");
+                break;
+            }
+        }
+        expect_result(context.run(ip_explicit, {}), 0, native_exe.out, "",
+                      "win_exceptions --in-place explicit C++ EH + SEH");
+    }
+
+    // 4. Selective VM on EXE: manually mapped PE64 (RtlAddFunctionTable +
+    //    mapped_pe_cxx_eh_veh) running C++ EH + SEH while calling virtualized
+    //    win_eh_compute_helper inside try & catch blocks!
+    const std::string sel_exe = context.scratch_exe("win_eh_selective_vm");
+    {
+        RunResult pack = pack_executable(
+            context, exe_bin, sel_exe,
+            {"--seed", "2203",
+             "--virtualize-function", "win_eh_compute_helper",
+             "--memory-protection", "--import-protection"});
+        if (pack.exit_code != 0) {
+            throw Error("selective VM win_exceptions failed: " + pack.err);
+        }
+        expect_result(context.run(sel_exe, {}), 0, native_exe.out, "",
+                      "win_exceptions Selective VM (mapped PE64 VEH + RtlAddFunctionTable)");
+    }
+
+    // 5. Selective Mixed (Ultra helper + Multi-VM + Memory Protection) on EXE.
+    {
+        const std::string mix_exe = context.scratch_exe("win_eh_ultra_multivm");
+        RunResult pack = pack_executable(
+            context, exe_bin, mix_exe,
+            {"--seed", "2204",
+             "--ultra-function", "win_eh_compute_helper",
+             "--vm-count", "2", "--memory-protection"});
+        if (pack.exit_code != 0) {
+            throw Error("ultra selective win_exceptions failed: " + pack.err);
+        }
+        expect_result(context.run(mix_exe, {}), 0, native_exe.out, "",
+                      "win_exceptions Ultra Selective + Multi-VM");
+    }
+
+    // 6. --no-target-vm spawn path on EXE.
+    {
+        const std::string spawn_exe = context.scratch_exe("win_eh_spawn");
+        RunResult pack = pack_executable(
+            context, exe_bin, spawn_exe, {"--seed", "2205", "--no-target-vm"});
+        if (pack.exit_code != 0) throw Error("spawn win_exceptions failed: " + pack.err);
+        expect_result(context.run(spawn_exe, {}), 0, native_exe.out, "",
+                      "win_exceptions --no-target-vm");
+    }
+
+    // 7. --in-place on Windows DLL (C++ EH + SEH + static TLS) + watermark +
+    //    UTF-8 Chinese DLL filename, loaded from native, --in-place, AND
+    //    Selective-VM executables (with 4-thread concurrent EH/SEH/TLS)!
+    {
+        const std::string cn_dir = context.scratch("测试动态库目录_中文");
+        std::filesystem::create_directories(utf8_fs_path(cn_dir));
+        const std::string ip_dll = cn_dir + "\\异常处理库_中文.dll";
+        RunResult dpack = pack_executable(
+            context, dll_bin, ip_dll,
+            {"--seed", "2206", "--in-place", "--watermark", "WinEH-DLL-InPlace"});
+        if (dpack.exit_code != 0) throw Error("in-place win_eh_dll failed: " + dpack.err);
+        verify_pe64_inplace_structure(tajimari::platform::read_file(ip_dll),
+                                      "win_eh_dll --in-place");
+
+        RunResult dwm_ok = context.run(
+            tajimari, {"watermark", "scan", ip_dll, "--watermark", "WinEH-DLL-InPlace"});
+        check(dwm_ok.exit_code == 0 && contains(dwm_ok.out, "match: YES"),
+              "in-place DLL watermark scan matches: " + dwm_ok.out);
+        RunResult dwm_bad = context.run(
+            tajimari, {"watermark", "scan", ip_dll, "--watermark", "Wrong-DLL-WM"});
+        check(dwm_bad.exit_code == 1 && contains(dwm_bad.out, "match: NO"),
+              "in-place DLL watermark scan rejects wrong watermark");
+
+        // Load UTF-8 in-place mutated DLL from native, --in-place, and Selective-VM EXEs.
+        expect_result(context.run(exe_bin, {"--dll", ip_dll}), 0, native_dll.out, "",
+                      "native EXE loads --in-place Chinese-path EH/SEH/TLS DLL");
+        expect_result(context.run(ip_exe, {"--dll", ip_dll}), 0, native_dll.out, "",
+                      "--in-place EXE loads --in-place Chinese-path EH/SEH/TLS DLL");
+        expect_result(context.run(sel_exe, {"--dll", ip_dll}), 0, native_dll.out, "",
+                      "Selective-VM EXE loads --in-place Chinese-path EH/SEH/TLS DLL");
+
+        // Explicit --mutate-function on all 3 exported DLL functions.
+        const std::string ip_dll_exp = context.scratch("win_eh_dll_explicit.dll");
+        RunResult dpack2 = pack_executable(
+            context, dll_bin, ip_dll_exp,
+            {"--seed", "2207", "--in-place",
+             "--mutate-function", "win_dll_cxx_eh",
+             "--mutate-function", "win_dll_seh",
+             "--mutate-function", "win_dll_tls_step"});
+        if (dpack2.exit_code != 0) {
+            throw Error("in-place explicit win_eh_dll failed: " + dpack2.err);
+        }
+        check(contains(dpack2.out, "3 mutated"),
+              "in-place explicit win_eh_dll reports 3 mutated: " + dpack2.out);
+        verify_pe64_inplace_structure(tajimari::platform::read_file(ip_dll_exp),
+                                      "win_eh_dll --in-place explicit");
+        expect_result(context.run(exe_bin, {"--dll", ip_dll_exp}), 0, native_dll.out, "",
+                      "explicit --in-place EH/SEH/TLS DLL execution");
+    }
+#endif
+}
+
+void test_windows_pdb_map_and_utf8_workflows(TestContext& context) {
+#if !defined(_WIN32)
+    (void)context;
+    return;
+#else
+    const std::string tajimari = context.binary("tajimari");
+    const std::string sample = context.binary("tajimari_win_features");
+    const std::string real_pdb = context.built_file("tajimari_win_features.pdb");
+    const std::string real_map = context.built_file("tajimari_win_features.map");
+
+    RunResult native = context.run(sample, {});
+    check(native.exit_code == 0, "win_features baseline exits 0");
+
+    // 1. Real MSVC .pdb auto-discovery: select `static` internal function
+    //    `win_internal_secret_fn` (present ONLY in PDB per-module DBI S_LPROC32).
+    {
+        const std::string out = context.scratch_exe("win_pdb_autodiscover");
+        RunResult pack = pack_executable(
+            context, sample, out,
+            {"--seed", "2301", "--virtualize-function", "win_internal_secret_fn"});
+        if (pack.exit_code != 0) {
+            throw Error("real PDB auto-discovery pack failed: " + pack.err);
+        }
+        check(contains(pack.out, "1 selected virtualized functions"),
+              "real PDB auto-discovery selected 1 static function: " + pack.out);
+        expect_result(context.run(out, {}), 0, native.out, "",
+                      "real PDB auto-discovery protected run");
+    }
+
+    // 2. Copy executable alone into an isolated directory (no sibling .pdb/.map):
+    //    confirm static & non-exported symbols fail without --symbols, then succeed
+    //    with real MSVC .pdb AND real MSVC /MAP at UTF-8 Chinese paths!
+    const std::string iso_dir = context.scratch("isolated_pe_nosyms");
+    std::filesystem::create_directories(utf8_fs_path(iso_dir));
+    const std::string iso_exe = iso_dir + "\\isolated_win_features.exe";
+    tajimari::platform::write_file(iso_exe, tajimari::platform::read_file(sample));
+
+    expect_cli_fail(context,
+                    {"pack", iso_exe, "--virtualize-function", "win_internal_secret_fn"},
+                    "isolated PE without PDB cannot resolve static function by name");
+    expect_cli_fail(context,
+                    {"pack", iso_exe, "--virtualize-function", "win_map_visible_fn"},
+                    "isolated PE without MAP/PDB cannot resolve non-exported function by name");
+
+    const std::string cn_sym_dir = context.scratch("测试符号与工程_中文");
+    std::filesystem::create_directories(utf8_fs_path(cn_sym_dir));
+    const std::string cn_pdb = cn_sym_dir + "\\真实符号_中文.pdb";
+    const std::string cn_map = cn_sym_dir + "\\链接映射_中文.map";
+    tajimari::platform::write_file(cn_pdb, tajimari::platform::read_file(real_pdb));
+    tajimari::platform::write_file(cn_map, tajimari::platform::read_file(real_map));
+
+    // 2a. Explicit --symbols <chinese .pdb> with --ultra-function + Multi-VM.
+    {
+        const std::string out = cn_sym_dir + "\\符号保护_Ultra.exe";
+        RunResult pack = pack_executable(
+            context, iso_exe, out,
+            {"--seed", "2302", "--symbols", cn_pdb,
+             "--ultra-function", "win_internal_secret_fn", "--vm-count", "2"});
+        if (pack.exit_code != 0) throw Error("explicit Chinese PDB ultra pack failed: " + pack.err);
+        expect_result(context.run(out, {}), 0, native.out, "",
+                      "explicit Chinese real PDB ultra run");
+    }
+
+    // 2b. Explicit --symbols <chinese .pdb> with --in-place --mutate-function.
+    {
+        const std::string out = cn_sym_dir + "\\符号保护_原地.exe";
+        RunResult pack = pack_executable(
+            context, iso_exe, out,
+            {"--seed", "2303", "--in-place", "--symbols", cn_pdb,
+             "--mutate-function", "win_internal_secret_fn"});
+        if (pack.exit_code != 0) throw Error("explicit Chinese PDB in-place failed: " + pack.err);
+        check(contains(pack.out, "1 mutated"),
+              "explicit PDB in-place reports 1 mutated: " + pack.out);
+        expect_result(context.run(out, {}), 0, native.out, "",
+                      "explicit Chinese real PDB in-place run");
+    }
+
+    // 2c. Explicit --symbols <chinese real MSVC .map> with --virtualize-function & --in-place.
+    {
+        const std::string out_vm = cn_sym_dir + "\\映射保护_VM.exe";
+        RunResult pack_vm = pack_executable(
+            context, iso_exe, out_vm,
+            {"--seed", "2304", "--symbols", cn_map,
+             "--virtualize-function", "win_map_visible_fn"});
+        if (pack_vm.exit_code != 0) {
+            throw Error("explicit Chinese MSVC .map VM pack failed: " + pack_vm.err);
+        }
+        check(contains(pack_vm.out, "1 selected virtualized functions"),
+              "explicit MSVC .map selected 1 function: " + pack_vm.out);
+        expect_result(context.run(out_vm, {}), 0, native.out, "",
+                      "explicit Chinese MSVC .map VM run");
+
+        const std::string out_ip = cn_sym_dir + "\\映射保护_原地.exe";
+        RunResult pack_ip = pack_executable(
+            context, iso_exe, out_ip,
+            {"--seed", "2305", "--in-place", "--symbols", cn_map,
+             "--mutate-function", "win_map_visible_fn"});
+        if (pack_ip.exit_code != 0) {
+            throw Error("explicit Chinese MSVC .map in-place pack failed: " + pack_ip.err);
+        }
+        check(contains(pack_ip.out, "1 mutated"),
+              "explicit MSVC .map in-place reports 1 mutated: " + pack_ip.out);
+        expect_result(context.run(out_ip, {}), 0, native.out, "",
+                      "explicit Chinese MSVC .map in-place run");
+    }
+
+    // 3. UTF-8 Chinese .tjproj project + virtual file + watermark scan workflow.
+    {
+        const std::string cn_sdk_in = cn_sym_dir + "\\输入_SDK示例.exe";
+        const std::string cn_sdk_out = cn_sym_dir + "\\输出_SDK工程.exe";
+        const std::string cn_vfile = cn_sym_dir + "\\虚拟资产_中文.txt";
+        const std::string cn_proj = cn_sym_dir + "\\项目配置_中文.tjproj";
+        tajimari::platform::write_file(
+            cn_sdk_in, tajimari::platform::read_file(context.binary("tajimari_sdk_sample")));
+        const std::string vf_payload = "utf8-project-vfile-ok\n";
+        tajimari::platform::write_file(
+            cn_vfile, std::vector<uint8_t>(vf_payload.begin(), vf_payload.end()));
+
+        tajimari::packager::PackRequest req;
+        req.input_path = cn_sdk_in;
+        req.output_path = cn_sdk_out;
+        req.seed = 2306;
+        req.memory_protection = true;
+        req.string_protection = true;
+        req.watermark = tajimari::project::parse_watermark_spec("CN-Project-WM-2026");
+        req.virtual_files.push_back({"config/cn.txt", cn_vfile});
+        tajimari::project::save_project(cn_proj, req);
+
+        RunResult ppack = context.run(tajimari, {"pack", "--project", cn_proj});
+        if (ppack.exit_code != 0) throw Error("Chinese .tjproj pack failed: " + ppack.err);
+        RunResult prun = context.run(cn_sdk_out, {});
+        check(prun.exit_code == 0 &&
+                  contains(prun.out, "protected 1\n") &&
+                  contains(prun.out, "vfiles 1\nvfile config/cn.txt 22 "),
+              "Chinese .tjproj protected SDK binary runs and reads virtual file: " + prun.out);
+        RunResult pwm = context.run(
+            tajimari, {"watermark", "scan", cn_sdk_out, "--watermark", "CN-Project-WM-2026"});
+        check(pwm.exit_code == 0 && contains(pwm.out, "match: YES"),
+              "Chinese .tjproj watermark scan matches: " + pwm.out);
+    }
+
+    // 4. UTF-8 Chinese paths for `vm assemble`, `vm disassemble`, and `vm run --data`.
+    {
+        const std::string cn_asm = cn_sym_dir + "\\脚本_中文.vmasm";
+        const std::string cn_tvm = cn_sym_dir + "\\字节码_中文.tvm";
+        const std::string cn_data = cn_sym_dir + "\\数据_中文.bin";
+        const std::string script =
+            "mov r2, 0\nload32 r3, r0, r2\nadd r3, 100\nret r3\n";
+        tajimari::platform::write_file(
+            cn_asm, std::vector<uint8_t>(script.begin(), script.end()));
+        tajimari::platform::write_file(cn_data, std::vector<uint8_t>{0x2A, 0x00, 0x00, 0x00});
+
+        RunResult a = context.run(tajimari, {"vm", "assemble", cn_asm, "--seed", "77", "-o", cn_tvm});
+        check(a.exit_code == 0, "UTF-8 vm assemble exits 0: " + a.err);
+        RunResult d = context.run(tajimari, {"vm", "disassemble", cn_tvm});
+        check(d.exit_code == 0 && contains(d.out, "Load32"),
+              "UTF-8 vm disassemble prints Load32: " + d.out);
+        RunResult r = context.run(tajimari, {"vm", "run", cn_tvm, "--data", cn_data});
+        check(r.exit_code == 0 && contains(r.out, "VM result: 142"),
+              "UTF-8 vm run reads Chinese --data and computes 142: " + r.out);
+    }
+#endif
+}
+
+void test_windows_pe64_structure_quoting_and_spawn(TestContext& context) {
+#if !defined(_WIN32)
+    (void)context;
+    return;
+#else
+    const std::string tajimari = context.binary("tajimari");
+
+    // 1. PE64 stub brand-scrubbing audit: Export Directory module name & RSDS PDB path.
+    {
+        const std::string neutral_in = context.write_exe(
+            "app_brand_audit", tajimari::platform::read_file(context.binary("tajimari_fibonacci")));
+        const std::string neutral_out = context.scratch_exe("app_brand_audit_out");
+        RunResult pack = pack_executable(context, neutral_in, neutral_out, {"--seed", "2401"});
+        check(pack.exit_code == 0, "brand audit pack exits 0: " + pack.err);
+
+        const auto bytes = tajimari::platform::read_file(neutral_out);
+        const uint32_t nt = tajimari::read_u32(bytes, 0x3C, "PE e_lfanew");
+        const uint16_t nsec = tajimari::read_u16(bytes, nt + 6, "PE nsec");
+        const uint16_t opt_sz = tajimari::read_u16(bytes, nt + 20, "PE opt sz");
+        const size_t opt = static_cast<size_t>(nt) + 24U;
+        const size_t sec_tbl = opt + opt_sz;
+        const uint32_t dd_cnt = tajimari::read_u32(bytes, opt + 108, "PE dd cnt");
+        auto rva_to_off = [&](uint32_t rva) -> std::optional<size_t> {
+            for (uint16_t i = 0; i < nsec; ++i) {
+                const size_t sh = sec_tbl + static_cast<size_t>(i) * 40U;
+                const uint32_t vsz = tajimari::read_u32(bytes, sh + 8, "vsz");
+                const uint32_t va = tajimari::read_u32(bytes, sh + 12, "va");
+                const uint32_t rsz = tajimari::read_u32(bytes, sh + 16, "rsz");
+                const uint32_t roff = tajimari::read_u32(bytes, sh + 20, "roff");
+                if (rva >= va && rva < va + std::max(vsz, rsz)) {
+                    const size_t off = static_cast<size_t>(roff) + (rva - va);
+                    if (off < bytes.size()) return off;
+                }
+            }
+            return std::nullopt;
+        };
+
+        // DataDirectory[0]: Export Directory DLL name must not leak "tajimari".
+        if (dd_cnt > 0) {
+            const uint32_t exp_rva = tajimari::read_u32(bytes, opt + 112, "exp rva");
+            const uint32_t exp_sz = tajimari::read_u32(bytes, opt + 116, "exp sz");
+            if (exp_rva != 0 && exp_sz >= 40) {
+                auto exp_off = rva_to_off(exp_rva);
+                check(exp_off.has_value(), "export directory RVA resolves");
+                const uint32_t name_rva =
+                    tajimari::read_u32(bytes, *exp_off + 12, "exp name rva");
+                auto name_off = rva_to_off(name_rva);
+                check(name_off.has_value(), "export name RVA resolves");
+                std::string exp_name;
+                for (size_t p = *name_off; p < bytes.size() && bytes[p] != 0 && exp_name.size() < 260; ++p) {
+                    unsigned char c = bytes[p];
+                    exp_name.push_back((c >= 'A' && c <= 'Z')
+                                           ? static_cast<char>(c - 'A' + 'a')
+                                           : static_cast<char>(c));
+                }
+                check(!contains(exp_name, "tajimari"),
+                      "PE Export Directory module name scrubbed of tool brand (got: " + exp_name + ")");
+            }
+        }
+
+        // DataDirectory[6]: Any RSDS CodeView debug entry must have zeroed PDB path.
+        if (dd_cnt > 6) {
+            const uint32_t dbg_rva = tajimari::read_u32(bytes, opt + 112 + 48, "dbg rva");
+            const uint32_t dbg_sz = tajimari::read_u32(bytes, opt + 112 + 52, "dbg sz");
+            if (dbg_rva != 0 && dbg_sz >= 28) {
+                if (auto dbg_off = rva_to_off(dbg_rva); dbg_off.has_value()) {
+                    for (size_t pos = 0; pos + 28 <= dbg_sz && *dbg_off + pos + 28 <= bytes.size(); pos += 28) {
+                        const uint32_t type = tajimari::read_u32(bytes, *dbg_off + pos + 12, "dbg type");
+                        const uint32_t sz = tajimari::read_u32(bytes, *dbg_off + pos + 16, "dbg sz");
+                        const uint32_t ptr = tajimari::read_u32(bytes, *dbg_off + pos + 24, "dbg ptr");
+                        if (type == 2U && sz > 24 && static_cast<size_t>(ptr) + sz <= bytes.size() &&
+                            std::memcmp(bytes.data() + ptr, "RSDS", 4) == 0) {
+                            for (size_t k = 24; k < sz; ++k) {
+                                check(bytes[ptr + k] == 0,
+                                      "PE RSDS Debug Directory PDB path is zero-scrubbed");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Windows command-line quoting & UTF-16 GetCommandLineW() preservation across
+    //    Native, Full Target VM, and --no-target-vm spawn paths!
+    {
+        const std::string feat_bin = context.binary("tajimari_win_features");
+        const std::vector<std::string> tricky_args = {
+            "--echo-cmdline",
+            "",
+            "hello world",
+            "say \"hi\"",
+            "C:\\dir\\sub\\",
+            "a\\\"b",
+            "中文-テスト",
+        };
+        const std::string expected_ascii_prefix =
+            "argc=6 [0]=<> [1]=<hello world> [2]=<say \"hi\"> "
+            "[3]=<C:\\dir\\sub\\> [4]=<a\\\"b>";
+        const std::string expected_utf16_marker = "\\u4e2d\\u6587-\\u30c6\\u30b9\\u30c8";
+
+        auto check_cmdline_run = [&](const std::string& bin, const std::string& label) {
+            RunResult r = context.run(bin, tricky_args);
+            check(r.exit_code == 0 &&
+                      contains(r.out, expected_ascii_prefix) &&
+                      contains(r.out, expected_utf16_marker),
+                  label + " preserved tricky Windows quoting & UTF-16 cmdline (got: " +
+                      r.out + " stderr: " + r.err + ")");
+        };
+
+        check_cmdline_run(feat_bin, "native");
+
+        const std::string vm_out = context.scratch_exe("win_quoting_vm");
+        check(pack_executable(context, feat_bin, vm_out, {"--seed", "2402"}).exit_code == 0,
+              "pack win_features for quoting VM");
+        check_cmdline_run(vm_out, "Full Target VM");
+
+        const std::string spawn_out = context.scratch_exe("win_quoting_spawn");
+        check(pack_executable(context, feat_bin, spawn_out,
+                              {"--seed", "2403", "--no-target-vm"}).exit_code == 0,
+              "pack win_features for quoting --no-target-vm");
+        check_cmdline_run(spawn_out, "--no-target-vm spawn");
+    }
+
+    // 3. --no-target-vm child-spawn path: env vars, file I/O, stderr, 24 KiB stdin,
+    //    edge exit codes, and zero leaked rt-* temp directories after exit.
+    {
+        const std::string io_native = context.binary("tajimari_runtime_io");
+        const std::string io_spawn = context.scratch_exe("win_spawn_runtime_io");
+        check(pack_executable(context, io_native, io_spawn,
+                              {"--seed", "2404", "--no-target-vm"}).exit_code == 0,
+              "pack runtime_io --no-target-vm");
+
+        const std::vector<std::pair<std::string, std::string>> env = {
+            {"TAJIMARI_E2E_ENV", "win-spawn-env-99"}};
+        const std::string native_file = context.scratch("win_spawn_io_native.bin");
+        const std::string spawn_file = context.scratch("win_spawn_io_child.bin");
+        const std::vector<std::string> extra = {"", "two words", "q\"uote\\end\\"};
+        auto make_args = [&](const std::string& p) {
+            std::vector<std::string> a = {p};
+            a.insert(a.end(), extra.begin(), extra.end());
+            return a;
+        };
+        RunResult nat_io = context.run(io_native, make_args(native_file), "", env);
+        check(nat_io.exit_code == 0 && contains(nat_io.out, "env=win-spawn-env-99\n"),
+              "native runtime_io for spawn comparison");
+
+        const size_t temp_before = count_windows_rt_temp_dirs();
+        expect_result(context.run(io_spawn, make_args(spawn_file), "", env),
+                      0, nat_io.out, nat_io.err, "--no-target-vm runtime_io");
+        check(tajimari::platform::read_file(spawn_file) ==
+                  tajimari::platform::read_file(native_file),
+              "--no-target-vm runtime_io wrote exact file bytes");
+        const size_t temp_after = count_windows_rt_temp_dirs();
+        check(temp_after <= temp_before,
+              "--no-target-vm cleaned up rt-* temp directory after exit (before=" +
+                  std::to_string(temp_before) + " after=" + std::to_string(temp_after) + ")");
+
+        // 24 KiB stdin piped through --no-target-vm shell -> child checksum.
+        std::string big_in(24576, '\0');
+        uint32_t st = 0x87654321U;
+        for (char& ch : big_in) {
+            st = st * 1664525U + 1013904223U;
+            ch = static_cast<char>(0x21U + ((st >> 24) % 93U));
+        }
+        const uint64_t hash = tajimari::fnv1a64(std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(big_in.data()), big_in.size()));
+        const std::string ck_spawn = context.scratch_exe("win_spawn_checksum");
+        check(pack_executable(context, context.binary("tajimari_checksum"), ck_spawn,
+                              {"--seed", "2405", "--no-target-vm"}).exit_code == 0,
+              "pack checksum --no-target-vm");
+        expect_result(context.run(ck_spawn, {}, big_in), 0,
+                      "fnv1a64=" + tajimari::hex_u64(hash) + "\n", "",
+                      "--no-target-vm 24 KiB stdin");
+
+        // Edge exit codes propagated from child process.
+        const std::string ex_spawn = context.scratch_exe("win_spawn_exit");
+        check(pack_executable(context, context.binary("tajimari_exit_status"), ex_spawn,
+                              {"--seed", "2406", "--no-target-vm"}).exit_code == 0,
+              "pack exit_status --no-target-vm");
+        for (int code : {0, 1, 42, 255}) {
+            const std::string arg = std::to_string(code);
+            expect_result(context.run(ex_spawn, {arg}), code,
+                          "returning " + arg + "\n", "",
+                          "--no-target-vm exit_status " + arg);
+        }
+    }
+
+    // 4. Windows SDK Unicode (UTF-8 -> UTF-16 CJK) license serial metadata roundtrip.
+    {
+        RunResult kg = context.run(
+            tajimari, {"license", "keygen", "--seed", std::string(64, 'a')});
+        check(kg.exit_code == 0, "keygen for Unicode serial test");
+        auto [priv_k, pub_k] = parse_keygen_output(kg.out);
+
+        RunResult gen = context.run(
+            tajimari, {"license", "generate", "--private-key", priv_k,
+                       "--user", "测试用户", "--email", "u@example.com",
+                       "--data", "0102ff"});
+        check(gen.exit_code == 0, "generate Unicode Ed25519 serial: " + gen.err);
+        const std::string serial = trim_newlines(gen.out);
+
+        const std::string sdk_out = context.scratch_exe("win_sdk_unicode_serial");
+        RunResult pack = pack_executable(
+            context, context.binary("tajimari_sdk_full"), sdk_out,
+            {"--seed", "2407", "--license-public-key", pub_k});
+        check(pack.exit_code == 0, "pack sdk_full for Unicode serial test: " + pack.err);
+
+        RunResult run = context.run(sdk_out, {serial});
+        check(run.exit_code == 0 &&
+                  contains(run.out,
+                           "user=\\u6d4b\\u8bd5\\u7528\\u6237 email=u@example.com udata=0102ff\n"),
+              "Windows SDK decodes UTF-8 CJK serial username to exact UTF-16 code units: " +
+                  run.out);
+    }
+#endif
+}
+
 struct TestCase {
     const char* name;
     void (*function)(TestContext&);
@@ -2616,6 +3494,16 @@ int main(int argc, char** argv) {
              test_symbols_project_watermark_and_inplace},
             {"windows UTF-8 paths, .tjsdk section, and zero temp leaks",
              test_windows_utf8_tjsdk_and_temp_hygiene},
+            {"windows native features (TLS, chkstk, Win32 callbacks, delay-load, CPUID/RDTSC)",
+             test_windows_native_features},
+            {"windows PE .rsrc resource protection",
+             test_windows_resource_protection},
+            {"windows C++ exceptions, SEH, and in-place EH/SEH/TLS DLL",
+             test_windows_exceptions_seh_and_dll},
+            {"windows real PDB/MAP symbols and UTF-8 project/VM workflows",
+             test_windows_pdb_map_and_utf8_workflows},
+            {"windows PE64 structure, brand audit, cmdline quoting, spawn, and Unicode SDK",
+             test_windows_pe64_structure_quoting_and_spawn},
             {"crafted bundle rejection", test_crafted_bundle_rejection},
         };
         for (const TestCase& test_case : cases) {

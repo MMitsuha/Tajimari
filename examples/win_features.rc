@@ -1,0 +1,6 @@
+// Embedded Windows PE .rsrc RCDATA resource for --resource-protection E2E tests.
+// Resource ID 101, RT_RCDATA (10).
+101 10
+BEGIN
+    "TAJIMARI-WIN32-RSRC-PAYLOAD-2026"
+END

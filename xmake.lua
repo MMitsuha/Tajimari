@@ -131,6 +131,37 @@ for _, spec in ipairs(example_targets) do
     target_end()
 end
 
+if is_os("windows") then
+    table.insert(e2e_deps, "tajimari_win_features")
+    table.insert(e2e_deps, "tajimari_win_exceptions")
+    table.insert(e2e_deps, "tajimari_win_eh_dll")
+
+    target("tajimari_win_features")
+        set_kind("binary")
+        add_files("examples/win_native_features.cpp", "examples/win_features.rc")
+        -- Always emit a real MSVC .pdb and .map (in both debug and release)
+        -- so Windows E2E tests exercise MSF 7.0 PDB & MSVC /MAP symbol loading.
+        set_symbols("debug")
+        add_syslinks("version", "delayimp")
+        add_ldflags("/DELAYLOAD:version.dll", {force = true})
+        on_config(function (target)
+            local mapfile = path.join(target:targetdir(), target:basename() .. ".map")
+            target:add("ldflags", "/MAP:" .. mapfile, {force = true})
+        end)
+    target_end()
+
+    target("tajimari_win_eh_dll")
+        set_kind("shared")
+        add_files("examples/win_exceptions_dll.cpp")
+    target_end()
+
+    target("tajimari_win_exceptions")
+        set_kind("binary")
+        add_files("examples/win_exceptions.cpp")
+        add_deps("tajimari_win_eh_dll")
+    target_end()
+end
+
 target("tajimari_e2e")
     set_kind("binary")
     add_files("tests/e2e.cpp")
