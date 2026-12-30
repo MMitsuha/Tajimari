@@ -5,6 +5,8 @@
 #include <limits>
 #include <optional>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "tajimari/base.hpp"
 
@@ -110,6 +112,26 @@ class PEImage {
 public:
     PEImage(std::span<const uint8_t> data, BinaryInfo& info)
         : data_(data), info_(info) {}
+
+    std::optional<size_t> try_rva_to_offset(uint32_t rva) const {
+        for (const Section& section : info_.sections) {
+            const uint64_t section_rva = section.address - info_.image_base;
+            const uint64_t section_limit = std::max(section.size, section.file_size);
+            if (rva < section_rva || rva >= section_rva + section_limit) {
+                continue;
+            }
+            const uint64_t delta = rva - section_rva;
+            if (delta >= section.file_size) {
+                return std::nullopt;
+            }
+            const uint64_t offset = section.file_offset + delta;
+            if (offset >= data_.size()) {
+                return std::nullopt;
+            }
+            return static_cast<size_t>(offset);
+        }
+        return std::nullopt;
+    }
 
     size_t rva_to_offset(uint32_t rva, const char* context) const {
         for (const Section& section : info_.sections) {
@@ -334,6 +356,271 @@ void parse_pe_coff_symbols(std::span<const uint8_t> data, BinaryInfo& info,
     }
 }
 
+void parse_pe64_exceptions(PEImage& image, uint32_t exception_rva,
+                           uint32_t exception_size) {
+    if (exception_rva == 0 || exception_size < 12) {
+        return;
+    }
+    const auto data = image.data();
+    auto& info = image.info();
+    const auto table_offset_opt = image.try_rva_to_offset(exception_rva);
+    if (!table_offset_opt.has_value()) {
+        return;
+    }
+    const size_t table_offset = *table_offset_opt;
+    uint64_t avail = data.size() - table_offset;
+    for (const Section& sec : info.sections) {
+        const uint64_t sec_rva = sec.address - info.image_base;
+        const uint64_t sec_span = std::max(sec.size, sec.file_size);
+        if (exception_rva >= sec_rva && exception_rva < sec_rva + sec_span) {
+            const uint64_t delta = exception_rva - sec_rva;
+            if (delta < sec.file_size) {
+                avail = std::min<uint64_t>(avail, sec.file_size - delta);
+            }
+            break;
+        }
+    }
+    const size_t table_bytes =
+        static_cast<size_t>(std::min<uint64_t>(exception_size, avail));
+    const size_t entry_count = std::min<size_t>(table_bytes / 12U, kMaxTableEntries);
+
+    auto in_exec_section = [&](uint64_t begin_va, uint64_t end_va) -> bool {
+        if (begin_va >= end_va) {
+            return false;
+        }
+        for (const Section& sec : info.sections) {
+            if (!sec.executable) {
+                continue;
+            }
+            const uint64_t sec_len = std::max(sec.size, sec.file_size);
+            if (sec_len == 0 || begin_va < sec.address) {
+                continue;
+            }
+            if ((end_va - sec.address) <= sec_len) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    struct RawRuntimeFn {
+        uint32_t begin_rva = 0;
+        uint32_t end_rva = 0;
+        bool is_chained = false;
+    };
+    std::vector<RawRuntimeFn> raw_entries;
+    raw_entries.reserve(entry_count);
+    std::unordered_map<uint32_t, uint32_t> chain_parent;
+
+    for (size_t i = 0; i < entry_count; ++i) {
+        const size_t entry_off = table_offset + i * 12U;
+        const uint32_t begin_rva =
+            read_u32(data, entry_off, "PE runtime function begin");
+        const uint32_t end_rva =
+            read_u32(data, entry_off + 4, "PE runtime function end");
+        const uint32_t unwind_rva =
+            read_u32(data, entry_off + 8, "PE runtime function unwind");
+        if (begin_rva >= end_rva ||
+            end_rva > std::numeric_limits<uint64_t>::max() - info.image_base) {
+            continue;
+        }
+        const uint64_t begin_va = info.image_base + begin_rva;
+        const uint64_t end_va = info.image_base + end_rva;
+        if (!in_exec_section(begin_va, end_va)) {
+            continue;
+        }
+
+        bool is_chained = false;
+        if (unwind_rva != 0) {
+            if (const auto uoff = image.try_rva_to_offset(unwind_rva);
+                uoff.has_value() && *uoff + 4 <= data.size()) {
+                const uint8_t flags = static_cast<uint8_t>((data[*uoff] >> 3) & 0x1FU);
+                if ((flags & 0x04U) != 0) {  // UNW_FLAG_CHAININFO
+                    const uint8_t code_count = data[*uoff + 2];
+                    const size_t codes_bytes =
+                        ((static_cast<size_t>(code_count) + 1U) & ~size_t{1}) * 2U;
+                    if (*uoff + 4U + codes_bytes + 12U <= data.size()) {
+                        const uint32_t parent_begin = read_u32(
+                            data, *uoff + 4U + codes_bytes, "PE chained unwind parent");
+                        is_chained = true;
+                        chain_parent[begin_rva] = parent_begin;
+                    }
+                }
+            }
+        }
+        raw_entries.push_back(RawRuntimeFn{begin_rva, end_rva, is_chained});
+    }
+
+    if (raw_entries.empty()) {
+        return;
+    }
+
+    std::sort(raw_entries.begin(), raw_entries.end(),
+              [](const RawRuntimeFn& a, const RawRuntimeFn& b) {
+                  return a.begin_rva < b.begin_rva ||
+                         (a.begin_rva == b.begin_rva && a.end_rva < b.end_rva);
+              });
+
+    std::vector<uint32_t> primary_order;
+    std::unordered_map<uint32_t, uint32_t> primary_end;
+    primary_order.reserve(raw_entries.size());
+    primary_end.reserve(raw_entries.size());
+    for (const RawRuntimeFn& e : raw_entries) {
+        if (e.is_chained) {
+            continue;
+        }
+        auto [it, inserted] = primary_end.emplace(e.begin_rva, e.end_rva);
+        if (inserted) {
+            primary_order.push_back(e.begin_rva);
+        } else if (e.end_rva > it->second) {
+            it->second = e.end_rva;
+        }
+    }
+
+    // Merge contiguous UNW_FLAG_CHAININFO shrink-wrapped chunks into their
+    // root primary function so function boundaries are not split mid-body.
+    for (const RawRuntimeFn& e : raw_entries) {
+        if (!e.is_chained) {
+            continue;
+        }
+        uint32_t root = e.begin_rva;
+        for (int hops = 0; hops < 16; ++hops) {
+            auto pit = chain_parent.find(root);
+            if (pit == chain_parent.end() || pit->second == root) {
+                break;
+            }
+            root = pit->second;
+        }
+        auto it = primary_end.find(root);
+        if (it != primary_end.end() && e.begin_rva >= root &&
+            e.begin_rva <= it->second && e.end_rva > it->second &&
+            in_exec_section(info.image_base + root, info.image_base + e.end_rva)) {
+            it->second = e.end_rva;
+        }
+    }
+
+    // Follow 5-byte MSVC Incremental Link Table (ILT) `E9 rel32` jump stubs.
+    auto follow_ilt_thunk = [&](uint64_t va) -> std::optional<uint32_t> {
+        if (va < info.image_base || (va - info.image_base) > 0xFFFFFFFFULL) {
+            return std::nullopt;
+        }
+        const uint32_t rva = static_cast<uint32_t>(va - info.image_base);
+        const auto off = image.try_rva_to_offset(rva);
+        if (!off.has_value() || *off + 5U > data.size() || data[*off] != 0xE9U) {
+            return std::nullopt;
+        }
+        const int32_t rel = read_i32(data, *off + 1U, "PE ILT rel32");
+        const int64_t target_signed = static_cast<int64_t>(rva) + 5LL + rel;
+        if (target_signed <= 0 || target_signed > 0xFFFFFFFFLL) {
+            return std::nullopt;
+        }
+        return static_cast<uint32_t>(target_signed);
+    };
+
+    std::unordered_map<uint64_t, size_t> fn_by_addr;
+    fn_by_addr.reserve(info.functions.size() + primary_order.size());
+    for (size_t i = 0; i < info.functions.size(); ++i) {
+        fn_by_addr.emplace(info.functions[i].address, i);
+    }
+    std::unordered_set<uint64_t> known_addrs(info.function_addresses.begin(),
+                                             info.function_addresses.end());
+
+    struct IltThunk {
+        uint64_t address = 0;
+        std::string name;
+        bool is_exported = false;
+    };
+    std::unordered_map<uint64_t, std::string> export_by_addr;
+    export_by_addr.reserve(info.exports.size());
+    std::vector<IltThunk> ilt_thunks;
+    for (const Export& exported : info.exports) {
+        if (exported.name.empty() || exported.address == 0) {
+            continue;
+        }
+        export_by_addr.emplace(exported.address, exported.name);
+        if (exported.address >= info.image_base &&
+            (exported.address - info.image_base) <= 0xFFFFFFFFULL) {
+            const uint32_t exp_rva =
+                static_cast<uint32_t>(exported.address - info.image_base);
+            if (primary_end.find(exp_rva) == primary_end.end()) {
+                if (const auto target_rva = follow_ilt_thunk(exported.address);
+                    target_rva.has_value() && *target_rva != exp_rva) {
+                    const uint64_t target_va = info.image_base + *target_rva;
+                    if (in_exec_section(target_va, target_va + 1)) {
+                        export_by_addr.emplace(target_va, exported.name);
+                        ilt_thunks.push_back(IltThunk{exported.address, exported.name, true});
+                        if (is_main_symbol(exported.name, true) &&
+                            info.main_entry_point == exported.address) {
+                            info.main_entry_point = target_va;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (info.entry_point >= info.image_base &&
+        (info.entry_point - info.image_base) <= 0xFFFFFFFFULL) {
+        const uint32_t entry_rva =
+            static_cast<uint32_t>(info.entry_point - info.image_base);
+        if (primary_end.find(entry_rva) == primary_end.end()) {
+            if (const auto target_rva = follow_ilt_thunk(info.entry_point);
+                target_rva.has_value() && *target_rva != entry_rva) {
+                const uint64_t target_va = info.image_base + *target_rva;
+                if (in_exec_section(target_va, target_va + 1)) {
+                    ilt_thunks.push_back(IltThunk{info.entry_point, {}, false});
+                }
+            }
+        }
+    }
+
+    for (uint32_t begin_rva : primary_order) {
+        const uint32_t end_rva = primary_end[begin_rva];
+        if (begin_rva >= end_rva ||
+            end_rva > std::numeric_limits<uint64_t>::max() - info.image_base) {
+            continue;
+        }
+        const uint64_t begin_va = info.image_base + begin_rva;
+        const uint64_t fn_size = static_cast<uint64_t>(end_rva - begin_rva);
+        if (known_addrs.insert(begin_va).second) {
+            info.function_addresses.push_back(begin_va);
+        }
+        if (auto it = fn_by_addr.find(begin_va); it != fn_by_addr.end()) {
+            FunctionSymbol& dst = info.functions[it->second];
+            if (dst.size == 0) {
+                dst.size = fn_size;
+            }
+        } else {
+            std::string name;
+            bool is_exported = false;
+            if (auto eit = export_by_addr.find(begin_va); eit != export_by_addr.end()) {
+                name = eit->second;
+                is_exported = true;
+            }
+            fn_by_addr.emplace(begin_va, info.functions.size());
+            info.functions.push_back(
+                FunctionSymbol{std::move(name), begin_va, fn_size, is_exported});
+        }
+    }
+
+    // Record exact 5-byte sizes for MSVC Debug ILT jump thunks so downstream
+    // function discovery never overshoots across adjacent ILT entries.
+    for (const IltThunk& thunk : ilt_thunks) {
+        if (known_addrs.insert(thunk.address).second) {
+            info.function_addresses.push_back(thunk.address);
+        }
+        if (auto it = fn_by_addr.find(thunk.address); it != fn_by_addr.end()) {
+            if (info.functions[it->second].size == 0) {
+                info.functions[it->second].size = 5;
+            }
+        } else {
+            fn_by_addr.emplace(thunk.address, info.functions.size());
+            info.functions.push_back(
+                FunctionSymbol{thunk.name, thunk.address, 5, thunk.is_exported});
+        }
+    }
+}
+
 void parse_pe(std::span<const uint8_t> data, BinaryInfo& info) {
     require_range(data, 0, 64, "PE DOS header");
     if (read_u16(data, 0, "PE DOS magic") != 0x5A4D) {
@@ -375,7 +662,7 @@ void parse_pe(std::span<const uint8_t> data, BinaryInfo& info) {
 
     const uint64_t entry_rva = read_u32(data, optional_offset + 16, "PE entry RVA");
     info.image_base = read_word(data, optional_offset + (pe64 ? 24 : 28), pe64, "PE image base");
-    info.entry_point = info.image_base + entry_rva;
+    info.entry_point = entry_rva != 0 ? (info.image_base + entry_rva) : 0;
 
     const uint32_t dir_count_offset = pe64 ? 108 : 92;
     if (optional_size < dir_count_offset + 4) {
@@ -390,6 +677,7 @@ void parse_pe(std::span<const uint8_t> data, BinaryInfo& info) {
     const size_t dirs_offset = optional_offset + dir_count_offset + 4;
     uint32_t export_rva = 0, export_size = 0;
     uint32_t import_rva = 0, import_size = 0;
+    uint32_t exception_rva = 0, exception_size = 0;
     if (directory_count > 0) {
         export_rva = read_u32(data, dirs_offset, "PE export directory RVA");
         export_size = read_u32(data, dirs_offset + 4, "PE export directory size");
@@ -397,6 +685,10 @@ void parse_pe(std::span<const uint8_t> data, BinaryInfo& info) {
     if (directory_count > 1) {
         import_rva = read_u32(data, dirs_offset + 8, "PE import directory RVA");
         import_size = read_u32(data, dirs_offset + 12, "PE import directory size");
+    }
+    if (directory_count > 3) {
+        exception_rva = read_u32(data, dirs_offset + 24, "PE exception directory RVA");
+        exception_size = read_u32(data, dirs_offset + 28, "PE exception directory size");
     }
 
     const size_t section_table_offset = require_table(
@@ -436,6 +728,9 @@ void parse_pe(std::span<const uint8_t> data, BinaryInfo& info) {
         }
     }
     parse_pe_coff_symbols(data, info, symbol_table_offset, symbol_count);
+    if (pe64 && info.architecture == Architecture::X86_64) {
+        parse_pe64_exceptions(image, exception_rva, exception_size);
+    }
 }
 
 // ---------------------------------------------------------------------------

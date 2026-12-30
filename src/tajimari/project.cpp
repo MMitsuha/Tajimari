@@ -167,7 +167,13 @@ void save_project(const std::string& path,
 
 packager::PackRequest load_project(const std::string& path) {
     const std::vector<uint8_t> raw = platform::read_file(path);
-    const std::string text(reinterpret_cast<const char*>(raw.data()), raw.size());
+    std::string text(reinterpret_cast<const char*>(raw.data()), raw.size());
+    if (text.size() >= 3 &&
+        static_cast<unsigned char>(text[0]) == 0xEF &&
+        static_cast<unsigned char>(text[1]) == 0xBB &&
+        static_cast<unsigned char>(text[2]) == 0xBF) {
+        text.erase(0, 3);
+    }
     std::istringstream in(text);
 
     packager::PackRequest req;

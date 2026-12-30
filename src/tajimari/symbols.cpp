@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -17,6 +18,16 @@
 namespace tajimari::symbols {
 
 namespace {
+
+std::filesystem::path utf8_path(std::string_view s) {
+    return std::filesystem::path(std::u8string_view(
+        reinterpret_cast<const char8_t*>(s.data()), s.size()));
+}
+
+std::string path_to_utf8(const std::filesystem::path& p) {
+    const std::u8string u8 = p.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
 
 bool is_in_executable_text(uint64_t address, const binary::BinaryInfo& info) {
     for (const binary::Section& sec : info.sections) {
@@ -57,7 +68,7 @@ bool try_parse_hex(const std::string& token, uint64_t& out) {
 
 std::string resolve_dsym_dwarf_file(const std::string& path) {
     std::error_code ec;
-    const std::filesystem::path p(path);
+    const std::filesystem::path p = utf8_path(path);
     if (!std::filesystem::is_directory(p, ec)) {
         return path;
     }
@@ -67,7 +78,7 @@ std::string resolve_dsym_dwarf_file(const std::string& path) {
     }
     for (const auto& entry : std::filesystem::directory_iterator(dwarf_dir, ec)) {
         if (entry.is_regular_file(ec)) {
-            return entry.path().string();
+            return path_to_utf8(entry.path());
         }
     }
     return {};
@@ -305,47 +316,150 @@ std::vector<binary::FunctionSymbol> parse_pdb_symbols(
         return section_vas[segment - 1] + offset;
     };
 
-    const std::vector<uint8_t> sym_stream = load_stream(sym_record_stream);
-    std::vector<binary::FunctionSymbol> out;
-    size_t pos = 0;
-    while (pos + 4 <= sym_stream.size()) {
-        const uint16_t rec_len = read_u16(sym_stream, pos, "CV record len");
-        const uint16_t rec_kind = read_u16(sym_stream, pos + 2, "CV record kind");
-        if (rec_len < 2 || pos + 2 + rec_len > sym_stream.size()) break;
-        const size_t body = pos + 4;
-        const size_t end = pos + 2 + rec_len;
-        pos = end;
+    struct PdbEntry {
+        binary::FunctionSymbol sym;
+        bool from_proc32 = false;
+    };
+    std::vector<PdbEntry> entries;
+    std::unordered_map<uint64_t, size_t> index_by_va;
 
-        auto read_cstr = [&](size_t at) -> std::string {
-            if (at >= end) return {};
-            size_t len = 0;
-            while (at + len < end && sym_stream[at + len] != 0) ++len;
-            return std::string(
-                reinterpret_cast<const char*>(sym_stream.data() + at), len);
-        };
+    auto is_main_name = [](std::string_view name) {
+        return name == "main" || name == "_main" || name == "wmain" ||
+               name == "WinMain" || name == "wWinMain";
+    };
+    auto is_decorated_name = [](std::string_view name) {
+        return !name.empty() && (name[0] == '?' || name.rfind("_Z", 0) == 0);
+    };
 
-        if (rec_kind == 0x110EU && body + 10 < end) {  // S_PUB32
-            const uint32_t offset = read_u32(sym_stream, body + 4, "S_PUB32 offset");
-            const uint16_t seg = read_u16(sym_stream, body + 8, "S_PUB32 seg");
-            const std::string name = read_cstr(body + 10);
-            const uint64_t va = resolve_seg_off(seg, offset);
-            if (!name.empty() && va != 0 && is_in_executable_text(va, target_info)) {
-                out.push_back(binary::FunctionSymbol{name, va, 0, true});
+    auto record_symbol = [&](std::string name, uint64_t va, uint64_t size,
+                             bool exported, bool from_proc32) {
+        if (name.empty() || va == 0 || !is_in_executable_text(va, target_info)) {
+            return;
+        }
+        auto it = index_by_va.find(va);
+        if (it == index_by_va.end()) {
+            index_by_va.emplace(va, entries.size());
+            entries.push_back(PdbEntry{
+                binary::FunctionSymbol{std::move(name), va, size, exported},
+                from_proc32});
+            return;
+        }
+        PdbEntry& dst = entries[it->second];
+        if (from_proc32 && size > 0) {
+            if (!dst.from_proc32 || dst.sym.size == 0) {
+                dst.sym.size = size;
             }
-        } else if ((rec_kind == 0x110FU || rec_kind == 0x1110U ||
-                    rec_kind == 0x1146U || rec_kind == 0x1147U) &&
-                   body + 35 < end) {
-            // S_LPROC32 / S_GPROC32 / S_LPROC32_ID / S_GPROC32_ID
-            const uint32_t code_len = read_u32(sym_stream, body + 12, "PROC32 len");
-            const uint32_t offset = read_u32(sym_stream, body + 28, "PROC32 offset");
-            const uint16_t seg = read_u16(sym_stream, body + 32, "PROC32 seg");
-            const std::string name = read_cstr(body + 35);
-            const uint64_t va = resolve_seg_off(seg, offset);
-            const bool exported = (rec_kind == 0x1110U || rec_kind == 0x1147U);
-            if (!name.empty() && va != 0 && is_in_executable_text(va, target_info)) {
-                out.push_back(binary::FunctionSymbol{name, va, code_len, exported});
+        } else if (dst.sym.size == 0 && size > 0) {
+            dst.sym.size = size;
+        }
+        dst.sym.is_exported = dst.sym.is_exported || exported;
+        if (!is_main_name(dst.sym.name)) {
+            if (is_main_name(name)) {
+                dst.sym.name = std::move(name);
+            } else if (from_proc32 && !dst.from_proc32) {
+                if (!is_decorated_name(name) || is_decorated_name(dst.sym.name)) {
+                    dst.sym.name = std::move(name);
+                }
+            } else if (is_decorated_name(dst.sym.name) && !is_decorated_name(name)) {
+                dst.sym.name = std::move(name);
             }
         }
+        dst.from_proc32 = dst.from_proc32 || from_proc32;
+    };
+
+    auto parse_cv_records = [&](std::span<const uint8_t> stream,
+                                size_t start_offset, bool allow_pub32) {
+        size_t pos = start_offset;
+        while (pos + 4 <= stream.size()) {
+            const uint16_t rec_len = read_u16(stream, pos, "CV record len");
+            const uint16_t rec_kind = read_u16(stream, pos + 2, "CV record kind");
+            if (rec_len < 2 || pos + 2 + rec_len > stream.size()) break;
+            const size_t body = pos + 4;
+            const size_t end = pos + 2 + rec_len;
+            pos = end;
+
+            auto read_cstr = [&](size_t at) -> std::string {
+                if (at >= end) return {};
+                size_t len = 0;
+                while (at + len < end && stream[at + len] != 0) ++len;
+                return std::string(
+                    reinterpret_cast<const char*>(stream.data() + at), len);
+            };
+
+            if (allow_pub32 && rec_kind == 0x110EU && body + 10 < end) {  // S_PUB32
+                const uint32_t offset = read_u32(stream, body + 4, "S_PUB32 offset");
+                const uint16_t seg = read_u16(stream, body + 8, "S_PUB32 seg");
+                const std::string name = read_cstr(body + 10);
+                const uint64_t va = resolve_seg_off(seg, offset);
+                record_symbol(name, va, 0, true, false);
+            } else if ((rec_kind == 0x110FU || rec_kind == 0x1110U ||
+                        rec_kind == 0x1146U || rec_kind == 0x1147U) &&
+                       body + 35 < end) {
+                // S_LPROC32 / S_GPROC32 / S_LPROC32_ID / S_GPROC32_ID
+                const uint32_t code_len = read_u32(stream, body + 12, "PROC32 len");
+                const uint32_t offset = read_u32(stream, body + 28, "PROC32 offset");
+                const uint16_t seg = read_u16(stream, body + 32, "PROC32 seg");
+                const std::string name = read_cstr(body + 35);
+                const uint64_t va = resolve_seg_off(seg, offset);
+                const bool exported = (rec_kind == 0x1110U || rec_kind == 0x1147U);
+                record_symbol(name, va, code_len, exported, true);
+            }
+        }
+    };
+
+    // 1. Global symbol record stream (S_PUB32 and any top-level PROC32 records).
+    const std::vector<uint8_t> sym_stream = load_stream(sym_record_stream);
+    parse_cv_records(sym_stream, 0, true);
+
+    // 2. Per-module DBI symbol streams (starts at offset 64 of DBI stream 3,
+    //    length mod_info_sz): extracts exact code_len and internal/static/lambda
+    //    PROC32 symbols missing from the global S_PUB32 stream.
+    if (mod_info_sz > 0 && dbi.size() > 64) {
+        const size_t mod_info_end = static_cast<size_t>(
+            std::min<uint64_t>(64ULL + mod_info_sz, dbi.size()));
+        size_t mod_pos = 64;
+        std::unordered_set<uint16_t> visited_mod_streams;
+        while (mod_pos + 64 <= mod_info_end) {
+            const uint16_t mod_sym_stream =
+                read_u16(dbi, mod_pos + 34, "DBI module sym stream");
+            const uint32_t sym_byte_size =
+                read_u32(dbi, mod_pos + 36, "DBI module sym byte size");
+
+            size_t p = mod_pos + 64;
+            while (p < mod_info_end && dbi[p] != 0) ++p;
+            if (p >= mod_info_end) break;
+            ++p;  // NUL after module_name
+            while (p < mod_info_end && dbi[p] != 0) ++p;
+            if (p >= mod_info_end) break;
+            ++p;  // NUL after obj_file_name
+            const size_t next_pos = (p + 3U) & ~size_t{3};
+            if (next_pos <= mod_pos) break;
+            mod_pos = next_pos;
+
+            if (mod_sym_stream == 0xFFFFU || sym_byte_size <= 4U) {
+                continue;
+            }
+            if (!visited_mod_streams.insert(mod_sym_stream).second) {
+                continue;
+            }
+            const std::vector<uint8_t> mod_stream = load_stream(mod_sym_stream);
+            if (mod_stream.size() <= 4U) {
+                continue;
+            }
+            const uint32_t sig = read_u32(mod_stream, 0, "CV module signature");
+            if (sig != 4U && sig != 2U && sig != 1U) {
+                continue;
+            }
+            const size_t sym_limit = std::min<size_t>(mod_stream.size(), sym_byte_size);
+            parse_cv_records(
+                std::span<const uint8_t>(mod_stream.data(), sym_limit), 4, false);
+        }
+    }
+
+    std::vector<binary::FunctionSymbol> out;
+    out.reserve(entries.size());
+    for (PdbEntry& entry : entries) {
+        out.push_back(std::move(entry.sym));
     }
     return out;
 }
@@ -355,33 +469,33 @@ std::vector<binary::FunctionSymbol> parse_pdb_symbols(
 std::string auto_discover_symbols(const std::string& binary_path) {
     if (binary_path.empty()) return {};
     std::error_code ec;
-    const std::filesystem::path p(binary_path);
+    const std::filesystem::path p = utf8_path(binary_path);
     const std::filesystem::path dir = p.parent_path();
-    const std::string stem = p.stem().string();
+    const std::string stem = path_to_utf8(p.stem());
 
     // 1. macOS <binary>.dSYM bundle
-    const std::filesystem::path dsym = std::filesystem::path(binary_path + ".dSYM");
+    const std::filesystem::path dsym = utf8_path(binary_path + ".dSYM");
     if (std::filesystem::is_directory(dsym, ec) && !ec) {
-        return dsym.string();
+        return path_to_utf8(dsym);
     }
     // 2. Windows <stem>.pdb
-    const std::filesystem::path pdb = dir.empty() ? std::filesystem::path(stem + ".pdb")
-                                                  : (dir / (stem + ".pdb"));
+    const std::filesystem::path pdb =
+        dir.empty() ? utf8_path(stem + ".pdb") : (dir / utf8_path(stem + ".pdb"));
     ec.clear();
     if (std::filesystem::is_regular_file(pdb, ec) && !ec) {
-        return pdb.string();
+        return path_to_utf8(pdb);
     }
     // 3. Linker <binary>.map or <stem>.map
-    const std::filesystem::path map1 = std::filesystem::path(binary_path + ".map");
+    const std::filesystem::path map1 = utf8_path(binary_path + ".map");
     ec.clear();
     if (std::filesystem::is_regular_file(map1, ec) && !ec) {
-        return map1.string();
+        return path_to_utf8(map1);
     }
-    const std::filesystem::path map2 = dir.empty() ? std::filesystem::path(stem + ".map")
-                                                   : (dir / (stem + ".map"));
+    const std::filesystem::path map2 =
+        dir.empty() ? utf8_path(stem + ".map") : (dir / utf8_path(stem + ".map"));
     ec.clear();
     if (std::filesystem::is_regular_file(map2, ec) && !ec) {
-        return map2.string();
+        return path_to_utf8(map2);
     }
     return {};
 }
@@ -429,6 +543,13 @@ size_t merge_external_symbols(
     std::unordered_set<uint64_t> known_addrs(info.function_addresses.begin(),
                                              info.function_addresses.end());
 
+    const bool is_pe = info.format == binary::Format::PE;
+    auto is_main = [is_pe](std::string_view name) {
+        if (name == "main" || name == "_main") return true;
+        return is_pe && (name == "wmain" || name == "WinMain" ||
+                         name == "wWinMain");
+    };
+
     size_t merged = 0;
     for (const binary::FunctionSymbol& sym : external_symbols) {
         if (sym.name.empty() || sym.address == 0) continue;
@@ -436,12 +557,25 @@ size_t merge_external_symbols(
             binary::FunctionSymbol& dst = info.functions[it->second];
             if (dst.name.empty() || dst.name.rfind("sub_", 0) == 0) {
                 dst.name = sym.name;
+                dst.is_exported = dst.is_exported || sym.is_exported;
+                if (sym.size > 0) {
+                    dst.size = sym.size;
+                }
                 ++merged;
             } else if (dst.name != sym.name) {
                 // Keep external symbol as an alias so explicit --symbols names
                 // remain selectable even on unstripped debug binaries.
-                info.functions.push_back(sym);
+                binary::FunctionSymbol alias = sym;
+                if (alias.size == 0 && dst.size > 0) {
+                    alias.size = dst.size;
+                }
+                info.functions.push_back(std::move(alias));
                 ++merged;
+            } else {
+                dst.is_exported = dst.is_exported || sym.is_exported;
+                if (sym.size > 0) {
+                    dst.size = sym.size;
+                }
             }
             if (dst.size == 0 && sym.size > 0) {
                 dst.size = sym.size;
@@ -454,8 +588,7 @@ size_t merge_external_symbols(
         if (known_addrs.insert(sym.address).second) {
             info.function_addresses.push_back(sym.address);
         }
-        if (info.main_entry_point == 0 &&
-            (sym.name == "main" || sym.name == "_main")) {
+        if (info.main_entry_point == 0 && is_main(sym.name)) {
             info.main_entry_point = sym.address;
         }
     }

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -15,6 +16,16 @@
 namespace tajimari::packager {
 
 namespace {
+
+std::filesystem::path utf8_path(std::string_view s) {
+    return std::filesystem::path(std::u8string_view(
+        reinterpret_cast<const char8_t*>(s.data()), s.size()));
+}
+
+std::string path_to_utf8(const std::filesystem::path& p) {
+    const std::u8string u8 = p.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
 
 void report_progress(const ProgressCallback& cb, int percent,
                      const std::string& stage) {
@@ -88,6 +99,45 @@ std::vector<targetvm::FunctionRule> resolve_function_rules(
         return false;
     };
 
+    auto apply_name_matches = [&](const std::string& spec, auto&& apply_fn) -> bool {
+        std::vector<const targetvm::FunctionInfo*> matches;
+        for (const targetvm::FunctionInfo& fn : discovered) {
+            if (name_matches(fn.name, spec)) {
+                matches.push_back(&fn);
+            }
+        }
+        if (matches.empty()) {
+            for (const binary::FunctionSymbol& sym : info.functions) {
+                if (name_matches(sym.name, spec)) {
+                    for (const targetvm::FunctionInfo& fn : discovered) {
+                        if (fn.address == sym.address) {
+                            matches.push_back(&fn);
+                        }
+                    }
+                }
+            }
+        }
+        if (matches.empty()) {
+            return false;
+        }
+        // If a symbol resolves to both a tiny ILT/jump thunk (<= 5 B) and a
+        // full function body, prefer the real function body(s).
+        bool has_non_thunk = false;
+        for (const targetvm::FunctionInfo* fn : matches) {
+            if (fn->size > 5U) {
+                has_non_thunk = true;
+                break;
+            }
+        }
+        for (const targetvm::FunctionInfo* fn : matches) {
+            if (has_non_thunk && fn->size <= 5U) {
+                continue;
+            }
+            apply_fn(fn->address);
+        }
+        return true;
+    };
+
     auto resolve_spec = [&](const std::string& spec,
                             targetvm::ProtectionMode mode, bool lock_flag) {
         bool matched = false;
@@ -100,24 +150,8 @@ std::vector<targetvm::FunctionRule> resolve_function_rules(
             }
         }
         if (!matched) {
-            for (const targetvm::FunctionInfo& fn : discovered) {
-                if (name_matches(fn.name, spec)) {
-                    upsert(fn.address, mode, lock_flag);
-                    matched = true;
-                }
-            }
-        }
-        if (!matched) {
-            for (const binary::FunctionSymbol& sym : info.functions) {
-                if (name_matches(sym.name, spec)) {
-                    for (const targetvm::FunctionInfo& fn : discovered) {
-                        if (fn.address == sym.address) {
-                            upsert(fn.address, mode, lock_flag);
-                            matched = true;
-                        }
-                    }
-                }
-            }
+            matched = apply_name_matches(
+                spec, [&](uint64_t addr) { upsert(addr, mode, lock_flag); });
         }
         if (!matched) {
             throw Error("function not found in target: " + spec);
@@ -163,22 +197,7 @@ std::vector<targetvm::FunctionRule> resolve_function_rules(
             }
         }
         if (!matched) {
-            for (const targetvm::FunctionInfo& fn : discovered) {
-                if (name_matches(fn.name, spec)) {
-                    mark_locked(fn.address);
-                }
-            }
-        }
-        if (!matched) {
-            for (const binary::FunctionSymbol& sym : info.functions) {
-                if (name_matches(sym.name, spec)) {
-                    for (const targetvm::FunctionInfo& fn : discovered) {
-                        if (fn.address == sym.address) {
-                            mark_locked(fn.address);
-                        }
-                    }
-                }
-            }
+            matched = apply_name_matches(spec, mark_locked);
         }
         if (!matched) {
             throw Error("function not found in target: " + spec);
@@ -201,12 +220,12 @@ std::vector<targetvm::FunctionRule> resolve_function_rules(
 }  // namespace
 
 std::string default_pack_output(const std::string& input_path) {
-    const std::filesystem::path path(input_path);
+    const std::filesystem::path path = utf8_path(input_path);
     const std::string filename =
-        path.stem().string() + "_protected" + path.extension().string();
+        path_to_utf8(path.stem()) + "_protected" + path_to_utf8(path.extension());
     return path.parent_path().empty()
         ? filename
-        : (path.parent_path() / filename).string();
+        : path_to_utf8(path.parent_path() / utf8_path(filename));
 }
 
 std::string find_default_stub(const std::string& reference_executable) {
@@ -214,10 +233,11 @@ std::string find_default_stub(const std::string& reference_executable) {
         return {};
     }
     std::error_code ec;
+    const std::filesystem::path input_ref = utf8_path(reference_executable);
     std::filesystem::path ref_path =
-        std::filesystem::weakly_canonical(reference_executable, ec);
+        std::filesystem::weakly_canonical(input_ref, ec);
     if (ec || ref_path.empty()) {
-        ref_path = std::filesystem::path(reference_executable);
+        ref_path = input_ref;
     }
     const std::filesystem::path dir = ref_path.parent_path();
     if (dir.empty()) {
@@ -231,7 +251,7 @@ std::string find_default_stub(const std::string& reference_executable) {
     const std::filesystem::path candidate = dir / stub_name;
     ec.clear();
     if (std::filesystem::is_regular_file(candidate, ec) && !ec) {
-        return candidate.string();
+        return path_to_utf8(candidate);
     }
     return {};
 }
@@ -317,17 +337,95 @@ PackResult pack_executable(const PackRequest& request,
             request.seed.has_value() ? (*request.seed == 0 ? 1ULL : *request.seed) : random_u64();
         std::vector<targetvm::FunctionRule> rules =
             resolve_function_rules(target, info, request);
+        const auto all_fns = targetvm::discover_functions(target, info);
+        auto is_sdk_section = [](const std::string& sec) {
+            return sec == ".tjsdk" || sec == "__tjsdk";
+        };
+        const uint64_t min_patch_size =
+            info.architecture == binary::Architecture::X86_64 ? 5ULL : 4ULL;
         if (rules.empty()) {
-            const auto all_fns = targetvm::discover_functions(target, info);
-            auto is_crt_helper = [](const std::string& name) {
-                return name == "_start" || name == "deregister_tm_clones" ||
-                       name == "register_tm_clones" ||
-                       name == "__do_global_dtors_aux" ||
-                       name == "frame_dummy" || name == "_init" ||
-                       name == "_fini";
+            auto is_crt_helper = [&](const targetvm::FunctionInfo& fn) -> bool {
+                const std::string& name = fn.name;
+                if (name == "_start" || name == "deregister_tm_clones" ||
+                    name == "register_tm_clones" ||
+                    name == "__do_global_dtors_aux" ||
+                    name == "frame_dummy" || name == "_init" ||
+                    name == "_fini") {
+                    return true;
+                }
+                if (info.format == binary::Format::PE) {
+                    if (info.entry_point != 0 && fn.address == info.entry_point) {
+                        return true;
+                    }
+                    auto starts_with = [&](std::string_view prefix) {
+                        return name.size() >= prefix.size() &&
+                               name.compare(0, prefix.size(), prefix) == 0;
+                    };
+                    if (name == "mainCRTStartup" ||
+                        name == "wmainCRTStartup" ||
+                        name == "WinMainCRTStartup" ||
+                        name == "wWinMainCRTStartup" ||
+                        name == "_DllMainCRTStartup" ||
+                        name == "DllMainCRTStartup" ||
+                        name == "_CRT_INIT" ||
+                        name == "dllmain_dispatch" ||
+                        name == "dllmain_crt_dispatch" ||
+                        name == "dllmain_crt_process_attach" ||
+                        name == "dllmain_crt_process_detach" ||
+                        name == "dllmain_raw" ||
+                        name == "pre_c_initialization" ||
+                        name == "post_pgo_initialization" ||
+                        name == "pre_cpp_initialization" ||
+                        name == "__chkstk" ||
+                        name == "__C_specific_handler" ||
+                        name == "atexit" ||
+                        name == "_atexit" ||
+                        name == "_onexit" ||
+                        name == "at_quick_exit" ||
+                        name == "__crt_debugger_hook" ||
+                        name == "__get_entropy" ||
+                        name == "__processor_features_init" ||
+                        name == "_get_startup_argv_mode" ||
+                        name == "NtCurrentTeb" ||
+                        name == "find_pe_section" ||
+                        name == "is_potentially_valid_image_base" ||
+                        name == "ReadNoFence64" ||
+                        name == "ReadPointerNoFence" ||
+                        starts_with("__scrt_") ||
+                        starts_with("_scrt_") ||
+                        starts_with("__security_") ||
+                        starts_with("__report_") ||
+                        starts_with("__isa_available") ||
+                        starts_with("_guard_") ||
+                        starts_with("_alloca_probe") ||
+                        starts_with("__GSHandlerCheck") ||
+                        starts_with("__CxxFrameHandler") ||
+                        starts_with("__castguard_") ||
+                        starts_with("_RTC_") ||
+                        starts_with("__acrt_") ||
+                        starts_with("__vcrt_") ||
+                        starts_with("__local_stdio_") ||
+                        starts_with("__DecodeWodOpcode") ||
+                        starts_with("__GetV3FrameOffset") ||
+                        starts_with("__GetWodSize") ||
+                        name.find("_GsFailureOnError") != std::string::npos ||
+                        name.find("__GSGetFrameOffset") != std::string::npos ||
+                        name.find("__GSGetV3FrameOffset") != std::string::npos ||
+                        name.find("$dtor$") != std::string::npos ||
+                        name.find("$catch$") != std::string::npos ||
+                        name.find("$filt$") != std::string::npos ||
+                        name.find("$fin$") != std::string::npos ||
+                        name.find("::filt$") != std::string::npos ||
+                        name.find("::fin$") != std::string::npos) {
+                        return true;
+                    }
+                }
+                return false;
             };
             for (const targetvm::FunctionInfo& fn : all_fns) {
-                if (fn.size >= 8 && !fn.is_initializer && !is_crt_helper(fn.name)) {
+                if (fn.size >= 8 && fn.size >= min_patch_size &&
+                    !fn.is_initializer && !is_sdk_section(fn.section) &&
+                    !is_crt_helper(fn)) {
                     rules.push_back(targetvm::FunctionRule{
                         fn.address, targetvm::ProtectionMode::Mutation, false});
                 }
@@ -336,10 +434,11 @@ PackResult pack_executable(const PackRequest& request,
         if (rules.empty()) {
             throw Error("no functions found for in-place mutation");
         }
-        const auto all_fns = targetvm::discover_functions(target, info);
         std::unordered_map<uint64_t, const targetvm::FunctionInfo*> by_addr;
         for (const auto& fn : all_fns) by_addr.emplace(fn.address, &fn);
 
+        const bool explicit_rules =
+            !request.mutate_function_names.empty() || !request.function_rules.empty();
         std::vector<mutator::MutatedFunction> mutated;
         for (const targetvm::FunctionRule& rule : rules) {
             if (rule.mode != targetvm::ProtectionMode::Mutation) {
@@ -348,13 +447,25 @@ PackResult pack_executable(const PackRequest& request,
             auto it = by_addr.find(rule.address);
             if (it == by_addr.end()) continue;
             const targetvm::FunctionInfo& fn = *it->second;
+            if (is_sdk_section(fn.section)) {
+                if (explicit_rules) {
+                    throw Error("cannot mutate SDK function in " + fn.section + ": " + fn.name);
+                }
+                continue;
+            }
+            if (fn.size < min_patch_size) {
+                if (explicit_rules) {
+                    throw Error("function " + fn.name + " (" + std::to_string(fn.size) +
+                                " B) is too small for in-place patch");
+                }
+                continue;
+            }
             try {
                 uint64_t s = seed ^ (fn.address * 0x9E3779B97F4A7C15ULL);
                 mutated.push_back(mutator::mutate_native_function(
                     target, info, fn.address, fn.size, splitmix64(s) | 1ULL));
             } catch (const Error& err) {
-                if (!request.mutate_function_names.empty() ||
-                    !request.function_rules.empty()) {
+                if (explicit_rules) {
                     throw;
                 }
                 result.warnings.push_back(
@@ -376,7 +487,7 @@ PackResult pack_executable(const PackRequest& request,
 #if defined(__APPLE__)
         if (info.format == binary::Format::MachO) {
             std::string target_id =
-                std::filesystem::path(request.input_path).stem().string();
+                path_to_utf8(utf8_path(request.input_path).stem());
             if (target_id.empty()) target_id = "app";
             platform::ad_hoc_sign(output_path, target_id);
         }
@@ -415,7 +526,7 @@ PackResult pack_executable(const PackRequest& request,
                               m == 0xBEBAFECAU || m == 0xCAFEBABEU;
         if (is_macho) {
             std::string target_id =
-                std::filesystem::path(request.input_path).stem().string();
+                path_to_utf8(utf8_path(request.input_path).stem());
             if (target_id.empty()) {
                 target_id = "app";
             }
@@ -429,7 +540,7 @@ PackResult pack_executable(const PackRequest& request,
                 // Keep original shell bytes if codesign is unavailable.
             }
             std::error_code ec;
-            std::filesystem::remove_all(tmp_dir, ec);
+            std::filesystem::remove_all(utf8_path(tmp_dir), ec);
         }
     }
 #endif
@@ -582,10 +693,15 @@ PackResult pack_executable(const PackRequest& request,
         return n;
     };
 
-    // Target VM startup models a user-level main(argc, argv). Mach-O LC_MAIN
-    // provides it directly; ELF/PE use a discovered main symbol or _start recovery.
-    if (request.target_vm &&
-        (info.format == binary::Format::MachO || info.main_entry_point != 0)) {
+    // Target VM startup models a user-level entry point. Mach-O LC_MAIN
+    // provides it directly; PE64 enters via its PE entry point (mainCRTStartup)
+    // or discovered main; ELF uses a discovered main symbol or _start recovery.
+    const bool has_target_entry =
+        info.format == binary::Format::MachO ||
+        (info.format == binary::Format::PE && info.entry_point != 0 &&
+         info.entry_point != info.image_base) ||
+        info.main_entry_point != 0;
+    if (request.target_vm && has_target_entry) {
         report_progress(progress, 35,
                         selective ? "Translating/mutating selected functions..."
                                   : "Translating user machine code to TJVM bytecode...");
@@ -665,6 +781,11 @@ PackResult pack_executable(const PackRequest& request,
         result.warnings.push_back(
             "Target user-function VM translation unavailable: "
             "could not locate main entry point");
+    } else if (request.target_vm && info.format == binary::Format::PE) {
+        result.warnings.push_back(
+            "Target user-function VM translation unavailable: "
+            "could not locate PE entry point or main symbol "
+            "(provide /DEBUG .pdb, .map, or /EXPORT:main)");
     }
 
     report_progress(progress, 70, "Applying string/resource protection & runtime trailer...");
