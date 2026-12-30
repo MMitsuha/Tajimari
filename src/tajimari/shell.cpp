@@ -16,7 +16,12 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
+
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__)) && defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 #include "tajimari/archive.hpp"
 #include "tajimari/base.hpp"
@@ -86,13 +91,27 @@ static_assert(offsetof(CallbackSavedState, fp) == 128, "callback fp offset");
 // switches SP to `stack_pointer` during the call so stack-passed arguments live
 // in the VM's virtual stack directly.
 struct NativeCallFrame {
-    uint64_t address;
-    const uint64_t* gp_args;
-    const uint64_t* vec_args;
-    uint64_t* gp_out;
-    uint64_t* vec_out;
-    uint64_t stack_pointer;
+    uint64_t address = 0;
+    const uint64_t* gp_args = nullptr;
+    const uint64_t* vec_args = nullptr;
+    uint64_t* gp_out = nullptr;
+    uint64_t* vec_out = nullptr;
+    uint64_t stack_pointer = 0;
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+    uint64_t stack_base = 0;
+    uint64_t stack_limit = 0;
+#endif
 };
+static_assert(offsetof(NativeCallFrame, address) == 0, "frame address offset");
+static_assert(offsetof(NativeCallFrame, gp_args) == 8, "frame gp_args offset");
+static_assert(offsetof(NativeCallFrame, vec_args) == 16, "frame vec_args offset");
+static_assert(offsetof(NativeCallFrame, gp_out) == 24, "frame gp_out offset");
+static_assert(offsetof(NativeCallFrame, vec_out) == 32, "frame vec_out offset");
+static_assert(offsetof(NativeCallFrame, stack_pointer) == 40, "frame sp offset");
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+static_assert(offsetof(NativeCallFrame, stack_base) == 48, "frame stack_base offset");
+static_assert(offsetof(NativeCallFrame, stack_limit) == 56, "frame stack_limit offset");
+#endif
 
 constexpr uint16_t kLockedVmIndex = 0xFFFFU;
 
@@ -320,6 +339,19 @@ void x86_rsp_imm32(std::vector<uint8_t>& code, uint8_t modrm, uint32_t amount) {
     append_u32(code, amount);
 }
 
+#ifdef _WIN32
+void x86_gs_disp32(std::vector<uint8_t>& code, uint8_t opcode, uint8_t reg,
+                   uint32_t displacement) {
+    // GS:[disp32] in 64-bit mode uses SIB=0x25 (mod=00, rm=4, idx=4, base=5).
+    code.push_back(0x65);
+    x86_emit_rex(code, true, reg >= 8, false);
+    code.push_back(opcode);
+    code.push_back(static_cast<uint8_t>(0x04U | ((reg & 7U) << 3)));
+    code.push_back(0x25);
+    append_u32(code, displacement);
+}
+#endif
+
 void build_callback_stub(std::vector<uint8_t>& code,
                          const CallbackTarget* target) {
     const uint64_t dispatch_address = static_cast<uint64_t>(
@@ -374,19 +406,24 @@ void build_callback_stub(std::vector<uint8_t>& code,
 
 void build_native_call_stub(std::vector<uint8_t>& code) {
     // void (NativeCallFrame* frame). Save callee-saved registers, populate
-    // target ABI argument registers, switch RSP to the VM virtual stack so
-    // stack-passed arguments and shadow space are in place, call, restore the
-    // host RSP, then capture integer and vector return registers.
+    // target ABI argument registers, switch RSP (and on Windows x64, NT_TIB
+    // StackBase/StackLimit) to the VM virtual stack so stack-passed arguments,
+    // shadow space, __chkstk, and SEH/C++ unwinding work cleanly, call, restore
+    // host RSP/TIB, then capture integer and vector return registers.
 #ifdef _WIN32
     constexpr uint8_t kFrameArgReg = 1;  // RCX
-    constexpr uint8_t kGpArgRegs[] = {1, 2, 8, 9};
+    // Include RAX (reg 0) so MSVC helpers such as __chkstk (size in RAX) and
+    // __security_check_cookie (which preserves RAX) observe the VM's RAX.
+    constexpr uint8_t kGpArgRegs[] = {1, 2, 8, 9, 0};
     constexpr uint8_t kXmmCount = 4;
+    constexpr uint8_t kSavedRegs[] = {3, 12, 13, 14, 15};
 #else
     constexpr uint8_t kFrameArgReg = 7;  // RDI
     constexpr uint8_t kGpArgRegs[] = {7, 6, 2, 1, 8, 9};
     constexpr uint8_t kXmmCount = 8;
+    constexpr uint8_t kSavedRegs[] = {3, 12, 13};
 #endif
-    for (uint8_t reg : {uint8_t{3}, uint8_t{12}, uint8_t{13}}) {
+    for (uint8_t reg : kSavedRegs) {
         x86_push_pop(code, 0x50, reg);
     }
     x86_mov_rr(code, 13, kFrameArgReg);    // r13 = frame
@@ -404,10 +441,22 @@ void build_native_call_stub(std::vector<uint8_t>& code) {
     x86_mov_imm32(code, 0, 8);              // SysV variadic vector count
 #endif
     x86_mov_rr(code, 12, 4);                // r12 = host RSP
+#ifdef _WIN32
+    x86_gs_disp32(code, 0x8B, 14, 0x08);    // r14 = saved NT_TIB.StackBase
+    x86_gs_disp32(code, 0x8B, 15, 0x10);    // r15 = saved NT_TIB.StackLimit
+    x86_mem_disp8(code, 0x8B, 10, 13, 48);  // r10 = frame->stack_base
+    x86_mem_disp8(code, 0x8B, 11, 13, 56);  // r11 = frame->stack_limit
+    x86_gs_disp32(code, 0x89, 10, 0x08);    // NT_TIB.StackBase = virtual end
+    x86_gs_disp32(code, 0x89, 11, 0x10);    // NT_TIB.StackLimit = virtual base
+#endif
     x86_mem_disp8(code, 0x8B, 10, 13, 40);  // r10 = virtual SP
     x86_mov_rr(code, 4, 10);                // RSP = virtual SP
     x86_call_reg(code, 3);
     x86_mov_rr(code, 4, 12);                // restore host RSP
+#ifdef _WIN32
+    x86_gs_disp32(code, 0x89, 14, 0x08);    // restore NT_TIB.StackBase
+    x86_gs_disp32(code, 0x89, 15, 0x10);    // restore NT_TIB.StackLimit
+#endif
     x86_mem_disp8(code, 0x8B, 10, 13, 24);  // r10 = frame->gp_out
     x86_mem_disp8(code, 0x89, 0, 10, 0);    // gp_out[0] = RAX
     x86_mem_disp8(code, 0x89, 2, 10, 8);    // gp_out[1] = RDX
@@ -415,8 +464,8 @@ void build_native_call_stub(std::vector<uint8_t>& code) {
     for (uint8_t i = 0; i < kXmmCount; ++i) {
         x86_movdqu_disp8(code, 0x7F, i, 11, static_cast<uint8_t>(i * 16U));
     }
-    for (uint8_t reg : {uint8_t{13}, uint8_t{12}, uint8_t{3}}) {
-        x86_push_pop(code, 0x58, reg);
+    for (size_t i = std::size(kSavedRegs); i > 0; --i) {
+        x86_push_pop(code, 0x58, kSavedRegs[i - 1]);
     }
     code.push_back(0xC3);
 }
@@ -722,24 +771,68 @@ public:
             alignas(16) std::array<uint64_t, 16> vec_out{};
 
 #ifdef _WIN32
-            // Windows x64: RCX, RDX, R8, R9; return RAX/XMM0..XMM3 (leave
+            // Windows x64: RCX, RDX, R8, R9 plus raw RAX (for __chkstk and
+            // __security_check_cookie); return RAX/XMM0..XMM3 (leave
             // callee-saved XMM6..XMM15 untouched).
-            constexpr size_t kGpArgIndices[] = {1, 2, 8, 9};
+            constexpr size_t kGpArgIndices[] = {1, 2, 8, 9, 0};
+            constexpr size_t kCallbackArgCount = 4;
             constexpr size_t kXmmCount = 4;
 #else
             // SysV x86-64: RDI, RSI, RDX, RCX, R8, R9; return RAX:RDX, XMM0..7.
             constexpr size_t kGpArgIndices[] = {7, 6, 2, 1, 8, 9};
+            constexpr size_t kCallbackArgCount = 6;
             constexpr size_t kXmmCount = 8;
 #endif
             std::array<uint64_t, std::size(kGpArgIndices)> gp_args{};
             for (size_t i = 0; i < gp_args.size(); ++i) {
-                gp_args[i] = redirect_callback(registers[kGpArgIndices[i]]);
+                gp_args[i] =
+                    i < kCallbackArgCount
+                        ? redirect_callback(registers[kGpArgIndices[i]])
+                        : registers[kGpArgIndices[i]];
+            }
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+            auto read_teb_qword = [](uint32_t offset) -> uint64_t {
+#if defined(_MSC_VER)
+                return __readgsqword(offset);
+#else
+                uint64_t value = 0;
+                if (offset == 0x08) {
+                    __asm__ __volatile__("movq %%gs:0x08, %0" : "=r"(value));
+                } else {
+                    __asm__ __volatile__("movq %%gs:0x10, %0" : "=r"(value));
+                }
+                return value;
+#endif
+            };
+            uint64_t tib_stack_base = read_teb_qword(0x08);
+            uint64_t tib_stack_limit = read_teb_qword(0x10);
+            const ActiveVmStack vm_stack = active_vm_stack();
+            if (vm_stack.end > vm_stack.base &&
+                stack_pointer >= vm_stack.base &&
+                stack_pointer <= vm_stack.end) {
+                tib_stack_base = vm_stack.end;
+                tib_stack_limit = vm_stack.base;
+            } else {
+                platform::MemoryRegionInfo sp_region;
+                if (platform::query_memory_region(
+                        reinterpret_cast<const void*>(
+                            static_cast<uintptr_t>(stack_pointer)),
+                        &sp_region) &&
+                    sp_region.writable && sp_region.size > 0) {
+                    tib_stack_limit = sp_region.base;
+                    tib_stack_base = sp_region.base + sp_region.size;
+                }
             }
             NativeCallFrame frame{host_address, gp_args.data(), vec_args.data(),
+                                  gp_out.data(), vec_out.data(), stack_pointer,
+                                  tib_stack_base, tib_stack_limit};
+#else
+            NativeCallFrame frame{host_address, gp_args.data(), vec_args.data(),
                                   gp_out.data(), vec_out.data(), stack_pointer};
+#endif
 
             StructPatchGuard patch_guard(*this);
-            patch_struct_callbacks(gp_args.data(), gp_args.size(),
+            patch_struct_callbacks(gp_args.data(), kCallbackArgCount,
                                    patch_guard.patches,
                                    patch_guard.write_scopes);
             if (void* native_stub = ensure_native_call_stub();
@@ -748,7 +841,13 @@ public:
                     &frame);
                 registers[0] = gp_out[0];
                 if (registers.size() > 2) {
+#ifdef _WIN32
+                    if (gp_out[1] != gp_args[1]) {
+                        registers[2] = gp_out[1];
+                    }
+#else
                     registers[2] = gp_out[1];
+#endif
                 }
                 copy_vec_to_regs(registers, 32, vec_out.data(), kXmmCount);
             } else {
@@ -1966,9 +2065,6 @@ void obfuscate_import_pointers(
         if (info.format == binary::Format::ELF) {
             return sec.name == ".got" || sec.name == ".got.plt";
         }
-        if (info.format == binary::Format::PE) {
-            return sec.name == ".idata" || sec.name == ".rdata";
-        }
         return false;
     };
 
@@ -1985,34 +2081,147 @@ void obfuscate_import_pointers(
         uint64_t target_fn = 0;
     };
     std::vector<ImportSlot> slots;
-    for (const binary::Section& sec : info.sections) {
-        if (!is_import_ptr_section(sec) || sec.address < info.image_base) {
-            continue;
+    if (info.format == binary::Format::PE) {
+        // Parse PE64 DataDirectory[1] (IMAGE_DIRECTORY_ENTRY_IMPORT) directly
+        // from the mapped image so only genuine FirstThunk (IAT) function slots
+        // are obfuscated, avoiding RTTI/EH/CFG/data pointers in .rdata.
+        if (info.is_64) {
+            uint8_t dos[0x40] = {};
+            if (platform::safe_read_memory(
+                    reinterpret_cast<const void*>(
+                        static_cast<uintptr_t>(host_base)),
+                    dos, sizeof(dos)) == sizeof(dos) &&
+                dos[0] == 'M' && dos[1] == 'Z') {
+                const uint32_t nt_off =
+                    read_u32(std::span<const uint8_t>(dos), 0x3C);
+                uint8_t nt_hdr[24 + 128] = {};
+                if (nt_off >= 0x40 && nt_off <= 0x10000 &&
+                    nt_off <= UINT64_MAX - host_base &&
+                    platform::safe_read_memory(
+                        reinterpret_cast<const void*>(
+                            static_cast<uintptr_t>(host_base + nt_off)),
+                        nt_hdr, sizeof(nt_hdr)) == sizeof(nt_hdr) &&
+                    read_u32(std::span<const uint8_t>(nt_hdr), 0) ==
+                        0x00004550U &&
+                    read_u16(std::span<const uint8_t>(nt_hdr), 24) == 0x20BU) {
+                    const uint32_t size_of_image =
+                        read_u32(std::span<const uint8_t>(nt_hdr), 24 + 56);
+                    const uint32_t num_dirs =
+                        read_u32(std::span<const uint8_t>(nt_hdr), 24 + 108);
+                    if (size_of_image > image_span) {
+                        image_span = size_of_image;
+                    }
+                    if (num_dirs > 1 && size_of_image > 0) {
+                        const uint32_t imp_rva = read_u32(
+                            std::span<const uint8_t>(nt_hdr), 24 + 120);
+                        const uint32_t imp_size = read_u32(
+                            std::span<const uint8_t>(nt_hdr), 24 + 124);
+                        if (imp_rva != 0 && imp_rva < size_of_image) {
+                            const uint64_t desc_limit =
+                                imp_size >= 20
+                                    ? std::min<uint64_t>(
+                                          static_cast<uint64_t>(imp_rva) +
+                                              imp_size,
+                                          size_of_image)
+                                    : size_of_image;
+                            std::unordered_set<uint8_t*> seen_slots;
+                            for (uint64_t desc_rva = imp_rva, desc_count = 0;
+                                 desc_rva + 20 <= desc_limit &&
+                                 desc_count < 4096;
+                                 desc_rva += 20, ++desc_count) {
+                                uint8_t desc[20] = {};
+                                if (platform::safe_read_memory(
+                                        reinterpret_cast<const void*>(
+                                            static_cast<uintptr_t>(
+                                                host_base + desc_rva)),
+                                        desc, sizeof(desc)) != sizeof(desc)) {
+                                    break;
+                                }
+                                const std::span<const uint8_t> dview(desc);
+                                const uint32_t orig_ft = read_u32(dview, 0);
+                                const uint32_t name_rva = read_u32(dview, 12);
+                                const uint32_t first_thunk = read_u32(dview, 16);
+                                if (orig_ft == 0 && name_rva == 0 &&
+                                    first_thunk == 0) {
+                                    break;
+                                }
+                                if (first_thunk == 0 ||
+                                    first_thunk >= size_of_image) {
+                                    continue;
+                                }
+                                for (uint64_t iat_rva = first_thunk,
+                                              thunk_idx = 0;
+                                     iat_rva + sizeof(uint64_t) <=
+                                         size_of_image &&
+                                     thunk_idx < 65536;
+                                     iat_rva += sizeof(uint64_t), ++thunk_idx) {
+                                    uint64_t ptr = 0;
+                                    if (platform::safe_read_memory(
+                                            reinterpret_cast<const void*>(
+                                                static_cast<uintptr_t>(
+                                                    host_base + iat_rva)),
+                                            &ptr, sizeof(ptr)) != sizeof(ptr)) {
+                                        break;
+                                    }
+                                    if (ptr == 0) break;
+                                    if ((ptr >> 48) != 0) continue;
+                                    if (ptr >= host_base &&
+                                        ptr < host_base + image_span) {
+                                        continue;
+                                    }
+                                    platform::MemoryRegionInfo reg;
+                                    if (!platform::query_memory_region(
+                                            reinterpret_cast<const void*>(
+                                                static_cast<uintptr_t>(ptr)),
+                                            &reg) ||
+                                        !reg.executable) {
+                                        continue;
+                                    }
+                                    auto* slot = reinterpret_cast<uint8_t*>(
+                                        static_cast<uintptr_t>(host_base +
+                                                               iat_rva));
+                                    if (seen_slots.insert(slot).second) {
+                                        slots.push_back(ImportSlot{slot, ptr});
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
-        const uint64_t rel = sec.address - info.image_base;
-        if (rel > UINT64_MAX - host_base) continue;
-        const uint64_t sec_start = host_base + rel;
-        const uint64_t count = sec.size / sizeof(uint64_t);
-        std::vector<uint64_t> words(static_cast<size_t>(count), 0);
-        const size_t got = platform::safe_read_memory(
-            reinterpret_cast<const void*>(static_cast<uintptr_t>(sec_start)),
-            words.data(), words.size() * sizeof(uint64_t));
-        const size_t nwords = got / sizeof(uint64_t);
-        for (size_t i = 0; i < nwords; ++i) {
-            const uint64_t ptr = words[i];
-            if (ptr == 0 || (ptr >> 48) != 0) continue;
-            // Skip pointers inside the target image itself.
-            if (ptr >= host_base && ptr < host_base + image_span) continue;
-            platform::MemoryRegionInfo reg;
-            if (!platform::query_memory_region(
-                    reinterpret_cast<const void*>(static_cast<uintptr_t>(ptr)),
-                    &reg) ||
-                !reg.executable) {
+    } else {
+        for (const binary::Section& sec : info.sections) {
+            if (!is_import_ptr_section(sec) || sec.address < info.image_base) {
                 continue;
             }
-            auto* slot = reinterpret_cast<uint8_t*>(
-                static_cast<uintptr_t>(sec_start + i * sizeof(uint64_t)));
-            slots.push_back(ImportSlot{slot, ptr});
+            const uint64_t rel = sec.address - info.image_base;
+            if (rel > UINT64_MAX - host_base) continue;
+            const uint64_t sec_start = host_base + rel;
+            const uint64_t count = sec.size / sizeof(uint64_t);
+            std::vector<uint64_t> words(static_cast<size_t>(count), 0);
+            const size_t got = platform::safe_read_memory(
+                reinterpret_cast<const void*>(
+                    static_cast<uintptr_t>(sec_start)),
+                words.data(), words.size() * sizeof(uint64_t));
+            const size_t nwords = got / sizeof(uint64_t);
+            for (size_t i = 0; i < nwords; ++i) {
+                const uint64_t ptr = words[i];
+                if (ptr == 0 || (ptr >> 48) != 0) continue;
+                // Skip pointers inside the target image itself.
+                if (ptr >= host_base && ptr < host_base + image_span) continue;
+                platform::MemoryRegionInfo reg;
+                if (!platform::query_memory_region(
+                        reinterpret_cast<const void*>(
+                            static_cast<uintptr_t>(ptr)),
+                        &reg) ||
+                    !reg.executable) {
+                    continue;
+                }
+                auto* slot = reinterpret_cast<uint8_t*>(
+                    static_cast<uintptr_t>(sec_start + i * sizeof(uint64_t)));
+                slots.push_back(ImportSlot{slot, ptr});
+            }
         }
     }
     if (slots.empty()) return;
@@ -2144,6 +2353,26 @@ std::vector<uint64_t> init_entry_registers(binary::Architecture architecture,
 VmTarget resolve_entry_instruction(
     const binary::BinaryInfo& info, const targetvm::ParsedBundle& bundle,
     const std::unordered_map<uint64_t, VmTarget>& function_entries) {
+    if (info.format == binary::Format::PE) {
+        // On PE64 full Target VM mode, start at the PE AddressOfEntryPoint
+        // (mainCRTStartup) inside the VM so CRT, __security_cookie, and C++
+        // global constructors initialize cleanly before calling main(). Fall
+        // back to main_entry_point if a bundle only virtualized main.
+        if (info.entry_point >= info.image_base) {
+            auto it = function_entries.find(info.entry_point - info.image_base);
+            if (it != function_entries.end()) {
+                return it->second;
+            }
+        }
+        if (info.main_entry_point >= info.image_base) {
+            auto it =
+                function_entries.find(info.main_entry_point - info.image_base);
+            if (it != function_entries.end()) {
+                return it->second;
+            }
+        }
+        throw Error("target VM bundle has no entry for the target entry point");
+    }
     if (info.format == binary::Format::MachO || info.main_entry_point != 0) {
         const uint64_t target_entry = info.main_entry_point != 0
                                           ? info.main_entry_point
@@ -2313,10 +2542,24 @@ void patch_selective_entry_trampolines(std::vector<uint8_t>& payload,
     }
 }
 
+std::filesystem::path utf8_path(std::string_view text) {
+    return std::filesystem::path(std::u8string_view(
+        reinterpret_cast<const char8_t*>(text.data()), text.size()));
+}
+
+struct TempDirGuard {
+    std::string path;
+    ~TempDirGuard() {
+        if (path.empty()) return;
+        std::error_code error;
+        std::filesystem::remove_all(utf8_path(path), error);
+    }
+};
+
 int run_virtualized_target(const binary::BinaryInfo& info,
                            const std::vector<std::string>& arguments,
                            targetvm::ParsedBundle bundle,
-                           const std::string& payload_path,
+                           std::string_view payload_extension,
                            std::vector<uint64_t> init_offsets,
                            std::vector<uint8_t> payload_bytes,
                            bool scrubbed,
@@ -2411,10 +2654,14 @@ int run_virtualized_target(const binary::BinaryInfo& info,
         !runtime->bundle.mutated_functions.empty() ||
         !runtime->bundle.locked_functions.empty();
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
     runtime->image = platform::load_image_from_memory(payload_bytes, info.image_base);
 #endif
+    TempDirGuard fallback_temp_dir;
     if (runtime->image.handle == nullptr) {
+        fallback_temp_dir.path = platform::make_temp_directory();
+        const std::string payload_path =
+            fallback_temp_dir.path + "/payload" + std::string(payload_extension);
         platform::write_file(payload_path, payload_bytes);
         platform::make_executable(payload_path);
         if (payload_modified) {
@@ -2425,7 +2672,7 @@ int run_virtualized_target(const binary::BinaryInfo& info,
 #if !defined(_WIN32)
         {
             std::error_code remove_error;
-            std::filesystem::remove(payload_path, remove_error);
+            std::filesystem::remove(utf8_path(payload_path), remove_error);
         }
 #endif
     }
@@ -2452,8 +2699,15 @@ int run_virtualized_target(const binary::BinaryInfo& info,
     }
 
     try {
+        // On PE64, always enter through AddressOfEntryPoint (mainCRTStartup) so
+        // CRT, __security_cookie, and C++ global constructors initialize before
+        // calling main() (via VM in full mode or via patched trampolines in
+        // selective mode).
         const uint64_t target_main_va =
-            info.main_entry_point != 0 ? info.main_entry_point : info.entry_point;
+            (info.format == binary::Format::PE && info.entry_point != 0)
+                ? info.entry_point
+                : (info.main_entry_point != 0 ? info.main_entry_point
+                                              : info.entry_point);
         const uint64_t main_offset =
             target_main_va >= info.image_base ? (target_main_va - info.image_base) : 0;
         const bool main_virtualized =
@@ -2568,14 +2822,6 @@ int run_virtualized_target(const binary::BinaryInfo& info,
     }
 }
 
-struct TempDirGuard {
-    std::string path;
-    ~TempDirGuard() {
-        std::error_code error;
-        std::filesystem::remove_all(path, error);
-    }
-};
-
 }  // namespace
 
 int execute_packed(std::span<const uint8_t> self_image,
@@ -2617,17 +2863,18 @@ int execute_packed(std::span<const uint8_t> self_image,
     else if (info.format == binary::Format::ELF) extension = ".elf";
     else if (info.format == binary::Format::MachO) extension = ".macho";
 
-    TempDirGuard temp_dir{platform::make_temp_directory()};
-    const std::string payload_path = temp_dir.path + "/payload" + extension;
-
-    const std::vector<std::string> child_arguments =
-        argv.empty() ? std::vector<std::string>{payload_path} : argv;
     const bool scrubbed = (unpacked.footer.flags & pack::FLAG_SCRUBBED) != 0;
 
     if (!unpacked.target_vm_blob.empty() &&
         (info.format == binary::Format::MachO ||
          info.format == binary::Format::ELF ||
          info.format == binary::Format::PE || info.main_entry_point != 0)) {
+        const std::vector<std::string> child_arguments =
+            argv.empty()
+                ? std::vector<std::string>{
+                      self_path.empty() ? std::string("payload") + extension
+                                        : self_path}
+                : argv;
         targetvm::ParsedBundle bundle =
             targetvm::parse_bundle(unpacked.target_vm_blob);
         const bool memory_protected =
@@ -2645,11 +2892,16 @@ int execute_packed(std::span<const uint8_t> self_image,
         std::vector<uint64_t> init_offsets =
             targetvm::init_function_offsets(unpacked.payload, info);
         return run_virtualized_target(
-            info, child_arguments, std::move(bundle), payload_path,
+            info, child_arguments, std::move(bundle), extension,
             std::move(init_offsets), std::move(unpacked.payload), scrubbed,
             (unpacked.footer.flags & pack::FLAG_IMPORT_PROTECTED) != 0,
             memory_protected);
     }
+
+    TempDirGuard temp_dir{platform::make_temp_directory()};
+    const std::string payload_path = temp_dir.path + "/payload" + extension;
+    const std::vector<std::string> child_arguments =
+        argv.empty() ? std::vector<std::string>{payload_path} : argv;
 
     platform::write_file(payload_path, unpacked.payload);
     platform::make_executable(payload_path);

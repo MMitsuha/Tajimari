@@ -2,6 +2,13 @@
 #include <cstdio>
 #include <cstring>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #include "tajimari_sdk.h"
 
 #if defined(_MSC_VER)
@@ -54,7 +61,20 @@ int main(int argc, char** argv) {
                         in = nullptr;
                         if (got == static_cast<size_t>(sz)) {
                             buf[got / 2] ^= 0xFFU;
+#ifdef _WIN32
+                            // Windows disallows overwriting or deleting a running
+                            // executable, but allows renaming it aside and writing
+                            // a tampered replacement at the original path.
+                            const size_t path_len = std::strlen(argv[3]);
+                            auto* backup = new char[path_len + 6];
+                            std::memcpy(backup, argv[3], path_len);
+                            std::memcpy(backup + path_len, ".orig", 6);
+                            MoveFileExA(argv[3], backup,
+                                        MOVEFILE_REPLACE_EXISTING);
+                            delete[] backup;
+#else
                             std::remove(argv[3]);
+#endif
                             std::FILE* out = std::fopen(argv[3], "wb");
                             if (out != nullptr) {
                                 std::fwrite(buf, 1, got, out);
