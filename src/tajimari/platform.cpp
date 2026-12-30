@@ -184,6 +184,7 @@ void write_gs_qword(uint32_t offset, uint64_t value) {
 
 constexpr size_t kReservedHostTlsSlots = 128;
 constexpr size_t kCustomTlsTotalSlots = 512;
+std::atomic<size_t> g_mapped_pe_tls_active{0};
 
 struct ThreadTlsState {
     void* original_tls = nullptr;
@@ -363,6 +364,9 @@ bool allocate_manual_tls_slot(void* tls_block, uint32_t* slot_out) {
 }
 
 void ensure_mapped_pe_tls_for_current_thread() {
+    if (g_mapped_pe_tls_active.load(std::memory_order_acquire) == 0) {
+        return;
+    }
     MappedPeState& state = mapped_pe_state();
     if (state.range_count.load(std::memory_order_acquire) == 0) {
         return;
@@ -494,6 +498,9 @@ void cleanup_mapped_pe64(void* handle) {
         rec = std::move(it->second);
         state.records.erase(it);
         state.range_count.store(state.records.size(), std::memory_order_release);
+        if (rec.has_tls_slot) {
+            g_mapped_pe_tls_active.fetch_sub(1, std::memory_order_release);
+        }
         found = true;
     }
     ReleaseSRWLockExclusive(&state.lock);
@@ -898,6 +905,9 @@ LoadedImage map_pe64_from_memory(std::span<const uint8_t> raw) {
             AcquireSRWLockExclusive(&state.lock);
             state.records[base] = std::move(rec);
             state.range_count.store(state.records.size(), std::memory_order_release);
+            if (has_tls_slot) {
+                g_mapped_pe_tls_active.fetch_add(1, std::memory_order_release);
+            }
             ReleaseSRWLockExclusive(&state.lock);
             return LoadedImage{base, host_base, true};
         } catch (...) {
@@ -2197,3 +2207,24 @@ bool debugger_present() {
 }
 
 }  // namespace tajimari::platform
+
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+// Native PE TLS callback so even non-virtualized worker threads (e.g. native
+// std::thread lambdas in Selective-VM mode) receive initialized per-thread
+// static TLS slots for manually mapped PE64 images before running user code.
+extern "C" void NTAPI rt_pe_tls_callback(PVOID, DWORD reason, PVOID) {
+    if (reason == DLL_THREAD_ATTACH) {
+        tajimari::platform::ensure_mapped_pe_tls_for_current_thread();
+    }
+}
+#if defined(_MSC_VER)
+#pragma section(".CRT$XLB", long, read)
+#pragma comment(linker, "/INCLUDE:_tls_used")
+#pragma comment(linker, "/INCLUDE:rt_pe_tls_cb")
+extern "C" __declspec(allocate(".CRT$XLB")) const PIMAGE_TLS_CALLBACK
+    rt_pe_tls_cb = rt_pe_tls_callback;
+#else
+__attribute__((section(".CRT$XLB"), used))
+static const PIMAGE_TLS_CALLBACK rt_pe_tls_cb = rt_pe_tls_callback;
+#endif
+#endif
