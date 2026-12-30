@@ -554,31 +554,34 @@ size_t merge_external_symbols(
     for (const binary::FunctionSymbol& sym : external_symbols) {
         if (sym.name.empty() || sym.address == 0) continue;
         if (auto it = existing_idx.find(sym.address); it != existing_idx.end()) {
-            binary::FunctionSymbol& dst = info.functions[it->second];
-            if (dst.name.empty() || dst.name.rfind("sub_", 0) == 0) {
-                dst.name = sym.name;
-                dst.is_exported = dst.is_exported || sym.is_exported;
+            const size_t idx = it->second;
+            if (info.functions[idx].size == 0 && sym.size > 0) {
+                info.functions[idx].size = sym.size;
+            }
+            if (info.functions[idx].name.empty() ||
+                info.functions[idx].name.rfind("sub_", 0) == 0) {
+                info.functions[idx].name = sym.name;
+                info.functions[idx].is_exported =
+                    info.functions[idx].is_exported || sym.is_exported;
                 if (sym.size > 0) {
-                    dst.size = sym.size;
+                    info.functions[idx].size = sym.size;
                 }
                 ++merged;
-            } else if (dst.name != sym.name) {
+            } else if (info.functions[idx].name != sym.name) {
                 // Keep external symbol as an alias so explicit --symbols names
                 // remain selectable even on unstripped debug binaries.
                 binary::FunctionSymbol alias = sym;
-                if (alias.size == 0 && dst.size > 0) {
-                    alias.size = dst.size;
+                if (alias.size == 0 && info.functions[idx].size > 0) {
+                    alias.size = info.functions[idx].size;
                 }
                 info.functions.push_back(std::move(alias));
                 ++merged;
             } else {
-                dst.is_exported = dst.is_exported || sym.is_exported;
+                info.functions[idx].is_exported =
+                    info.functions[idx].is_exported || sym.is_exported;
                 if (sym.size > 0) {
-                    dst.size = sym.size;
+                    info.functions[idx].size = sym.size;
                 }
-            }
-            if (dst.size == 0 && sym.size > 0) {
-                dst.size = sym.size;
             }
         } else {
             existing_idx.emplace(sym.address, info.functions.size());
