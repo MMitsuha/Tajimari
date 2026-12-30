@@ -13,7 +13,16 @@
 #include <utility>
 #include <vector>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <mutex>
+#else
 #include <cxxabi.h>
 #endif
 
@@ -128,7 +137,7 @@ bool address_in_code_ranges(
 }
 
 bool is_compiler_local_label(std::string_view name) {
-    if (name.empty()) return true;
+    if (name.empty()) return false;
     return name.starts_with("ltmp") || name.starts_with("Ltmp") ||
            name.starts_with("LBB") || name.starts_with(".L") ||
            name.starts_with("l_switch") || name.starts_with("GCC_except_table");
@@ -3215,6 +3224,10 @@ std::vector<std::pair<uint64_t, uint64_t>> user_code_ranges(
         }
         uint64_t size =
             section.file_size != 0 ? section.file_size : section.size;
+        if (info.format == binary::Format::PE && section.size != 0 &&
+            section.file_size != 0) {
+            size = std::min(section.size, section.file_size);
+        }
         if (size == 0) {
             continue;
         }
@@ -3470,7 +3483,10 @@ Translation finalize_translation(
         make_instruction_map(info, blocks, assembled);
 
     const uint64_t primary_entry =
-        info.main_entry_point != 0 ? info.main_entry_point : info.entry_point;
+        (info.format == binary::Format::PE && !selective && info.entry_point != 0)
+            ? info.entry_point
+            : (info.main_entry_point != 0 ? info.main_entry_point
+                                          : info.entry_point);
     uint64_t entry_address = primary_entry;
     uint32_t entry_instruction = 0;
     auto entry_it = assembled.labels.find(branch_label(primary_entry));
@@ -3524,6 +3540,41 @@ std::string demangle_symbol(const std::string& name) {
             return out;
         }
         std::free(demangled);
+    }
+#else
+    if (name.starts_with("?")) {
+        using UnDecorateFn = DWORD(WINAPI*)(const char*, char*, DWORD, DWORD);
+        static const UnDecorateFn undecorate = []() -> UnDecorateFn {
+            HMODULE mod = LoadLibraryA("dbghelp.dll");
+            if (mod == nullptr) return nullptr;
+            return reinterpret_cast<UnDecorateFn>(
+                GetProcAddress(mod, "UnDecorateSymbolName"));
+        }();
+        if (undecorate != nullptr) {
+            static std::mutex dbghelp_mutex;
+            std::lock_guard<std::mutex> lock(dbghelp_mutex);
+            // Strip return type, calling convention, access specifiers, and MS
+            // qualifiers so output matches Itanium style `ns::func(args)`.
+            constexpr DWORD kFlags =
+                0x0002U |  // UNDNAME_NO_MS_KEYWORDS
+                0x0004U |  // UNDNAME_NO_FUNCTION_RETURNS
+                0x0008U |  // UNDNAME_NO_ALLOCATION_MODEL
+                0x0010U |  // UNDNAME_NO_ALLOCATION_LANGUAGE
+                0x0060U |  // UNDNAME_NO_THISTYPE
+                0x0080U |  // UNDNAME_NO_ACCESS_SPECIFIERS
+                0x0100U |  // UNDNAME_NO_THROW_SIGNATURES
+                0x0200U |  // UNDNAME_NO_MEMBER_TYPE
+                0x0400U;   // UNDNAME_NO_RETURN_UDT_MODEL
+            char buf[2048] = {};
+            const DWORD written = undecorate(
+                name.c_str(), buf, static_cast<DWORD>(sizeof(buf)), kFlags);
+            if (written > 0 && written < sizeof(buf)) {
+                std::string out(buf, written);
+                while (!out.empty() && out.front() == ' ') out.erase(out.begin());
+                while (!out.empty() && out.back() == ' ') out.pop_back();
+                if (!out.empty()) return out;
+            }
+        }
     }
 #endif
     return name;
@@ -3583,7 +3634,7 @@ std::vector<FunctionInfo> discover_functions(std::span<const uint8_t> target,
                 c.name = name;
             }
         }
-        if (sym_size > c.known_size) {
+        if (sym_size > 0 && (c.known_size == 0 || sym_size < c.known_size)) {
             c.known_size = sym_size;
         }
         c.is_entry = c.is_entry || is_entry;
@@ -3596,12 +3647,21 @@ std::vector<FunctionInfo> discover_functions(std::span<const uint8_t> target,
     const bool has_separate_elf_start =
         info.format == binary::Format::ELF &&
         info.entry_point != 0 && info.entry_point != primary_entry;
+    const bool has_separate_pe_entry =
+        info.format == binary::Format::PE &&
+        info.entry_point != 0 && info.entry_point != primary_entry;
     if (primary_entry != 0) {
         add_candidate(primary_entry, "", 0, true, false, false);
     }
     if (info.entry_point != 0 && info.entry_point != primary_entry) {
-        add_candidate(info.entry_point,
-                      has_separate_elf_start ? "_start" : "",
+        const char* entry_fallback =
+            has_separate_elf_start
+                ? "_start"
+                : (has_separate_pe_entry
+                       ? (info.is_executable ? "mainCRTStartup"
+                                             : "_DllMainCRTStartup")
+                       : "");
+        add_candidate(info.entry_point, entry_fallback,
                       0, false, false, false);
     }
 
@@ -3728,6 +3788,24 @@ std::vector<FunctionInfo> discover_functions(std::span<const uint8_t> target,
             return false;
         };
 
+        // Avoid splitting functions whose exact size is already known (e.g.
+        // PE64 .pdata RUNTIME_FUNCTION or PDB PROC32) with heuristic 0xE8 hits.
+        std::vector<std::pair<uint64_t, uint64_t>> known_sized_ranges;
+        for (const auto& [addr, cand] : map) {
+            if (cand.known_size > 0) {
+                known_sized_ranges.emplace_back(addr, addr + cand.known_size);
+            }
+        }
+        std::sort(known_sized_ranges.begin(), known_sized_ranges.end());
+        auto inside_known_function = [&](uint64_t dest) -> bool {
+            auto it = std::upper_bound(
+                known_sized_ranges.begin(), known_sized_ranges.end(),
+                std::pair<uint64_t, uint64_t>{dest, UINT64_MAX});
+            if (it == known_sized_ranges.begin()) return false;
+            --it;
+            return dest > it->first && dest < it->second;
+        };
+
         // On stripped x86-64 ELF/PE binaries, discover internal helper
         // functions targeted by direct CALL rel32 (0xE8) that land on aligned
         // standard function prologues.
@@ -3751,6 +3829,7 @@ std::vector<FunctionInfo> discover_functions(std::span<const uint8_t> target,
                 }
                 const uint64_t dest = static_cast<uint64_t>(dest_signed);
                 if ((dest & 15ULL) != 0) continue;
+                if (inside_known_function(dest)) continue;
                 const size_t dest_off = static_cast<size_t>(dest - sec->address);
                 if (dest_off + 4 > len) continue;
                 const uint8_t b0 = target[base + dest_off];
@@ -3808,17 +3887,27 @@ std::vector<FunctionInfo> discover_functions(std::span<const uint8_t> target,
             next_bound = std::min(next_bound, sorted[i + 1].address);
         }
         uint64_t size = next_bound - c.address;
-        if (c.known_size > 0 && c.known_size <= size) {
-            size = c.known_size;
+        if (c.known_size > 0) {
+            size = std::min(size, c.known_size);
         }
         if (size == 0) continue;
 
         const bool is_elf_start =
             has_separate_elf_start && c.address == info.entry_point;
         FunctionInfo fn;
-        fn.name = !c.name.empty()
-                      ? c.name
-                      : (c.is_entry ? "main" : ("sub_" + hex_u64(c.address)));
+        if (!c.name.empty()) {
+            fn.name = c.name;
+        } else if (c.is_entry) {
+            if (info.format == binary::Format::PE &&
+                info.main_entry_point == 0) {
+                fn.name = info.is_executable ? "mainCRTStartup"
+                                             : "_DllMainCRTStartup";
+            } else {
+                fn.name = "main";
+            }
+        } else {
+            fn.name = "sub_" + hex_u64(c.address);
+        }
         fn.section = c.section;
         fn.address = c.address;
         fn.image_offset = c.address >= info.image_base
@@ -4327,7 +4416,7 @@ constexpr uint8_t X86_TEMP_B = 22;
 constexpr uint8_t X86_TEMP_C = 23;
 constexpr uint8_t X86_TEMP_D = 24;
 constexpr uint8_t X86_TEMP_E = 25;
-constexpr uint8_t X86_TLS_REG = 26;      // host FS base for segment-override loads
+constexpr uint8_t X86_TLS_REG = 26;      // host FS/GS TLS base for segment-override accesses
 constexpr uint8_t X86_XMM_BASE = 32;     // low qword of xmmN = base + 2*N
 constexpr uint8_t X86_YMM_HI_BASE = 64;  // upper 128 bits of ymmN = base + 2*N
 
@@ -4442,6 +4531,7 @@ struct X86Decoder {
     uint32_t rex = 0;
     bool rex_seen = false;
     bool operand16 = false;
+    bool address32 = false;
     bool prefix66 = false;
     bool prefixF2 = false;
     bool prefixF3 = false;
@@ -4572,11 +4662,21 @@ struct X86Decoder {
                    (mod == 0U &&
                     (rm_raw == 5U || (rm_raw == 4U && !decoded.operand.has_base)))) {
             decoded.operand.displacement = static_cast<int32_t>(fetch_u32());
+            if (info.format == binary::Format::PE &&
+                decoded.operand.has_base && decoded.operand.has_index &&
+                decoded.operand.displacement > 0) {
+                uint64_t candidate_va =
+                    info.image_base +
+                    static_cast<uint64_t>(decoded.operand.displacement);
+                if (address_in_text_sections(candidate_va, info)) {
+                    rip_data_targets.insert(candidate_va);
+                }
+            }
         }
         return decoded;
     }
 
-    std::string emit_address(const X86Operand& op) {
+    std::string emit_address(const X86Operand& op, bool apply_segment = true) {
         std::string addr = vm_reg(X86_ADDR_REG);
         if (op.rip_relative) {
             uint64_t target_va = pc + len + static_cast<uint64_t>(op.displacement);
@@ -4604,7 +4704,11 @@ struct X86Decoder {
                 emit("add " + addr + ", " + extra);
             }
         }
-        if (segment_override == 0x64) {
+        if (address32 && !op.rip_relative) {
+            emit("and " + addr + ", 0xffffffff");
+        }
+        if (apply_segment &&
+            (segment_override == 0x64 || segment_override == 0x65)) {
             emit("add " + addr + ", " + vm_reg(X86_TLS_REG));
         }
         return addr;
@@ -6734,12 +6838,42 @@ struct X86Decoder {
         SimdEnc sse{false, prefix66, prefixF2, prefixF3,
                     (rex & 8U) != 0U, false, 0, rex};
 
+        if (second == 0x01) {
+            uint8_t third = byte_at(pc + len);
+            if (third == 0xD0) {  // XGETBV
+                (void)fetch_u8();
+                emit("push r1");
+                emit_extop(vm::ext::XGetBv);
+                emit("pop r2");
+                emit("pop r0");
+                return finish();
+            }
+            if (third == 0xF9) {  // RDTSCP
+                (void)fetch_u8();
+                emit_extop(vm::ext::RdTsc);
+                emit("pop r2");
+                emit("pop r0");
+                mov_imm(1U, 0);
+                return finish();
+            }
+            throw Error("unsupported 0F 01 opcode 0x" + hex_u64(third) +
+                        " at 0x" + hex_u64(pc));
+        }
+        if (second == 0x0D || (second >= 0x18 && second <= 0x1D)) {
+            // PREFETCHW (0F 0D), PREFETCH* (0F 18), and hint NOPs (0F 19..1D).
+            parse_modrm(rex);
+            emit("nop");
+            return finish();
+        }
         if (second == 0x1E) {
-            if (fetch_u8() == 0xFA) {
+            if (prefixF3 && byte_at(pc + len) == 0xFA) {
+                (void)fetch_u8();
                 emit("nop");  // ENDBR64
                 return finish();
             }
-            throw Error("unsupported 0F 1E prefix at 0x" + hex_u64(pc));
+            parse_modrm(rex);
+            emit("nop");  // multi-byte NOP hint
+            return finish();
         }
         if (second == 0x1F) {
             parse_modrm(rex);
@@ -6750,8 +6884,33 @@ struct X86Decoder {
             emit("trap");  // UD2
             return finish();
         }
-        if (second == 0xAE) {  // MFENCE / LFENCE / SFENCE / CLFLUSH
+        if (second == 0x31) {  // RDTSC
+            emit_extop(vm::ext::RdTsc);
+            emit("pop r2");
+            emit("pop r0");
+            return finish();
+        }
+        if (second == 0xA2) {  // CPUID
+            emit("push r0");
+            emit("push r1");
+            emit_extop(vm::ext::CpuId);
+            emit("pop r2");
+            emit("pop r1");
+            emit("pop r3");
+            emit("pop r0");
+            return finish();
+        }
+        if (second == 0xAE) {  // LDMXCSR / STMXCSR / MFENCE / LFENCE / SFENCE / CLFLUSH
             ModRmDecoded modrm = parse_modrm(rex);
+            if (!modrm.operand.is_register && modrm.selector == 2U) {
+                emit("nop");  // LDMXCSR
+                return finish();
+            }
+            if (!modrm.operand.is_register && modrm.selector == 3U) {
+                mov_imm(X86_VAL_REG, 0x1F80ULL);  // default MXCSR
+                emit_store_mem(X86_VAL_REG, modrm.operand, 32U);
+                return finish();
+            }
             if ((modrm.operand.is_register &&
                  modrm.selector >= 5U && modrm.selector <= 7U) ||
                 (!modrm.operand.is_register && modrm.selector == 7U)) {
@@ -7157,6 +7316,10 @@ struct X86Decoder {
         if (second == 0x38) {
             uint8_t third = fetch_u8();
             if (prefix66) {
+                if (third == 0x00) {
+                    emit_simd_pshufb(sse);
+                    return finish();
+                }
                 if (third == 0x29 || third == 0x37) {
                     emit_simd_pcmp_int(sse, 64U, third == 0x29);
                     return finish();
@@ -7624,63 +7787,70 @@ struct X86Decoder {
         emit_zero_ymm_upper(dst);
     }
 
+    void emit_simd_pshufb(const SimdEnc& enc) {
+        ModRmDecoded modrm = parse_modrm(enc.rex);
+        uint8_t dst = modrm.reg_field;
+        uint8_t s1 = enc.src1(dst);
+        emit("pushflags");
+        for (uint32_t lane = 0; lane < enc.lanes(); ++lane) {
+            auto [s2_lo, s2_hi] =
+                load_src2_lane(modrm.operand, lane, X86_TEMP_C, X86_TEMP_D);
+            emit("push " + vm_reg(s2_hi));
+            emit("push " + vm_reg(s2_lo));
+            emit("push " + vm_reg(x86_vec_q(s1, lane * 2U + 1U)));
+            emit("push " + vm_reg(x86_vec_q(s1, lane * 2U)));
+            emit("pop " + vm_reg(X86_VAL_REG));
+            emit("pop " + vm_reg(X86_EXTRA_REG));
+            emit("pop " + vm_reg(X86_TEMP_C));
+            emit("pop " + vm_reg(X86_TEMP_D));
+            for (uint32_t half = 0; half < 2U; ++half) {
+                uint8_t ctrl_q = half == 0U ? X86_TEMP_C : X86_TEMP_D;
+                mov(vm_reg(X86_TEMP_E), "0");
+                for (uint32_t bi = 0; bi < 8U; ++bi) {
+                    std::string tag = "PSHFB_" + hex_u64(pc) + "_" +
+                                      std::to_string(lane) + "_" +
+                                      std::to_string(half) + "_" +
+                                      std::to_string(bi);
+                    mov(X86_TEMP_A, ctrl_q);
+                    if (bi != 0) {
+                        emit("shr " + vm_reg(X86_TEMP_A) + ", " +
+                             std::to_string(bi * 8U));
+                    }
+                    emit("and " + vm_reg(X86_TEMP_A) + ", 0x8f");
+                    emit("cmp " + vm_reg(X86_TEMP_A) + ", 0x80");
+                    emit("jge " + tag + "_z");
+                    mov(X86_TEMP_B, X86_TEMP_A);
+                    emit("and " + vm_reg(X86_TEMP_B) + ", 7");
+                    emit("shl " + vm_reg(X86_TEMP_B) + ", 3");
+                    emit("cmp " + vm_reg(X86_TEMP_A) + ", 8");
+                    emit("jge " + tag + "_hi");
+                    mov(X86_TEMP_A, X86_VAL_REG);
+                    emit("jmp " + tag + "_sh");
+                    emit(tag + "_hi:");
+                    mov(X86_TEMP_A, X86_EXTRA_REG);
+                    emit(tag + "_sh:");
+                    emit("shr " + vm_reg(X86_TEMP_A) + ", " +
+                         vm_reg(X86_TEMP_B));
+                    emit("and " + vm_reg(X86_TEMP_A) + ", 0xff");
+                    if (bi != 0) {
+                        emit("shl " + vm_reg(X86_TEMP_A) + ", " +
+                             std::to_string(bi * 8U));
+                    }
+                    emit("or " + vm_reg(X86_TEMP_E) + ", " +
+                         vm_reg(X86_TEMP_A));
+                    emit(tag + "_z:");
+                }
+                mov(x86_vec_q(dst, lane * 2U + half), X86_TEMP_E);
+            }
+        }
+        emit("popflags");
+        finish_simd_dst(enc, dst);
+    }
+
     X86DecodedInstruction decode_vex_map2(const SimdEnc& vex, uint8_t op) {
         // VPSHUFB (66 0F 38 00).
         if (op == 0x00 && vex.p66) {
-            ModRmDecoded modrm = parse_modrm(vex.rex);
-            uint8_t dst = modrm.reg_field;
-            for (uint32_t lane = 0; lane < vex.lanes(); ++lane) {
-                auto [s2_lo, s2_hi] =
-                    load_src2_lane(modrm.operand, lane, X86_TEMP_C, X86_TEMP_D);
-                emit("push " + vm_reg(s2_hi));
-                emit("push " + vm_reg(s2_lo));
-                emit("push " + vm_reg(x86_vec_q(vex.vvvv, lane * 2U + 1U)));
-                emit("push " + vm_reg(x86_vec_q(vex.vvvv, lane * 2U)));
-                emit("pop " + vm_reg(X86_VAL_REG));
-                emit("pop " + vm_reg(X86_EXTRA_REG));
-                emit("pop " + vm_reg(X86_TEMP_C));
-                emit("pop " + vm_reg(X86_TEMP_D));
-                for (uint32_t half = 0; half < 2U; ++half) {
-                    uint8_t ctrl_q = half == 0U ? X86_TEMP_C : X86_TEMP_D;
-                    mov(vm_reg(X86_TEMP_E), "0");
-                    for (uint32_t bi = 0; bi < 8U; ++bi) {
-                        std::string tag = "VPSHFB_" + hex_u64(pc) + "_" +
-                                          std::to_string(lane) + "_" +
-                                          std::to_string(half) + "_" +
-                                          std::to_string(bi);
-                        mov(X86_TEMP_A, ctrl_q);
-                        if (bi != 0) {
-                            emit("shr " + vm_reg(X86_TEMP_A) + ", " +
-                                 std::to_string(bi * 8U));
-                        }
-                        emit("and " + vm_reg(X86_TEMP_A) + ", 0x8f");
-                        emit("cmp " + vm_reg(X86_TEMP_A) + ", 0x80");
-                        emit("jge " + tag + "_z");
-                        mov(X86_TEMP_B, X86_TEMP_A);
-                        emit("and " + vm_reg(X86_TEMP_B) + ", 7");
-                        emit("shl " + vm_reg(X86_TEMP_B) + ", 3");
-                        emit("cmp " + vm_reg(X86_TEMP_A) + ", 8");
-                        emit("jge " + tag + "_hi");
-                        mov(X86_TEMP_A, X86_VAL_REG);
-                        emit("jmp " + tag + "_sh");
-                        emit(tag + "_hi:");
-                        mov(X86_TEMP_A, X86_EXTRA_REG);
-                        emit(tag + "_sh:");
-                        emit("shr " + vm_reg(X86_TEMP_A) + ", " +
-                             vm_reg(X86_TEMP_B));
-                        emit("and " + vm_reg(X86_TEMP_A) + ", 0xff");
-                        if (bi != 0) {
-                            emit("shl " + vm_reg(X86_TEMP_A) + ", " +
-                                 std::to_string(bi * 8U));
-                        }
-                        emit("or " + vm_reg(X86_TEMP_E) + ", " +
-                             vm_reg(X86_TEMP_A));
-                        emit(tag + "_z:");
-                    }
-                    mov(x86_vec_q(dst, lane * 2U + half), X86_TEMP_E);
-                }
-            }
-            finish_simd_dst(vex, dst);
+            emit_simd_pshufb(vex);
             return finish();
         }
 
@@ -8156,6 +8326,104 @@ struct X86Decoder {
                     " at 0x" + hex_u64(pc));
     }
 
+    // Minimal EVEX (AVX-512VL/BW, 128/256-bit unmasked) decoder for MSVC 2026
+    // auto-vectorizer patterns (e.g. VPMOVWB/DB/QB/DW/QW/QD).
+    X86DecodedInstruction decode_evex() {
+        if (rex_seen || prefix66 || prefixF2 || prefixF3 || lock_prefix) {
+            throw Error("invalid legacy prefix before EVEX at 0x" + hex_u64(pc));
+        }
+        uint8_t p0 = fetch_u8();
+        uint8_t p1 = fetch_u8();
+        uint8_t p2 = fetch_u8();
+        uint8_t op = fetch_u8();
+        uint8_t r_bit = static_cast<uint8_t>((~(p0 >> 7)) & 1U);
+        uint8_t x_bit = static_cast<uint8_t>((~(p0 >> 6)) & 1U);
+        uint8_t b_bit = static_cast<uint8_t>((~(p0 >> 5)) & 1U);
+        uint8_t r_prime = static_cast<uint8_t>((~(p0 >> 4)) & 1U);
+        uint8_t mm = static_cast<uint8_t>(p0 & 0x0FU);
+        uint8_t w_bit = static_cast<uint8_t>((p1 >> 7) & 1U);
+        uint8_t vvvv = static_cast<uint8_t>((~(p1 >> 3)) & 0x0FU);
+        uint8_t pp = static_cast<uint8_t>(p1 & 3U);
+        uint8_t z_bit = static_cast<uint8_t>((p2 >> 7) & 1U);
+        uint8_t ll = static_cast<uint8_t>((p2 >> 5) & 3U);
+        uint8_t bcst = static_cast<uint8_t>((p2 >> 4) & 1U);
+        uint8_t v_prime = static_cast<uint8_t>((~(p2 >> 3)) & 1U);
+        uint8_t aaa = static_cast<uint8_t>(p2 & 7U);
+
+        if (r_prime != 0U || v_prime != 0U || z_bit != 0U || bcst != 0U ||
+            aaa != 0U || ll > 1U) {
+            throw Error("unsupported x86-64 EVEX prefix flags for opcode 0x" +
+                        hex_u64(op) + " at 0x" + hex_u64(pc));
+        }
+
+        SimdEnc enc;
+        enc.is_vex = true;
+        enc.p66 = pp == 1U;
+        enc.pF3 = pp == 2U;
+        enc.pF2 = pp == 3U;
+        enc.w = w_bit != 0U;
+        enc.l = ll == 1U;
+        enc.vvvv = vvvv;
+        enc.rex = (w_bit ? 8U : 0U) | (r_bit ? 4U : 0U) |
+                  (x_bit ? 2U : 0U) | (b_bit ? 1U : 0U);
+
+        // VPMOVWB (30), VPMOVDB (31), VPMOVQB (32), VPMOVDW (33),
+        // VPMOVQW (34), VPMOVQD (35): EVEX.128/256.F3.0F38.W0 30..35 /r.
+        if (mm == 2U && enc.pF3 && !enc.w && op >= 0x30 && op <= 0x35) {
+            uint8_t raw_modrm = byte_at(pc + len);
+            ModRmDecoded modrm = parse_modrm(enc.rex);
+            static constexpr uint32_t kSrcBits[6] = {16, 32, 64, 32, 64, 64};
+            static constexpr uint32_t kDstBits[6] = {8,  8,  8,  16, 16, 32};
+            uint32_t src_bits = kSrcBits[op - 0x30];
+            uint32_t dst_bits = kDstBits[op - 0x30];
+            uint32_t total_src_bits = enc.l ? 256U : 128U;
+            uint32_t count = total_src_bits / src_bits;
+            uint32_t dst_total_bits = count * dst_bits;
+            if (!modrm.operand.is_register && ((raw_modrm >> 6) & 3U) == 1U) {
+                modrm.operand.displacement *=
+                    static_cast<int64_t>(dst_total_bits / 8U);
+            }
+            uint64_t dst_mask = bit_mask(dst_bits);
+            uint8_t src_reg = modrm.reg_field;
+
+            mov(vm_reg(X86_TEMP_C), "0");
+            mov(vm_reg(X86_TEMP_D), "0");
+            for (uint32_t i = 0; i < count; ++i) {
+                uint32_t src_bit_off = i * src_bits;
+                uint8_t src_q = x86_vec_q(src_reg, src_bit_off / 64U);
+                uint32_t in_shift = src_bit_off & 63U;
+                mov(X86_TEMP_A, src_q);
+                if (in_shift != 0) {
+                    emit("shr " + vm_reg(X86_TEMP_A) + ", " +
+                         std::to_string(in_shift));
+                }
+                emit("and " + vm_reg(X86_TEMP_A) + ", " + hex_imm(dst_mask));
+                uint32_t dst_bit_off = i * dst_bits;
+                uint8_t dst_acc = dst_bit_off < 64U ? X86_TEMP_C : X86_TEMP_D;
+                uint32_t out_shift = dst_bit_off & 63U;
+                if (out_shift != 0) {
+                    emit("shl " + vm_reg(X86_TEMP_A) + ", " +
+                         std::to_string(out_shift));
+                }
+                emit("or " + vm_reg(dst_acc) + ", " + vm_reg(X86_TEMP_A));
+            }
+            if (modrm.operand.is_register) {
+                uint8_t dst = modrm.operand.register_index;
+                mov(xmm_low_index(dst), X86_TEMP_C);
+                mov(xmm_high_index(dst), X86_TEMP_D);
+                emit_zero_ymm_upper(dst);
+            } else if (dst_total_bits == 128U) {
+                emit_store_mem128(X86_TEMP_C, X86_TEMP_D, modrm.operand);
+            } else {
+                emit_store_mem(X86_TEMP_C, modrm.operand, dst_total_bits);
+            }
+            return finish();
+        }
+
+        throw Error("unsupported x86-64 EVEX map " + std::to_string(mm) +
+                    " opcode 0x" + hex_u64(op) + " at 0x" + hex_u64(pc));
+    }
+
     // -----------------------------------------------------------------------
     // Primary (one-byte) legacy x86-64 decoder
     // -----------------------------------------------------------------------
@@ -8175,9 +8443,11 @@ struct X86Decoder {
             } else if (p == 0xF3) {
                 rep = true;
                 prefixF3 = true;
+            } else if (p == 0x67) {
+                address32 = true;
             } else if (p == 0x64 || p == 0x65) {
                 segment_override = p;
-            } else if (p != 0x67 && p != 0x2E && p != 0x3E && p != 0x26) {
+            } else if (p != 0x2E && p != 0x3E && p != 0x26 && p != 0x36) {
                 break;
             }
             ++len;
@@ -8188,6 +8458,11 @@ struct X86Decoder {
 
         if (opcode == 0xCC) {  // INT3 padding / unreachable
             return finish(false, false, 0, true);
+        }
+        if (opcode == 0xCD) {  // INT imm8 (e.g. int 0x29 = __fastfail)
+            (void)fetch_u8();
+            emit("trap");
+            return finish();
         }
         if (opcode == 0xC3 || opcode == 0xC2) {
             if (opcode == 0xC2) {
@@ -8201,6 +8476,9 @@ struct X86Decoder {
         }
         if (opcode == 0xC5 || opcode == 0xC4) {
             return decode_vex(opcode);
+        }
+        if (opcode == 0x62) {
+            return decode_evex();
         }
 
         // Short Jcc (70..7F), JMP rel8 (EB), CALL rel32 (E8), JMP rel32 (E9).
@@ -8337,6 +8615,134 @@ struct X86Decoder {
             emit("trap");
             return finish();
         }
+        if (opcode == 0xFC) {  // CLD
+            emit("nop");
+            return finish();
+        }
+        if (opcode == 0xF5 || opcode == 0xF8 || opcode == 0xF9) {  // CMC/CLC/STC
+            emit("pushflags");
+            emit("pop " + vm_reg(X86_TEMP_A));
+            if (opcode == 0xF8) {
+                emit("and " + vm_reg(X86_TEMP_A) + ", " + hex_imm(~1ULL));
+            } else if (opcode == 0xF9) {
+                emit("or " + vm_reg(X86_TEMP_A) + ", 1");
+            } else {
+                emit("xor " + vm_reg(X86_TEMP_A) + ", 1");
+            }
+            emit("push " + vm_reg(X86_TEMP_A));
+            emit("popflags");
+            return finish();
+        }
+        if (opcode == 0x9C) {  // PUSHFQ
+            emit("pushflags");
+            emit("pop " + vm_reg(X86_TEMP_A));
+            mov_imm(X86_TEMP_B, 2ULL);  // reserved bit 1 always set
+            // CF (vm bit 0 -> rflags bit 0)
+            mov(X86_TEMP_C, X86_TEMP_A);
+            emit("and " + vm_reg(X86_TEMP_C) + ", 1");
+            emit("or " + vm_reg(X86_TEMP_B) + ", " + vm_reg(X86_TEMP_C));
+            // OF (vm bit 1 -> rflags bit 11)
+            mov(X86_TEMP_C, X86_TEMP_A);
+            emit("and " + vm_reg(X86_TEMP_C) + ", 2");
+            emit("shl " + vm_reg(X86_TEMP_C) + ", 10");
+            emit("or " + vm_reg(X86_TEMP_B) + ", " + vm_reg(X86_TEMP_C));
+            // ZF (vm bit 2 -> rflags bit 6)
+            mov(X86_TEMP_C, X86_TEMP_A);
+            emit("and " + vm_reg(X86_TEMP_C) + ", 4");
+            emit("shl " + vm_reg(X86_TEMP_C) + ", 4");
+            emit("or " + vm_reg(X86_TEMP_B) + ", " + vm_reg(X86_TEMP_C));
+            // SF (vm bit 3 -> rflags bit 7)
+            mov(X86_TEMP_C, X86_TEMP_A);
+            emit("and " + vm_reg(X86_TEMP_C) + ", 8");
+            emit("shl " + vm_reg(X86_TEMP_C) + ", 4");
+            emit("or " + vm_reg(X86_TEMP_B) + ", " + vm_reg(X86_TEMP_C));
+            emit_push_vm(X86_TEMP_B);
+            return finish();
+        }
+        if (opcode == 0x9D) {  // POPFQ
+            emit("load64 " + vm_reg(X86_TEMP_A) + ", r4, " +
+                 vm_reg(X86_ZERO_REG));
+            emit("add r4, 8");
+            mov(X86_TEMP_B, X86_TEMP_A);
+            emit("and " + vm_reg(X86_TEMP_B) + ", 1");  // CF -> bit 0
+            mov(X86_TEMP_C, X86_TEMP_A);
+            emit("shr " + vm_reg(X86_TEMP_C) + ", 10");
+            emit("and " + vm_reg(X86_TEMP_C) + ", 2");  // OF -> bit 1
+            emit("or " + vm_reg(X86_TEMP_B) + ", " + vm_reg(X86_TEMP_C));
+            mov(X86_TEMP_C, X86_TEMP_A);
+            emit("shr " + vm_reg(X86_TEMP_C) + ", 4");
+            emit("and " + vm_reg(X86_TEMP_C) + ", 12");  // ZF(6)->2, SF(7)->3
+            emit("or " + vm_reg(X86_TEMP_B) + ", " + vm_reg(X86_TEMP_C));
+            emit("push " + vm_reg(X86_TEMP_B));
+            emit("popflags");
+            return finish();
+        }
+        if (opcode == 0x9F) {  // LAHF (AH <- SF:ZF:0:AF:0:PF:1:CF)
+            emit("pushflags");
+            emit("pop " + vm_reg(X86_TEMP_A));
+            mov_imm(X86_TEMP_B, 2ULL);
+            mov(X86_TEMP_C, X86_TEMP_A);
+            emit("and " + vm_reg(X86_TEMP_C) + ", 1");
+            emit("or " + vm_reg(X86_TEMP_B) + ", " + vm_reg(X86_TEMP_C));
+            mov(X86_TEMP_C, X86_TEMP_A);
+            emit("and " + vm_reg(X86_TEMP_C) + ", 12");
+            emit("shl " + vm_reg(X86_TEMP_C) + ", 4");
+            emit("or " + vm_reg(X86_TEMP_B) + ", " + vm_reg(X86_TEMP_C));
+            emit_write_byte_reg(4U, true, vm_reg(X86_TEMP_B));
+            return finish();
+        }
+        if (opcode == 0x9E) {  // SAHF
+            emit_read_byte_reg(4U, true, X86_TEMP_A);
+            emit("pushflags");
+            emit("pop " + vm_reg(X86_TEMP_B));
+            emit("and " + vm_reg(X86_TEMP_B) + ", 2");  // preserve OF
+            mov(X86_TEMP_C, X86_TEMP_A);
+            emit("and " + vm_reg(X86_TEMP_C) + ", 1");
+            emit("or " + vm_reg(X86_TEMP_B) + ", " + vm_reg(X86_TEMP_C));
+            mov(X86_TEMP_C, X86_TEMP_A);
+            emit("shr " + vm_reg(X86_TEMP_C) + ", 4");
+            emit("and " + vm_reg(X86_TEMP_C) + ", 12");
+            emit("or " + vm_reg(X86_TEMP_B) + ", " + vm_reg(X86_TEMP_C));
+            emit("push " + vm_reg(X86_TEMP_B));
+            emit("popflags");
+            return finish();
+        }
+        if (opcode >= 0xA0 && opcode <= 0xA3) {  // MOV AL/rAX, moffs / MOV moffs, AL/rAX
+            uint64_t addr_val = address32 ? static_cast<uint64_t>(fetch_u32())
+                                          : fetch_u64();
+            uint32_t width = (opcode == 0xA0 || opcode == 0xA2) ? 8U : operand_size;
+            bool to_mem = opcode == 0xA2 || opcode == 0xA3;
+            std::string addr = vm_reg(X86_ADDR_REG);
+            mov(addr, hex_imm(addr_val));
+            if (segment_override == 0x64 || segment_override == 0x65) {
+                emit("add " + addr + ", " + vm_reg(X86_TLS_REG));
+            }
+            if (to_mem) {
+                emit(std::string(store_op_for_width(width)) + " " + addr +
+                     ", r0, " + vm_reg(X86_ZERO_REG));
+            } else if (width >= 32U) {
+                emit(std::string(load_op_for_width(width)) + " r0, " + addr +
+                     ", " + vm_reg(X86_ZERO_REG));
+            } else {
+                emit(std::string(load_op_for_width(width)) + " " +
+                     vm_reg(X86_VAL_REG) + ", " + addr + ", " +
+                     vm_reg(X86_ZERO_REG));
+                emit_write_reg(0U, vm_reg(X86_VAL_REG), width);
+            }
+            return finish();
+        }
+        if (opcode == 0x8F) {  // POP r/m64 (or r/m16)
+            ModRmDecoded modrm = parse_modrm(rex);
+            if (modrm.selector != 0U) {
+                throw Error("unsupported 8F selector at 0x" + hex_u64(pc));
+            }
+            uint32_t width = operand16 ? 16U : 64U;
+            emit(std::string(load_op_for_width(width)) + " " +
+                 vm_reg(X86_VAL_REG) + ", r4, " + vm_reg(X86_ZERO_REG));
+            emit("add r4, " + std::to_string(width / 8U));
+            emit_write_operand(modrm.operand, width, X86_VAL_REG);
+            return finish();
+        }
 
         // MOV r/m, r and MOV r, r/m (88/8A/89/8B).
         if (opcode == 0x88 || opcode == 0x8A ||
@@ -8379,7 +8785,7 @@ struct X86Decoder {
                     rip_data_targets.insert(target_va);
                 }
             }
-            emit_address(modrm.operand);
+            emit_address(modrm.operand, false);
             emit_write_reg(modrm.reg_field, vm_reg(X86_ADDR_REG), operand_size);
             return finish();
         }
@@ -8870,17 +9276,41 @@ Translation translate_x86_entry(
                 }
                 if (rip_referenced || after_pad_or_ret) {
                     size_t valid_entries = 0;
+                    bool is_pe_rva_table = false;
                     uint64_t limit = std::min(next_boundary, range.second);
-                    for (uint64_t at = pc; at + 4 <= limit; at += 4) {
-                        int32_t relative =
-                            static_cast<int32_t>(x86_read_u32(target, info, at));
-                        uint64_t dest = pc + static_cast<uint64_t>(
-                            static_cast<int64_t>(relative));
-                        if (dest < range.first || dest >= range.second) {
-                            break;
+                    if (info.format == binary::Format::PE) {
+                        // MSVC x64 switch jump tables in .text store 32-bit RVAs
+                        // relative to image_base (check before pc-relative so
+                        // small RVAs don't accidentally match pc + rva < range.second).
+                        for (uint64_t at = pc; at + 4 <= limit; at += 4) {
+                            uint32_t rva = static_cast<uint32_t>(
+                                x86_read_u32(target, info, at));
+                            uint64_t dest = info.image_base + rva;
+                            if (dest < range.first || dest >= range.second) {
+                                break;
+                            }
+                            if (++valid_entries > 4096) {
+                                break;
+                            }
                         }
-                        if (++valid_entries > 4096) {
-                            break;
+                        if (valid_entries >= 2) {
+                            is_pe_rva_table = true;
+                        } else {
+                            valid_entries = 0;
+                        }
+                    }
+                    if (valid_entries < 2) {
+                        for (uint64_t at = pc; at + 4 <= limit; at += 4) {
+                            int32_t relative =
+                                static_cast<int32_t>(x86_read_u32(target, info, at));
+                            uint64_t dest = pc + static_cast<uint64_t>(
+                                static_cast<int64_t>(relative));
+                            if (dest < range.first || dest >= range.second) {
+                                break;
+                            }
+                            if (++valid_entries > 4096) {
+                                break;
+                            }
                         }
                     }
                     if (valid_entries >= 2) {
@@ -8890,6 +9320,35 @@ Translation translate_x86_entry(
                         preserved_ranges.emplace_back(
                             static_cast<uint64_t>(table_off), table_bytes);
                         pc += table_bytes;
+                        // MSVC sparse switches emit a 2nd-level byte-index table
+                        // immediately after the 4-byte RVA table (each byte < valid_entries).
+                        if (is_pe_rva_table && valid_entries <= 256 && pc < limit) {
+                            uint64_t idx_end = pc;
+                            while (idx_end < limit) {
+                                uint8_t b = target[address_to_file_offset(
+                                    target, info, idx_end, 1)];
+                                if (b >= valid_entries) {
+                                    break;
+                                }
+                                ++idx_end;
+                            }
+                            const uint64_t idx_bytes = idx_end - pc;
+                            bool ends_cleanly = idx_end >= limit;
+                            if (!ends_cleanly) {
+                                uint8_t next_b = target[address_to_file_offset(
+                                    target, info, idx_end, 1)];
+                                ends_cleanly = (next_b == 0xCC || next_b == 0x90 ||
+                                                next_b == 0x00);
+                            }
+                            if (idx_bytes >= 2 &&
+                                (ends_cleanly || rip_data_targets.count(pc) != 0)) {
+                                size_t idx_off = address_to_file_offset(
+                                    target, info, pc, idx_bytes);
+                                preserved_ranges.emplace_back(
+                                    static_cast<uint64_t>(idx_off), idx_bytes);
+                                pc = idx_end;
+                            }
+                        }
                         continue;
                     }
                 }
@@ -8904,6 +9363,33 @@ Translation translate_x86_entry(
                 branch_targets.insert(decoded.branch_target);
             }
             if (decoded.stop_decoding) {
+                if (info.format == binary::Format::PE) {
+                    // On MSVC PE64, INT3 (0xCC) pads between functions (including
+                    // small leaf functions absent from .pdata). Skip contiguous
+                    // 0xCC padding rather than jumping past unindexed leaf funcs.
+                    uint64_t p = pc;
+                    while (p < next_boundary &&
+                           target[address_to_file_offset(target, info, p, 1)] == 0xCC) {
+                        ++p;
+                    }
+                    if (p >= range.second) {
+                        break;
+                    }
+                    // If the remainder of the range is only zero/INT3 padding, stop.
+                    bool all_pad = true;
+                    for (uint64_t q = p; q < range.second && q < p + 64; ++q) {
+                        uint8_t b = target[address_to_file_offset(target, info, q, 1)];
+                        if (b != 0x00 && b != 0xCC) {
+                            all_pad = false;
+                            break;
+                        }
+                    }
+                    if (all_pad && p >= next_boundary) {
+                        break;
+                    }
+                    pc = p;
+                    continue;
+                }
                 if (next_boundary <= pc || next_boundary >= range.second) {
                     break;
                 }

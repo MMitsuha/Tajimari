@@ -129,6 +129,12 @@ inline constexpr uint64_t atomic_selector(uint64_t operation,
         : (width_bits == 32 ? 2U : 3U));
     return AtomicBase + operation * AtomicWidthCount + index;
 }
+
+// Host CPU feature / counter query selectors (used by x86-64 CPUID, XGETBV,
+// and RDTSC translations; safe zero fallback on non-x86 hosts).
+constexpr uint64_t CpuId = 192;
+constexpr uint64_t XGetBv = 193;
+constexpr uint64_t RdTsc = 194;
 }  // namespace ext
 
 // Auxiliary VM registers shared by translated target code (ARM64 and x86-64

@@ -21,6 +21,10 @@
 #include "tajimari/base.hpp"
 #include "tajimari/platform.hpp"
 
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>
+#endif
+
 namespace tajimari::vm {
 
 namespace {
@@ -2934,6 +2938,85 @@ void execute_fp_extop(uint64_t sel, std::vector<uint64_t>& stack,
     throw Error("invalid VM extended operation selector");
 }
 
+void execute_cpu_extop(uint64_t sel, std::vector<uint64_t>& stack) {
+    auto host_cpuid = [](uint32_t leaf, uint32_t subleaf,
+                         uint32_t out[4]) {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+        int regs[4] = {0, 0, 0, 0};
+        __cpuidex(regs, static_cast<int>(leaf), static_cast<int>(subleaf));
+        for (int i = 0; i < 4; ++i) {
+            out[i] = static_cast<uint32_t>(regs[i]);
+        }
+#elif defined(__x86_64__)
+        uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+        __asm__ volatile("cpuid"
+                         : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                         : "a"(leaf), "c"(subleaf));
+        out[0] = eax;
+        out[1] = ebx;
+        out[2] = ecx;
+        out[3] = edx;
+#else
+        (void)leaf;
+        (void)subleaf;
+        out[0] = out[1] = out[2] = out[3] = 0;
+#endif
+    };
+
+    if (sel == ext::CpuId) {
+        uint32_t subleaf = static_cast<uint32_t>(pop_stack(stack));
+        uint32_t leaf = static_cast<uint32_t>(pop_stack(stack));
+        uint32_t regs[4] = {0, 0, 0, 0};
+        host_cpuid(leaf, subleaf, regs);
+        stack.push_back(static_cast<uint64_t>(regs[0]));
+        stack.push_back(static_cast<uint64_t>(regs[1]));
+        stack.push_back(static_cast<uint64_t>(regs[2]));
+        stack.push_back(static_cast<uint64_t>(regs[3]));
+        return;
+    }
+    if (sel == ext::XGetBv) {
+        uint32_t xcr = static_cast<uint32_t>(pop_stack(stack));
+        uint32_t lo = 0;
+        uint32_t hi = 0;
+#if (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))) || defined(__x86_64__)
+        uint32_t feat[4] = {0, 0, 0, 0};
+        host_cpuid(1U, 0U, feat);
+        // Only execute XGETBV when OSXSAVE (leaf 1 ECX bit 27) is enabled.
+        if ((feat[2] & (1U << 27)) != 0U) {
+#if defined(_MSC_VER)
+            uint64_t value = _xgetbv(xcr);
+            lo = static_cast<uint32_t>(value & 0xFFFFFFFFULL);
+            hi = static_cast<uint32_t>(value >> 32);
+#else
+            __asm__ volatile(".byte 0x0f, 0x01, 0xd0"
+                             : "=a"(lo), "=d"(hi)
+                             : "c"(xcr));
+#endif
+        }
+#else
+        (void)xcr;
+#endif
+        stack.push_back(static_cast<uint64_t>(lo));
+        stack.push_back(static_cast<uint64_t>(hi));
+        return;
+    }
+    if (sel == ext::RdTsc) {
+        uint32_t lo = 0;
+        uint32_t hi = 0;
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+        uint64_t tsc = __rdtsc();
+        lo = static_cast<uint32_t>(tsc & 0xFFFFFFFFULL);
+        hi = static_cast<uint32_t>(tsc >> 32);
+#elif defined(__x86_64__)
+        __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+#endif
+        stack.push_back(static_cast<uint64_t>(lo));
+        stack.push_back(static_cast<uint64_t>(hi));
+        return;
+    }
+    throw Error("invalid VM extended operation selector");
+}
+
 template <typename Signed, typename Unsigned>
 uint64_t safe_signed_div(uint64_t a, uint64_t b) {
     Unsigned ub = static_cast<Unsigned>(b);
@@ -3915,6 +3998,8 @@ uint64_t execute_from(const Program& program,
                     sel < ext::AtomicBase +
                           ext::AtomicOpCount * ext::AtomicWidthCount) {
                     execute_atomic_extop(sel, stack, registers, mem);
+                } else if (sel >= ext::CpuId && sel <= ext::RdTsc) {
+                    execute_cpu_extop(sel, stack);
                 } else {
                     execute_fp_extop(sel, stack, flags);
                 }
