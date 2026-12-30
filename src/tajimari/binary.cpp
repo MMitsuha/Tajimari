@@ -1136,6 +1136,375 @@ void parse_elf_symbols(std::span<const uint8_t> data, BinaryInfo& info,
     }
 }
 
+bool read_eh_uleb128(std::span<const uint8_t> data, size_t& pos, size_t end,
+                     uint64_t& out) {
+    out = 0;
+    unsigned shift = 0;
+    while (pos < end) {
+        const uint8_t b = data[pos++];
+        if (shift < 64) {
+            out |= static_cast<uint64_t>(b & 0x7FU) << shift;
+        }
+        if ((b & 0x80U) == 0) {
+            return true;
+        }
+        shift += 7;
+        if (shift >= 70) {
+            return false;
+        }
+    }
+    return false;
+}
+
+bool read_eh_sleb128(std::span<const uint8_t> data, size_t& pos, size_t end,
+                     int64_t& out) {
+    uint64_t acc = 0;
+    unsigned shift = 0;
+    while (pos < end) {
+        const uint8_t b = data[pos++];
+        if (shift < 64) {
+            acc |= static_cast<uint64_t>(b & 0x7FU) << shift;
+        }
+        shift += 7;
+        if ((b & 0x80U) == 0) {
+            if (shift < 64 && (b & 0x40U) != 0) {
+                acc |= (~uint64_t{0}) << shift;
+            }
+            out = static_cast<int64_t>(acc);
+            return true;
+        }
+        if (shift >= 70) {
+            return false;
+        }
+    }
+    return false;
+}
+
+bool decode_eh_pe_raw(std::span<const uint8_t> data, size_t& pos, size_t end,
+                      uint8_t fmt, uint8_t addr_size, uint64_t& raw_out,
+                      bool& is_signed_out) {
+    is_signed_out = false;
+    switch (fmt) {
+        case 0x00:  // DW_EH_PE_absptr
+            if ((addr_size != 4 && addr_size != 8) || pos + addr_size > end) {
+                return false;
+            }
+            raw_out = addr_size == 8
+                          ? read_u64(data, pos, "ELF eh_frame ptr")
+                          : static_cast<uint64_t>(read_u32(data, pos, "ELF eh_frame ptr"));
+            pos += addr_size;
+            return true;
+        case 0x01:  // DW_EH_PE_uleb128
+            return read_eh_uleb128(data, pos, end, raw_out);
+        case 0x02:  // DW_EH_PE_udata2
+            if (pos + 2 > end) return false;
+            raw_out = read_u16(data, pos, "ELF eh_frame u16");
+            pos += 2;
+            return true;
+        case 0x03:  // DW_EH_PE_udata4
+            if (pos + 4 > end) return false;
+            raw_out = read_u32(data, pos, "ELF eh_frame u32");
+            pos += 4;
+            return true;
+        case 0x04:  // DW_EH_PE_udata8
+            if (pos + 8 > end) return false;
+            raw_out = read_u64(data, pos, "ELF eh_frame u64");
+            pos += 8;
+            return true;
+        case 0x09: {  // DW_EH_PE_sleb128
+            int64_t sv = 0;
+            if (!read_eh_sleb128(data, pos, end, sv)) return false;
+            raw_out = static_cast<uint64_t>(sv);
+            is_signed_out = true;
+            return true;
+        }
+        case 0x0A: {  // DW_EH_PE_sdata2
+            if (pos + 2 > end) return false;
+            const int16_t sv =
+                static_cast<int16_t>(read_u16(data, pos, "ELF eh_frame s16"));
+            pos += 2;
+            raw_out = static_cast<uint64_t>(static_cast<int64_t>(sv));
+            is_signed_out = true;
+            return true;
+        }
+        case 0x0B: {  // DW_EH_PE_sdata4
+            if (pos + 4 > end) return false;
+            const int32_t sv = read_i32(data, pos, "ELF eh_frame s32");
+            pos += 4;
+            raw_out = static_cast<uint64_t>(static_cast<int64_t>(sv));
+            is_signed_out = true;
+            return true;
+        }
+        case 0x0C: {  // DW_EH_PE_sdata8
+            if (pos + 8 > end) return false;
+            raw_out = read_u64(data, pos, "ELF eh_frame s64");
+            pos += 8;
+            is_signed_out = true;
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+bool decode_eh_pe_pointer(std::span<const uint8_t> data, size_t& pos, size_t end,
+                          uint8_t enc, uint8_t addr_size, size_t sec_file_off,
+                          uint64_t sec_va, uint64_t text_base, uint64_t data_base,
+                          uint64_t* resolved_out) {
+    if (enc == 0xFFU) {  // DW_EH_PE_omit
+        return resolved_out == nullptr;
+    }
+    const size_t field_off = pos;
+    uint64_t raw = 0;
+    bool is_signed = false;
+    if (!decode_eh_pe_raw(data, pos, end, static_cast<uint8_t>(enc & 0x0FU),
+                          addr_size, raw, is_signed)) {
+        return false;
+    }
+    if (resolved_out == nullptr) {
+        return true;
+    }
+    if ((enc & 0x80U) != 0U) {  // DW_EH_PE_indirect
+        return false;
+    }
+    switch (enc & 0x70U) {
+        case 0x00:  // DW_EH_PE_absptr
+            *resolved_out = raw;
+            return true;
+        case 0x10:  // DW_EH_PE_pcrel
+            *resolved_out = (sec_va + static_cast<uint64_t>(field_off - sec_file_off)) + raw;
+            return true;
+        case 0x20:  // DW_EH_PE_textrel
+            if (text_base == 0) return false;
+            *resolved_out = text_base + raw;
+            return true;
+        case 0x30:  // DW_EH_PE_datarel
+            if (data_base == 0) return false;
+            *resolved_out = data_base + raw;
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Parses DWARF/LSB .eh_frame FDE records so stripped ELF binaries retain exact
+// function start addresses and byte sizes (including vtable methods, callbacks,
+// and split cold chunks that lack direct CALL sites).
+void parse_elf_eh_frame(std::span<const uint8_t> data, BinaryInfo& info,
+                        bool elf64, const std::vector<ElfSectionMeta>& section_meta) {
+    size_t eh_idx = SIZE_MAX;
+    uint64_t text_base = 0;
+    uint64_t data_base = 0;
+    for (size_t s = 0; s < info.sections.size() && s < section_meta.size(); ++s) {
+        const Section& sec = info.sections[s];
+        if (section_meta[s].type == 8U) continue;  // SHT_NOBITS
+        if (sec.name == ".eh_frame" && eh_idx == SIZE_MAX) {
+            eh_idx = s;
+        } else if (sec.name == ".text" && text_base == 0) {
+            text_base = sec.address;
+        } else if ((sec.name == ".got.plt" || sec.name == ".got") && data_base == 0) {
+            data_base = sec.address;
+        }
+    }
+    if (eh_idx == SIZE_MAX) {
+        return;
+    }
+    const Section& eh_sec = info.sections[eh_idx];
+    if (eh_sec.file_size < 8 || eh_sec.file_offset > data.size() ||
+        eh_sec.file_size > data.size() - eh_sec.file_offset) {
+        return;
+    }
+    const size_t sec_off = static_cast<size_t>(eh_sec.file_offset);
+    const size_t sec_end = sec_off + static_cast<size_t>(eh_sec.file_size);
+
+    auto in_user_exec_section = [&](uint64_t begin_va, uint64_t end_va) -> bool {
+        if (begin_va >= end_va) return false;
+        for (const Section& sec : info.sections) {
+            if (!sec.executable || sec.file_size == 0) continue;
+            if (sec.name == ".plt" || sec.name.rfind(".plt.", 0) == 0 ||
+                sec.name == ".init" || sec.name == ".fini") {
+                continue;
+            }
+            if (begin_va >= sec.address &&
+                end_va - sec.address <= sec.file_size) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    struct CieInfo {
+        uint8_t fde_enc = 0x00;
+        uint8_t addr_size = 8;
+        bool valid = false;
+    };
+    std::unordered_map<size_t, CieInfo> cies;
+
+    std::unordered_map<uint64_t, size_t> fn_by_addr;
+    fn_by_addr.reserve(info.functions.size() + 64);
+    for (size_t i = 0; i < info.functions.size(); ++i) {
+        fn_by_addr.emplace(info.functions[i].address, i);
+    }
+    std::unordered_set<uint64_t> known_addrs(info.function_addresses.begin(),
+                                             info.function_addresses.end());
+    std::unordered_map<uint64_t, std::string> export_by_addr;
+    export_by_addr.reserve(info.exports.size());
+    for (const Export& exp : info.exports) {
+        if (!exp.name.empty() && exp.address != 0) {
+            export_by_addr.emplace(exp.address, exp.name);
+        }
+    }
+
+    size_t pos = sec_off;
+    size_t records = 0;
+    while (pos + 4 <= sec_end && records < kMaxTableEntries) {
+        ++records;
+        const uint32_t len32 = read_u32(data, pos, "ELF eh_frame length");
+        if (len32 == 0) {
+            break;
+        }
+        uint64_t record_len = len32;
+        size_t body_off = pos + 4;
+        if (len32 == 0xFFFFFFFFU) {
+            if (pos + 12 > sec_end) break;
+            record_len = read_u64(data, pos + 4, "ELF eh_frame ext length");
+            body_off = pos + 12;
+        }
+        if (record_len < 4 || record_len > static_cast<uint64_t>(sec_end - body_off)) {
+            break;
+        }
+        const size_t next_pos = body_off + static_cast<size_t>(record_len);
+        const uint32_t cie_id = read_u32(data, body_off, "ELF eh_frame cie_id");
+
+        if (cie_id == 0) {
+            CieInfo cie;
+            cie.addr_size = elf64 ? 8U : 4U;
+            size_t p = body_off + 4;
+            if (p < next_pos) {
+                const uint8_t version = data[p++];
+                const size_t aug_start = p;
+                while (p < next_pos && data[p] != 0) {
+                    ++p;
+                }
+                if (p < next_pos && (version == 1 || version == 3 || version == 4)) {
+                    const std::string_view aug(
+                        reinterpret_cast<const char*>(data.data() + aug_start),
+                        p - aug_start);
+                    ++p;  // skip NUL terminator
+                    bool ok = true;
+                    if (version == 4) {
+                        if (p + 2 <= next_pos) {
+                            cie.addr_size = data[p++];
+                            ++p;  // segment_selector_size
+                        } else {
+                            ok = false;
+                        }
+                    }
+                    uint64_t tmp_u = 0;
+                    int64_t tmp_s = 0;
+                    if (ok && !read_eh_uleb128(data, p, next_pos, tmp_u)) ok = false;  // code align
+                    if (ok && !read_eh_sleb128(data, p, next_pos, tmp_s)) ok = false;  // data align
+                    if (ok) {
+                        if (version == 1) {
+                            if (p < next_pos) ++p;
+                            else ok = false;
+                        } else if (!read_eh_uleb128(data, p, next_pos, tmp_u)) {
+                            ok = false;
+                        }
+                    }
+                    if (ok && !aug.empty()) {
+                        if (aug[0] == 'z') {
+                            uint64_t aug_len = 0;
+                            if (!read_eh_uleb128(data, p, next_pos, aug_len) ||
+                                aug_len > static_cast<uint64_t>(next_pos - p)) {
+                                ok = false;
+                            } else {
+                                const size_t aug_end = p + static_cast<size_t>(aug_len);
+                                for (size_t ai = 1; ai < aug.size() && ok; ++ai) {
+                                    const char ch = aug[ai];
+                                    if (ch == 'R') {
+                                        if (p < aug_end) cie.fde_enc = data[p++];
+                                        else ok = false;
+                                    } else if (ch == 'L') {
+                                        if (p < aug_end) ++p;
+                                        else ok = false;
+                                    } else if (ch == 'P') {
+                                        if (p < aug_end) {
+                                            const uint8_t p_enc = data[p++];
+                                            if (!decode_eh_pe_pointer(
+                                                    data, p, aug_end, p_enc,
+                                                    cie.addr_size, sec_off,
+                                                    eh_sec.address, text_base,
+                                                    data_base, nullptr)) {
+                                                ok = false;
+                                            }
+                                        } else {
+                                            ok = false;
+                                        }
+                                    } else if (ch == 'S' || ch == 'B' || ch == 'G') {
+                                        // Flag-only augmentation characters consume 0 bytes.
+                                    } else {
+                                        ok = false;
+                                    }
+                                }
+                            }
+                        } else {
+                            ok = false;
+                        }
+                    }
+                    cie.valid = ok;
+                }
+            }
+            cies.emplace(pos - sec_off, cie);
+        } else {
+            const size_t id_rel = body_off - sec_off;
+            if (cie_id <= id_rel) {
+                auto cit = cies.find(id_rel - cie_id);
+                if (cit != cies.end() && cit->second.valid) {
+                    const CieInfo& cie = cit->second;
+                    size_t p = body_off + 4;
+                    uint64_t pc_begin = 0;
+                    uint64_t pc_range = 0;
+                    bool range_signed = false;
+                    if (decode_eh_pe_pointer(data, p, next_pos, cie.fde_enc,
+                                             cie.addr_size, sec_off,
+                                             eh_sec.address, text_base,
+                                             data_base, &pc_begin) &&
+                        decode_eh_pe_raw(data, p, next_pos,
+                                         static_cast<uint8_t>(cie.fde_enc & 0x0FU),
+                                         cie.addr_size, pc_range, range_signed) &&
+                        !(range_signed && static_cast<int64_t>(pc_range) <= 0) &&
+                        pc_range > 0 &&
+                        pc_range <= std::numeric_limits<uint64_t>::max() - pc_begin &&
+                        in_user_exec_section(pc_begin, pc_begin + pc_range)) {
+                        if (known_addrs.insert(pc_begin).second) {
+                            info.function_addresses.push_back(pc_begin);
+                        }
+                        if (auto fit = fn_by_addr.find(pc_begin); fit != fn_by_addr.end()) {
+                            FunctionSymbol& dst = info.functions[fit->second];
+                            if (dst.size == 0 || (dst.name.empty() && pc_range > dst.size)) {
+                                dst.size = pc_range;
+                            }
+                        } else {
+                            std::string name;
+                            bool is_exported = false;
+                            if (auto eit = export_by_addr.find(pc_begin);
+                                eit != export_by_addr.end()) {
+                                name = eit->second;
+                                is_exported = true;
+                            }
+                            fn_by_addr.emplace(pc_begin, info.functions.size());
+                            info.functions.push_back(
+                                FunctionSymbol{std::move(name), pc_begin, pc_range, is_exported});
+                        }
+                    }
+                }
+            }
+        }
+        pos = next_pos;
+    }
+}
+
 void parse_elf(std::span<const uint8_t> data, BinaryInfo& info) {
     require_range(data, 0, 52, "ELF header");
     if (data[0] != 0x7F || data[1] != 'E' || data[2] != 'L' || data[3] != 'F') {
@@ -1248,6 +1617,7 @@ void parse_elf(std::span<const uint8_t> data, BinaryInfo& info) {
     }
 
     parse_elf_symbols(data, info, layout, elf64, section_meta);
+    parse_elf_eh_frame(data, info, elf64, section_meta);
     for (const Export& exported : info.exports) {
         if (is_main_symbol(exported.name, false)) {
             info.main_entry_point = exported.address;

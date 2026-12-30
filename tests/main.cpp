@@ -3027,6 +3027,190 @@ void test_windows_pe64_pdb_x86_and_demangle() {
 #endif
 }
 
+void test_elf_eh_frame_and_mutator_guards() {
+    // 1. Stripped ELF64 .eh_frame parsing (CIE "zR" + "zPLR", pcrel|sdata4 FDEs,
+    //    and .plt FDE filtering so indirectly-called functions keep exact sizes).
+    {
+        const std::string shstr("\0.plt\0.text\0.eh_frame\0.shstrtab\0", 32);
+        const size_t plt_off = 0x800;
+        const size_t text_off = 0x1000;
+        const size_t eh_off = 0x2000;
+        const size_t shstr_off = 0x2200;
+        const size_t sh_off = 0x2300;
+        std::vector<uint8_t> elf(sh_off + 5 * 64, 0);
+
+        write_elf64_header(elf, 2 /* ET_EXEC */, 62 /* EM_X86_64 */, 0x401000,
+                           64, 1, sh_off, 5, 4);
+        write_elf64_phdr(elf, 64, 1 /* PT_LOAD */, 5 /* R|X */, 0, 0x400000,
+                         elf.size(), elf.size(), 0x1000);
+        // Section 0: NULL
+        // Section 1: .plt (name @ 1)
+        write_elf64_shdr(elf, sh_off + 1 * 64, 1, 1, 6, 0x400800, plt_off, 0x40);
+        // Section 2: .text (name @ 6)
+        write_elf64_shdr(elf, sh_off + 2 * 64, 6, 1, 6, 0x401000, text_off, 0x100);
+        // Section 3: .eh_frame (name @ 12)
+        write_elf64_shdr(elf, sh_off + 3 * 64, 12, 1, 2, 0x402000, eh_off, 0x100);
+        // Section 4: .shstrtab (name @ 22)
+        write_elf64_shdr(elf, sh_off + 4 * 64, 22, 3, 0, 0, shstr_off, shstr.size());
+        write_bytes(elf, shstr_off, shstr);
+
+        // Populate .eh_frame records.
+        std::vector<uint8_t> eh;
+        auto push_record = [&](const std::vector<uint8_t>& body) -> size_t {
+            const size_t start = eh.size();
+            append_le(eh, static_cast<uint32_t>(body.size()));
+            eh.insert(eh.end(), body.begin(), body.end());
+            return start;
+        };
+        auto push_fde = [&](size_t cie_off, uint64_t pc_begin, uint32_t pc_range) {
+            const size_t fde_start = eh.size();
+            const size_t id_off = fde_start + 4;
+            const size_t pc_field_off = fde_start + 8;
+            const uint64_t pc_field_va = 0x402000ULL + pc_field_off;
+            std::vector<uint8_t> body;
+            append_le(body, static_cast<uint32_t>(id_off - cie_off));
+            append_le(body, static_cast<int32_t>(
+                                static_cast<int64_t>(pc_begin) -
+                                static_cast<int64_t>(pc_field_va)));
+            append_le(body, static_cast<int32_t>(pc_range));
+            push_record(body);
+        };
+
+        // CIE 1: version=1, aug="zR", code_align=1, data_align=-8, ra=16, fde_enc=0x1B
+        std::vector<uint8_t> cie1;
+        append_le(cie1, uint32_t{0});  // cie_id == 0
+        cie1.push_back(1);             // version
+        cie1.insert(cie1.end(), {'z', 'R', '\0'});
+        cie1.push_back(1);     // code alignment factor (ULEB128)
+        cie1.push_back(0x78);  // data alignment factor -8 (SLEB128)
+        cie1.push_back(16);    // return address register
+        cie1.push_back(1);     // augmentation data length
+        cie1.push_back(0x1B);  // DW_EH_PE_pcrel | DW_EH_PE_sdata4
+        const size_t cie1_off = push_record(cie1);
+
+        push_fde(cie1_off, 0x400800ULL, 0x40U);  // .plt FDE (must be ignored)
+        push_fde(cie1_off, 0x401000ULL, 0x30U);  // fn1 @ 0x401000 (48 B)
+        push_fde(cie1_off, 0x401030ULL, 0x20U);  // fn2 @ 0x401030 (32 B, indirect target)
+
+        // CIE 2: C++ personality + LSDA + FDE encoding ("zPLR")
+        std::vector<uint8_t> cie2;
+        append_le(cie2, uint32_t{0});
+        cie2.push_back(1);
+        cie2.insert(cie2.end(), {'z', 'P', 'L', 'R', '\0'});
+        cie2.push_back(1);
+        cie2.push_back(0x78);
+        cie2.push_back(16);
+        cie2.push_back(7);     // aug len: 1 (p_enc) + 4 (p_ptr) + 1 (lsda) + 1 (fde)
+        cie2.push_back(0x9B);  // DW_EH_PE_indirect | DW_EH_PE_pcrel | DW_EH_PE_sdata4
+        append_le(cie2, int32_t{0x1234});  // dummy personality pointer
+        cie2.push_back(0x1B);              // LSDA encoding
+        cie2.push_back(0x1B);              // FDE encoding
+        const size_t cie2_off = push_record(cie2);
+
+        push_fde(cie2_off, 0x401060ULL, 0x24U);  // fn3 @ 0x401060 (36 B)
+        append_le(eh, uint32_t{0});              // zero terminator
+        std::memcpy(elf.data() + eh_off, eh.data(), eh.size());
+        set_u64(elf, sh_off + 3 * 64 + 32, eh.size());
+
+        // Put simple valid x86-64 code in fn1/fn2/fn3 (plus a cold jump into fn1's interior).
+        elf[text_off + 0x00] = 0xC3;
+        elf[text_off + 0x30] = 0xC3;
+        // fn3 @ 0x401060: jmp 0x401014 (rel32 = 0x401014 - 0x401065 = -0x51)
+        elf[text_off + 0x60] = 0xE9;
+        set_u32(elf, text_off + 0x61, static_cast<uint32_t>(-0x51));
+
+        const auto info = tajimari::binary::parse_binary(elf);
+        std::unordered_map<uint64_t, uint64_t> parsed_sizes;
+        for (const auto& f : info.functions) {
+            parsed_sizes[f.address] = f.size;
+        }
+        check(parsed_sizes.count(0x400800ULL) == 0,
+              "ELF .eh_frame parser filters out synthetic .plt FDEs");
+        check(parsed_sizes[0x401000ULL] == 0x30U &&
+                  parsed_sizes[0x401030ULL] == 0x20U &&
+                  parsed_sizes[0x401060ULL] == 0x24U,
+              "ELF .eh_frame parser recovers exact FDE addresses and sizes for zR and zPLR");
+
+        const auto discovered = tajimari::targetvm::discover_functions(elf, info);
+        std::unordered_map<uint64_t, uint64_t> disc_sizes;
+        for (const auto& f : discovered) {
+            disc_sizes[f.address] = f.size;
+        }
+        check(disc_sizes[0x401000ULL] == 0x30U &&
+                  disc_sizes[0x401030ULL] == 0x20U &&
+                  disc_sizes[0x401060ULL] == 0x24U,
+              "discover_functions preserves exact .eh_frame bounds on stripped ELF");
+
+        const auto ext_targets = tajimari::mutator::collect_external_branch_targets(
+            elf, info, 0x401060ULL, 0x24U);
+        check(ext_targets.size() == 1 && ext_targets[0] == 0x401014ULL,
+              "collect_external_branch_targets detects external jump into another function's interior");
+    }
+
+    // 2. x86-64 mutator indirect jump, intra-function RIP, and REX.W+0x66 guards.
+    {
+        // Switch-table style `jmp rax` (FF E0) must be rejected.
+        const std::vector<uint8_t> jmp_reg = {
+            0x48, 0x8D, 0x05, 0x10, 0x01, 0x00, 0x00,  // lea rax, [rip + 0x110]
+            0xFF, 0xE0,                                // jmp rax
+        };
+        auto info_jmp = make_synthetic_info(Arch::X86_64, jmp_reg, 0x1000);
+        expect_throws(
+            [&] {
+                (void)tajimari::mutator::mutate_native_function(
+                    jmp_reg, info_jmp, 0x1000, jmp_reg.size(), 701);
+            },
+            "x86-64 mutator rejects non-RIP indirect jump (FF E0)");
+
+        // External GOT/IAT `jmp qword ptr [rip + 0x100]` (FF 25) stays supported.
+        const std::vector<uint8_t> jmp_got = {
+            0xFF, 0x25, 0x00, 0x01, 0x00, 0x00,  // jmp qword ptr [rip + 0x100]
+            0x90, 0x90,
+        };
+        auto info_got = make_synthetic_info(Arch::X86_64, jmp_got, 0x1000);
+        const auto mf_got = tajimari::mutator::mutate_native_function(
+            jmp_got, info_got, 0x1000, jmp_got.size(), 702);
+        check(!mf_got.relocs.empty() &&
+                  mf_got.relocs[0].kind == tajimari::mutator::RelocKind::Rel32,
+              "x86-64 mutator accepts RIP-relative GOT/IAT indirect jump (FF 25)");
+
+        // Intra-function `lea rax, [rip + 1]` pointing inside (0x1000, 0x1010) must be rejected.
+        const std::vector<uint8_t> intra_rip = {
+            0x48, 0x8D, 0x05, 0x01, 0x00, 0x00, 0x00,  // lea rax, [rip + 1] -> 0x1008
+            0xC3, 0x90, 0x90,
+        };
+        auto info_intra = make_synthetic_info(Arch::X86_64, intra_rip, 0x1000);
+        expect_throws(
+            [&] {
+                (void)tajimari::mutator::mutate_native_function(
+                    intra_rip, info_intra, 0x1000, intra_rip.size(), 703);
+            },
+            "x86-64 mutator rejects intra-function RIP-relative reference");
+
+        // Self-entry `lea rax, [rip - 7]` pointing to 0x1000 (trampoline entry) is allowed.
+        const std::vector<uint8_t> self_entry_rip = {
+            0x48, 0x8D, 0x05, 0xF9, 0xFF, 0xFF, 0xFF,  // lea rax, [rip - 7] -> 0x1000
+            0xC3,
+        };
+        auto info_self = make_synthetic_info(Arch::X86_64, self_entry_rip, 0x1000);
+        const auto mf_self = tajimari::mutator::mutate_native_function(
+            self_entry_rip, info_self, 0x1000, self_entry_rip.size(), 704);
+        check(!mf_self.relocs.empty(),
+              "x86-64 mutator allows RIP-relative reference to function's own entry");
+
+        // REX.W overrides 0x66 on C7 immediate width (4-byte imm32, not 2-byte).
+        const std::vector<uint8_t> rex_w_66 = {
+            0x66, 0x48, 0xC7, 0xC0, 0x78, 0x56, 0x34, 0x12,  // mov rax, 0x12345678
+            0xC3,
+        };
+        auto info_rex = make_synthetic_info(Arch::X86_64, rex_w_66, 0x1000);
+        const auto mf_rex = tajimari::mutator::mutate_native_function(
+            rex_w_66, info_rex, 0x1000, rex_w_66.size(), 705);
+        check(!mf_rex.code.empty(),
+              "x86-64 mutator decodes REX.W + 0x66 C7 immediate as 4 bytes");
+    }
+}
+
 struct TestCase {
     const char* name;
     void (*function)();
@@ -3058,6 +3242,8 @@ int main() {
          test_lock_revocation_symbols_project_and_injector},
         {"windows PE64 .pdata, PDB module stream, x86-64 ExtOps/GS, demangle",
          test_windows_pe64_pdb_x86_and_demangle},
+        {"ELF .eh_frame FDEs and x86-64 mutator safety guards",
+         test_elf_eh_frame_and_mutator_guards},
     };
 
     int failures = 0;

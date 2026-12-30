@@ -547,6 +547,8 @@ struct X86Insn {
     bool is_uncond_jmp = false;
     bool is_cond_jmp = false;
     bool is_ret = false;
+    bool is_indirect_jmp = false;
+    bool is_rip_indirect_jmp = false;
     bool has_rip_mem = false;
     uint8_t cond_code = 0;
     int64_t rel_target_delta = 0;
@@ -688,7 +690,8 @@ bool decode_x86_length(std::span<const uint8_t> code, size_t at, X86Insn& out) {
     // CBW/CDQ, PUSHF/POPF/SAHF/LAHF, WAIT, string ops, flag ops).
     if (op == 0x90 || op == 0xC3 || op == 0xC9 || op == 0xCC || op == 0xF4 ||
         op == 0xF5 || (op >= 0xF8 && op <= 0xFD) || op == 0xD7 ||
-        (op >= 0x50 && op <= 0x5F) || (op >= 0x91 && op <= 0x9F) ||
+        (op >= 0x50 && op <= 0x5F) || (op >= 0x91 && op <= 0x99) ||
+        (op >= 0x9B && op <= 0x9F) ||
         (op >= 0xA4 && op <= 0xA7) || (op >= 0xAA && op <= 0xAF)) {
         out.is_ret = (op == 0xC3);
         out.length = p - at;
@@ -759,17 +762,35 @@ bool decode_x86_length(std::span<const uint8_t> code, size_t at, X86Insn& out) {
         return true;
     }
     if (op == 0x6A) { if (p + 1 > n) return false; p += 1; out.length = p - at; return true; }
-    if (op == 0x68) { const size_t sz = op66 ? 2 : 4; if (p + sz > n) return false; p += sz; out.length = p - at; return true; }
+    if (op == 0x68) { const size_t sz = (op66 && !(rex & 8U)) ? 2 : 4; if (p + sz > n) return false; p += sz; out.length = p - at; return true; }
     if ((op <= 0x3D && (op & 6U) == 4U) || op == 0xA8 || op == 0xA9) {
-        const size_t sz = (op & 1U) == 0 ? 1 : (op66 ? 2 : 4);
+        const size_t sz = (op & 1U) == 0 ? 1 : ((op66 && !(rex & 8U)) ? 2 : 4);
         if (p + sz > n) return false;
         p += sz;
         out.length = p - at;
         return true;
     }
+    if (op == 0x8F) {
+        if (p >= n || ((code[p] >> 3) & 7U) != 0U) return false;
+        if (!consume_modrm(true)) return false;
+        out.length = p - at;
+        return true;
+    }
+    if (op == 0xFF) {
+        if (p >= n) return false;
+        const uint8_t modrm = code[p];
+        const uint8_t reg = (modrm >> 3) & 7U;
+        if (reg == 7U) return false;
+        if (reg == 4U) {
+            out.is_indirect_jmp = true;
+            out.is_rip_indirect_jmp = ((modrm >> 6) == 0U && (modrm & 7U) == 5U);
+        }
+        if (!consume_modrm(true)) return false;
+        out.length = p - at;
+        return true;
+    }
     if ((op <= 0x3B && (op & 4U) == 0U) || op == 0x63 ||
-        (op >= 0x84 && op <= 0x8B) || op == 0x8D || op == 0x8F ||
-        op == 0xFE || op == 0xFF ||
+        (op >= 0x84 && op <= 0x8B) || op == 0x8D || op == 0xFE ||
         op == 0xD0 || op == 0xD1 || op == 0xD2 || op == 0xD3) {
         if (!consume_modrm(true)) return false;
         out.length = p - at;
@@ -782,7 +803,7 @@ bool decode_x86_length(std::span<const uint8_t> code, size_t at, X86Insn& out) {
         return true;
     }
     if (op == 0x81 || op == 0xC7 || op == 0x69) {
-        const size_t sz = op66 ? 2 : 4;
+        const size_t sz = (op66 && !(rex & 8U)) ? 2 : 4;
         if (!consume_modrm(true) || p + sz > n) return false;
         p += sz;
         out.length = p - at;
@@ -793,7 +814,7 @@ bool decode_x86_length(std::span<const uint8_t> code, size_t at, X86Insn& out) {
         const uint8_t reg = (code[p] >> 3) & 7U;
         if (!consume_modrm(true)) return false;
         if (reg <= 1U) {
-            const size_t sz = (op == 0xF6) ? 1 : (op66 ? 2 : 4);
+            const size_t sz = (op == 0xF6) ? 1 : ((op66 && !(rex & 8U)) ? 2 : 4);
             if (p + sz > n) return false;
             p += sz;
         }
@@ -997,6 +1018,13 @@ MutatedFunction mutate_x86_function(std::span<const uint8_t> target,
                         hex_u64(func_address + cursor));
         }
         const uint64_t pc = func_address + cursor;
+        if (insn.is_indirect_jmp && !insn.is_rip_indirect_jmp) {
+            // Indirect jumps through registers/tables (e.g. PIC switch jump
+            // tables in .rodata) may target interior offsets of the original
+            // function body, which in-place injection scrubs with INT3.
+            throw Error("x86-64 mutation skips function with indirect jump at 0x" +
+                        hex_u64(pc));
+        }
         if (insn.has_rel_branch) {
             if (pe_unwind.has_pdata && cursor < pe_unwind.prolog_size) {
                 // Keep exact prologue offsets when e.g. `call __chkstk` runs
@@ -1011,7 +1039,8 @@ MutatedFunction mutate_x86_function(std::span<const uint8_t> target,
             if (!insn.is_call && cursor + insn.length < raw.size()) {
                 block_starts.insert(pc + insn.length);
             }
-        } else if (insn.is_ret && cursor + insn.length < raw.size()) {
+        } else if ((insn.is_ret || insn.is_indirect_jmp) &&
+                   cursor + insn.length < raw.size()) {
             block_starts.insert(pc + insn.length);
         }
         insns.push_back(insn);
@@ -1079,7 +1108,8 @@ MutatedFunction mutate_x86_function(std::span<const uint8_t> target,
             if (!blocks.empty()) {
                 blocks.back().end_i = i;
                 const X86Insn& prev = insns[i - 1];
-                blocks.back().falls_through = !prev.is_uncond_jmp && !prev.is_ret;
+                blocks.back().falls_through =
+                    !prev.is_uncond_jmp && !prev.is_ret && !prev.is_indirect_jmp;
             }
             addr_to_block[pc] = blocks.size();
             blocks.push_back(Block{i, insns.size(), false});
@@ -1194,6 +1224,10 @@ MutatedFunction mutate_x86_function(std::span<const uint8_t> target,
                 const uint64_t orig_rip_next = pc + insn.length;
                 const uint64_t target_va = static_cast<uint64_t>(
                     static_cast<int64_t>(orig_rip_next) + orig_disp);
+                if (target_va > func_address && target_va < func_end) {
+                    throw Error("x86-64 mutation cannot relocate intra-function RIP-relative reference at 0x" +
+                                hex_u64(pc));
+                }
                 const uint64_t imm_tail = insn.length - (insn.rip_disp_pos + 4);
                 relocs.push_back({
                     static_cast<uint32_t>(insn_out_start + insn.rip_disp_pos),
@@ -1218,7 +1252,8 @@ MutatedFunction mutate_x86_function(std::span<const uint8_t> target,
                 last_b0 == 0xCC || last_b0 == 0xCD ||
                 (last_insn.length >= 2 && last_b0 == 0x0F &&
                  raw[last_insn.offset + 1] == 0x0B);
-            if (!last_insn.is_uncond_jmp && !last_insn.is_ret && !is_trap) {
+            if (!last_insn.is_uncond_jmp && !last_insn.is_ret &&
+                !last_insn.is_indirect_jmp && !is_trap) {
                 // Function slice falls through past func_end (e.g. an unmerged
                 // PE64 shrink-wrapped primary .pdata chunk continuing into its
                 // chained cold block). Emit an external jump to func_end.
@@ -1263,6 +1298,72 @@ MutatedFunction mutate_native_function(std::span<const uint8_t> target,
         return mutate_x86_function(target, info, func_address, func_size, seed);
     }
     throw Error("native mutation supports 64-bit ARM64 and x86-64 binaries");
+}
+
+std::vector<uint64_t> collect_external_branch_targets(
+    std::span<const uint8_t> target,
+    const binary::BinaryInfo& info,
+    uint64_t func_address,
+    uint64_t func_size) {
+    std::vector<uint64_t> targets;
+    if (func_size == 0 || !info.is_64) {
+        return targets;
+    }
+    size_t file_off = 0;
+    try {
+        file_off = va_to_file_offset(target, info, func_address,
+                                     static_cast<size_t>(func_size));
+    } catch (const Error&) {
+        return targets;
+    }
+    const std::span<const uint8_t> raw =
+        target.subspan(file_off, static_cast<size_t>(func_size));
+    const uint64_t func_end = func_address + func_size;
+
+    if (info.architecture == binary::Architecture::X86_64) {
+        size_t cursor = 0;
+        while (cursor < raw.size()) {
+            X86Insn insn;
+            if (!decode_x86_length(raw, cursor, insn) || insn.length == 0) {
+                break;
+            }
+            const uint64_t pc = func_address + cursor;
+            if (insn.has_rel_branch) {
+                const uint64_t dest = static_cast<uint64_t>(
+                    static_cast<int64_t>(pc) + insn.rel_target_delta);
+                if (dest < func_address || dest >= func_end) {
+                    targets.push_back(dest);
+                }
+            }
+            cursor += insn.length;
+        }
+    } else if (info.architecture == binary::Architecture::ARM_64) {
+        for (size_t off = 0; off + 4 <= raw.size(); off += 4) {
+            const uint32_t w = read_u32(raw, off, "ARM64 branch scan");
+            const uint64_t pc = func_address + off;
+            int64_t delta = 0;
+            bool is_branch = false;
+            if ((w & 0x7C000000U) == 0x14000000U) {  // B / BL
+                delta = sign_extend(w & 0x03FFFFFFU, 26) * 4LL;
+                is_branch = true;
+            } else if ((w & 0xFF000010U) == 0x54000000U ||  // B.cond
+                       (w & 0x7E000000U) == 0x34000000U) {  // CBZ / CBNZ
+                delta = sign_extend((w >> 5) & 0x7FFFFU, 19) * 4LL;
+                is_branch = true;
+            } else if ((w & 0x7E000000U) == 0x36000000U) {  // TBZ / TBNZ
+                delta = sign_extend((w >> 5) & 0x3FFFU, 14) * 4LL;
+                is_branch = true;
+            }
+            if (is_branch) {
+                const uint64_t dest = static_cast<uint64_t>(
+                    static_cast<int64_t>(pc) + delta);
+                if (dest < func_address || dest >= func_end) {
+                    targets.push_back(dest);
+                }
+            }
+        }
+    }
+    return targets;
 }
 
 // ---------------------------------------------------------------------------

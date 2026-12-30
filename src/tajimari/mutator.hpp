@@ -80,6 +80,15 @@ MutatedFunction mutate_native_function(std::span<const uint8_t> target,
                                        uint64_t func_size,
                                        uint64_t seed);
 
+// Best-effort scan of a function's decoded relative branches, returning all
+// targets that land outside [func_address, func_address + func_size). Used to
+// detect split/shared chunks whose branches enter another function's interior.
+std::vector<uint64_t> collect_external_branch_targets(
+    std::span<const uint8_t> target,
+    const binary::BinaryInfo& info,
+    uint64_t func_address,
+    uint64_t func_size);
+
 // Ultra-mode IR mutation pass: applies MBA arithmetic expansion, immediate
 // splitting, and flag-preserving opaque predicates to a TJVM assembly script
 // before randomized TJVM v2 bytecode assembly.

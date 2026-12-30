@@ -3796,6 +3796,45 @@ std::vector<FunctionInfo> discover_functions(std::span<const uint8_t> target,
             return false;
         };
 
+        // On stripped ELFs, mark unnamed CRT helpers (deregister_tm_clones /
+        // register_tm_clones) that sit between _start and .init_array /
+        // .fini_array stubs and are directly targeted by those stubs.
+        if (info.format == binary::Format::ELF && has_separate_elf_start) {
+            for (const auto& [lo, hi] : crt_ranges) {
+                if (lo == info.entry_point || lo <= info.entry_point) continue;
+                const binary::Section* csec = find_section(lo);
+                if (csec == nullptr || csec->file_offset > target.size() ||
+                    csec->file_size > target.size() - csec->file_offset) {
+                    continue;
+                }
+                const size_t cbase = static_cast<size_t>(csec->file_offset);
+                const size_t start_off = static_cast<size_t>(lo - csec->address);
+                const size_t end_off = static_cast<size_t>(hi - csec->address);
+                for (size_t off = start_off; off < end_off; ++off) {
+                    const uint8_t b = target[cbase + off];
+                    uint64_t dest = 0;
+                    if ((b == 0xE8U || b == 0xE9U) && off + 5 <= end_off) {
+                        int32_t rel = 0;
+                        std::memcpy(&rel, target.data() + cbase + off + 1, 4);
+                        dest = static_cast<uint64_t>(
+                            static_cast<int64_t>(csec->address + off + 5) + rel);
+                    } else if (b == 0xEBU && off + 2 <= end_off) {
+                        const int8_t rel = static_cast<int8_t>(target[cbase + off + 1]);
+                        dest = static_cast<uint64_t>(
+                            static_cast<int64_t>(csec->address + off + 2) + rel);
+                    } else {
+                        continue;
+                    }
+                    if (dest > info.entry_point && dest < lo) {
+                        if (auto mit = map.find(dest);
+                            mit != map.end() && mit->second.name.empty()) {
+                            mit->second.is_initializer = true;
+                        }
+                    }
+                }
+            }
+        }
+
         // Avoid splitting functions whose exact size is already known (e.g.
         // PE64 .pdata RUNTIME_FUNCTION or PDB PROC32) with heuristic 0xE8 hits.
         std::vector<std::pair<uint64_t, uint64_t>> known_sized_ranges;

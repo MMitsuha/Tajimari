@@ -472,6 +472,82 @@ PackResult pack_executable(const PackRequest& request,
                     "Skipped in-place mutation of " + fn.name + ": " + err.what());
             }
         }
+        if (!explicit_rules && !mutated.empty()) {
+            // Collect external branch targets across all discovered functions so
+            // auto in-place mode never scrubs a function whose interior is
+            // jumped into from outside (e.g. GCC hot/.cold split partitions).
+            std::vector<uint64_t> ext_targets;
+            for (const targetvm::FunctionInfo& fn : all_fns) {
+                auto fn_targets = mutator::collect_external_branch_targets(
+                    target, info, fn.address, fn.size);
+                ext_targets.insert(ext_targets.end(),
+                                   fn_targets.begin(), fn_targets.end());
+            }
+            for (const mutator::MutatedFunction& mf : mutated) {
+                for (const mutator::MutatedReloc& r : mf.relocs) {
+                    if (r.kind == mutator::RelocKind::Abs64) {
+                        ext_targets.push_back(info.image_base + r.target_image_offset);
+                    }
+                }
+            }
+            std::sort(ext_targets.begin(), ext_targets.end());
+            ext_targets.erase(std::unique(ext_targets.begin(), ext_targets.end()),
+                              ext_targets.end());
+
+            // Also detect overlapping mutated spans so scrubbing one function
+            // never clobbers another mutated function's entry trampoline.
+            struct SpanIdx {
+                uint64_t begin = 0;
+                uint64_t end = 0;
+                size_t idx = 0;
+            };
+            std::vector<SpanIdx> spans;
+            spans.reserve(mutated.size());
+            for (size_t i = 0; i < mutated.size(); ++i) {
+                const uint64_t b = info.image_base + mutated[i].image_offset;
+                spans.push_back({b, b + mutated[i].original_size, i});
+            }
+            std::sort(spans.begin(), spans.end(),
+                      [](const SpanIdx& a, const SpanIdx& b) {
+                          return a.begin < b.begin ||
+                                 (a.begin == b.begin && a.end < b.end);
+                      });
+            std::vector<bool> drop(mutated.size(), false);
+            size_t max_idx = 0;
+            uint64_t max_end = 0;
+            for (size_t i = 0; i < spans.size(); ++i) {
+                if (i > 0 && max_end > spans[i].begin) {
+                    drop[max_idx] = true;
+                    drop[spans[i].idx] = true;
+                }
+                if (i == 0 || spans[i].end > max_end) {
+                    max_end = spans[i].end;
+                    max_idx = spans[i].idx;
+                }
+            }
+
+            std::vector<mutator::MutatedFunction> safe_mutated;
+            safe_mutated.reserve(mutated.size());
+            for (size_t i = 0; i < mutated.size(); ++i) {
+                const uint64_t orig_va = info.image_base + mutated[i].image_offset;
+                const uint64_t orig_end = orig_va + mutated[i].original_size;
+                if (drop[i]) {
+                    result.warnings.push_back(
+                        "Skipped overlapping in-place mutation at 0x" + hex_u64(orig_va));
+                    continue;
+                }
+                auto tit = std::upper_bound(ext_targets.begin(), ext_targets.end(), orig_va);
+                if (tit != ext_targets.end() && *tit < orig_end) {
+                    result.warnings.push_back(
+                        "Skipped in-place mutation at 0x" + hex_u64(orig_va) +
+                        ": external branch targets function interior at 0x" +
+                        hex_u64(*tit));
+                    continue;
+                }
+                safe_mutated.push_back(std::move(mutated[i]));
+            }
+            mutated = std::move(safe_mutated);
+        }
         if (mutated.empty()) {
             throw Error("no target functions could be mutated in-place");
         }
